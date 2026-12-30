@@ -444,12 +444,19 @@ fn remove_link(
             crate::task_changes::task_number_label(&task.key)
         )
     };
+    let aria_label = if parent {
+        "Remove parent".into()
+    } else if task.key.number == 0 {
+        "Remove sub-task waiting for a task number".into()
+    } else {
+        label.clone()
+    };
     let weak = weak.clone();
     let hover = palette.danger.alpha(0.16);
-    let tooltip_label = label.clone();
+    let tooltip_label = label;
     accessible_button(
         div().id(id.clone()).debug_selector(move || id),
-        label,
+        aria_label,
         !blocked,
         palette,
         move |_, cx| {
@@ -493,12 +500,18 @@ fn link(
     } else {
         format!("{}/{}", target.project_id, number)
     };
+    let aria_number = super::sync::task_key_accessible_name(&target.key);
+    let aria_key = if target.project_id == from.project_id {
+        aria_number
+    } else {
+        format!("{}/{}", target.project_id, aria_number)
+    };
     let available = row.is_some();
     let id = format!("detail-link-{}", target.uid);
     let progress = row.and_then(|r| r.progress.as_ref());
     let mut label = match state {
-        Some(st) => format!("Open {key}, {title}, {st}"),
-        None => format!("Open {key}, {title}"),
+        Some(st) => format!("Open {aria_key}, {title}, {st}"),
+        None => format!("Open {aria_key}, {title}"),
     };
     if let Some(p) = progress {
         label.push_str(&format!(", {} sub-tasks done", p.label()));
@@ -521,7 +534,7 @@ fn link(
         .hover(move |s| s.bg(hover))
     } else {
         base.role(Role::Label)
-            .aria_value(format!("{key}, Task cannot be read."))
+            .aria_value(format!("{aria_key}, Task cannot be read."))
     };
 
     container
@@ -575,10 +588,11 @@ pub(crate) fn confirm_close(
     let slot: CloseSlot = Rc::new(RefCell::new(None));
     let close = slot.clone();
     let palette = ctx.palette;
-    let title = format!(
-        "Close {}?",
-        crate::task_changes::task_number_label(&question.task.key)
-    );
+    let title = if question.task.key.number == 0 {
+        "Close task?".into()
+    } else {
+        format!("Close {}?", question.task.key)
+    };
     let cancel_focus = cx.focus_handle();
     let initial_cancel = cancel_focus.clone();
     let (_, dismiss) = open_owned_dialog(
@@ -596,6 +610,7 @@ pub(crate) fn confirm_close(
                 let weak = weak.clone();
                 let cancel_focus = cancel_focus.clone();
                 let reason = question.reason.clone();
+                let reason_aria = reason.replace('◇', "a queued task");
                 let reason_selector = reason.clone();
                 v_flex()
                     .w_full()
@@ -603,8 +618,12 @@ pub(crate) fn confirm_close(
                     .gap(px(14.))
                     .text_size(px(13.))
                     .child(
-                        accessible_label_node("close-question-reason", reason)
-                            .debug_selector(move || format!("close-question-{reason_selector}")),
+                        div()
+                            .id("close-question-reason")
+                            .role(Role::Label)
+                            .aria_value(reason_aria)
+                            .debug_selector(move || format!("close-question-{reason_selector}"))
+                            .child(reason),
                     )
                     .child(
                         h_flex()

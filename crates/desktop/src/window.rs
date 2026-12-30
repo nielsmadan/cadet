@@ -2088,11 +2088,16 @@ impl CadetWindow {
             key: editor.detail.task.key.clone(),
         };
         let expected = editor.detail.task.parent.clone();
-        let key_str = crate::task_changes::task_number_label(&task.key);
-        let title = if parent {
-            format!("Set Parent · {key_str}")
+        let title = if task.key.number == 0 {
+            if parent {
+                "Set Parent".into()
+            } else {
+                "Add Prerequisite".into()
+            }
+        } else if parent {
+            format!("Set Parent · {}", task.key)
         } else {
-            format!("Add Prerequisite · {key_str}")
+            format!("Add Prerequisite · {}", task.key)
         };
         let weak = cx.weak_entity();
         open_prerequisite_picker(
@@ -4225,7 +4230,13 @@ impl CadetWindow {
             if matches!(cmd, WindowCommand::Detail(DetailAction::BackToList))
                 && let Some(window) = window
             {
-                self.set_sync_page(false, window, cx);
+                if is_cadet_control_context(window) {
+                    self.focus_handle.focus(window, cx);
+                    self.remember_root_focus();
+                    cx.notify();
+                } else {
+                    self.set_sync_page(false, window, cx);
+                }
             }
             return;
         }
@@ -4961,8 +4972,11 @@ impl CadetWindow {
                     .remove(&(project_id.clone(), generation));
                 match result {
                     Ok(outcome) => {
-                        let created_key =
-                            crate::task_changes::task_number_label(&outcome.created.key);
+                        let created_key = if outcome.created.key.number == 0 {
+                            "task".to_string()
+                        } else {
+                            outcome.created.key.to_string()
+                        };
                         if self.apply_mutation_and_refresh_dependents(
                             generation,
                             outcome.snapshot,
@@ -5187,11 +5201,12 @@ impl CadetWindow {
                         .iter()
                         .find(|row| row.summary.uid == uid)
                         .map(|row| {
-                            format!(
-                                "{} {}",
-                                crate::task_changes::task_number_label(&row.summary.key),
-                                row.summary.state
-                            )
+                            let label = if row.summary.key.number == 0 {
+                                "Task".to_string()
+                            } else {
+                                row.summary.key.to_string()
+                            };
+                            format!("{label} {}", row.summary.state)
                         });
                     self.show_own_change(generation, outcome.snapshot, window, cx);
                     self.sync_detail_can_undo_from_snapshot(&project_id);
@@ -6600,7 +6615,14 @@ impl CadetWindow {
             .project_snapshot(project_id)
             .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == uid))
         {
-            let key = crate::task_changes::task_number_label(&row.summary.key);
+            if row.summary.key.number == 0 {
+                return if row.summary.title.trim().is_empty() {
+                    "a task waiting for a number".into()
+                } else {
+                    row.summary.title.clone()
+                };
+            }
+            let key = row.summary.key.to_string();
             return if row.summary.title.trim().is_empty() {
                 key
             } else {
@@ -6611,7 +6633,14 @@ impl CadetWindow {
             && editor.matches(project_id, uid)
         {
             let task = &editor.detail.task;
-            let key = crate::task_changes::task_number_label(&task.key);
+            if task.key.number == 0 {
+                return if task.title.trim().is_empty() {
+                    "a task waiting for a number".into()
+                } else {
+                    task.title.clone()
+                };
+            }
+            let key = task.key.to_string();
             return if task.title.trim().is_empty() {
                 key
             } else {
@@ -16193,5 +16222,534 @@ type = "list<string>"
             Some("titlebar-sidebar-toggle-btn"),
             "Tab navigation must keep working after dismissing a focused persistent alert"
         );
+    }
+
+    #[gpui::test]
+    fn task_sync_ui_drop_confirm_waiting_badges_and_escape_accessibility(cx: &mut TestAppContext) {
+        use cadet_app::outbox::{
+            EditOptions, Outbox, OutboxProblem, OutboxProject, ProblemResolution, TaskChange,
+            WaitingChange,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Original sync task".into(),
+                    body: "Base description".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let base_task = svc
+            .load_task_detail("md", &created.created.uid)
+            .unwrap()
+            .task;
+
+        let mut edited_task = base_task.clone();
+        edited_task.body = "Updated local description".into();
+        let mut server_task = base_task.clone();
+        server_task.body = "Updated server description".into();
+
+        let mut temp_task = base_task.clone();
+        temp_task.uid = cadet_core::TaskUid::generate();
+        temp_task.key = cadet_core::TaskKey {
+            prefix: "MD".into(),
+            number: 0,
+        };
+        temp_task.title = "Queued local create".into();
+
+        let target = OutboxProject::new("studio", "https://studio.example:7485", "work").unwrap();
+        let outbox = Outbox::open(&home).unwrap();
+        let wait_change = TaskChange::create(temp_task.clone());
+        let wait_id = outbox.enqueue(&target, wait_change.clone()).unwrap();
+        let problem_change =
+            TaskChange::edit(base_task.clone(), edited_task, EditOptions::default());
+        let problem_id = outbox.enqueue(&target, problem_change.clone()).unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        vcx.simulate_accessibility_activation();
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        let mut sync_status = crate::task_sync::SyncStatus {
+            waiting: Arc::from([
+                WaitingChange {
+                    id: wait_id.clone(),
+                    project: target.clone(),
+                    change: wait_change.clone(),
+                    can_take_back: true,
+                },
+                WaitingChange {
+                    id: problem_id.clone(),
+                    project: target.clone(),
+                    change: problem_change.clone(),
+                    can_take_back: false,
+                },
+            ]),
+            problems: Arc::from([OutboxProblem {
+                id: problem_id.clone(),
+                project: target.clone(),
+                change: problem_change.clone(),
+                reason: "changed on the server".into(),
+                retry_action: Some(ProblemResolution::UseMine),
+            }]),
+            server_values: Arc::new(BTreeMap::from([(
+                problem_id.clone(),
+                Ok(Some(server_task)),
+            )])),
+            blocked: BTreeMap::from([(target.clone(), "Server unreachable".into())]),
+            error: None,
+        };
+
+        let remote_project = Project {
+            id: "studio/work".into(),
+            backend: BackendKind::Remote,
+            url: Some("https://studio.example:7485".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("studio".into()),
+            dirs: Vec::new(),
+        };
+        let mut temp_row = view.read_with(&vcx, |w, _| {
+            w.model.project_snapshot("md").unwrap().tasks[0].clone()
+        });
+        temp_row.project_id = "studio/work".into();
+        temp_row.summary.uid = temp_task.uid.as_str().to_owned();
+        temp_row.summary.key = cadet_core::TaskKey {
+            prefix: "WRK".into(),
+            number: 0,
+        };
+        temp_row.summary.title = "Queued local create".into();
+        let temp_ref = TaskRef {
+            project_id: "studio/work".into(),
+            uid: temp_task.uid.as_str().to_owned(),
+            key: temp_row.summary.key.clone(),
+        };
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.model.sources.push(crate::state::SourceState {
+                    source: crate::remote::SourceSnapshot {
+                        name: "studio".into(),
+                        config: Ok(cadet_registry::CadetSource {
+                            url: "https://studio.example:7485".into(),
+                            projects: None,
+                            exclude: Vec::new(),
+                            token_env: None,
+                            renames: Default::default(),
+                        }),
+                        synced_ms: Some(1000),
+                        server_version: None,
+                        hidden: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    problem: None,
+                    warnings: Vec::new(),
+                    asking: false,
+                    asked_at: None,
+                    ask_again: false,
+                });
+                w.model.snapshot.projects.push(ProjectSnapshot {
+                    project: remote_project,
+                    config: None,
+                    tasks: vec![temp_row],
+                    error: None,
+                    warnings: Vec::new(),
+                    pending_adoption: 0,
+                    earliest_pending_since_ms: None,
+                    reconciled_clean: true,
+                    can_undo: false,
+                    lock_busy: false,
+                    known_paths: HashSet::new(),
+                    db_stamp: None,
+                    md_stamp: None,
+                    remote: Some(crate::remote::RemoteState {
+                        queue: Default::default(),
+                        names: Default::default(),
+                        problem: None,
+                        synced_ms: Some(1000),
+                        listed: true,
+                        storage: None,
+                    }),
+                });
+                w.model
+                    .pending_changes
+                    .stage("studio/work", 1, wait_change.clone(), test_today());
+                w.model.sync_status = sync_status.clone();
+                w.model.refresh_pending_changes("studio/work");
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        fn elem_name(n: &serde_json::Value) -> Option<&str> {
+            let s = n.get("element_id")?.as_str()?;
+            Some(
+                s.strip_prefix("Name(\"")
+                    .and_then(|r| r.strip_suffix("\")"))
+                    .unwrap_or(s),
+            )
+        }
+        fn read_tree(vcx: &mut VisualTestContext) -> serde_json::Value {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            let raw = vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        }
+        fn press(vcx: &mut VisualTestContext, spec: &'static str) {
+            let key = Keystroke::parse(spec).unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+            vcx.run_until_parked();
+        }
+
+        let list_tree = read_tree(&mut vcx);
+        let list_nodes = list_tree["nodes"].as_object().unwrap();
+        let proj_btn = list_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("sidebar-project-studio/work"))
+            .expect("sidebar remote project button");
+        let proj_label = proj_btn["aria"]["label"].as_str().unwrap();
+        assert!(
+            proj_label.contains("2 changes waiting. Server unreachable"),
+            "sidebar project button must announce waiting count and blocked reason: {proj_label}"
+        );
+
+        let temp_row_id = format!("task-row-studio/work-{}", temp_task.uid.as_str());
+        let temp_row_node = list_nodes
+            .values()
+            .find(|n| elem_name(n) == Some(temp_row_id.as_str()))
+            .expect("temporary task row button");
+        let temp_row_label = temp_row_node["aria"]["label"].as_str().unwrap();
+        assert!(
+            temp_row_label.starts_with("Waiting for a task number, Queued local create")
+                && temp_row_label.contains("Saving on this Mac"),
+            "task row must announce temporary key and saving status: {temp_row_label}"
+        );
+
+        let sync_btn = list_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("titlebar-sync-status"))
+            .expect("titlebar sync status button");
+        assert_eq!(sync_btn["aria"]["role"], "Button");
+        assert_eq!(sync_btn["aria"]["toggled"], "False");
+        assert_eq!(sync_btn["aria"]["label"], "Task sync, 2 sync problems");
+
+        let mut reached_sync = false;
+        for _ in 0..40 {
+            press(&mut vcx, "tab");
+            let t = read_tree(&mut vcx);
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && elem_name(&t["nodes"][fk]) == Some("titlebar-sync-status")
+            {
+                reached_sync = true;
+                break;
+            }
+        }
+        assert!(reached_sync, "Tab must reach titlebar-sync-status");
+
+        press(&mut vcx, "enter");
+        assert!(view.read_with(&vcx, |w, _| w.sync_page_open));
+
+        let sync_tree = read_tree(&mut vcx);
+        let sync_nodes = sync_tree["nodes"].as_object().unwrap();
+        assert_eq!(
+            sync_nodes
+                .values()
+                .find(|n| elem_name(n) == Some("titlebar-sync-status"))
+                .unwrap()["aria"]["toggled"],
+            "True"
+        );
+        assert_eq!(
+            sync_nodes
+                .values()
+                .find(|n| elem_name(n) == Some("sync-page-header"))
+                .unwrap()["aria"]["role"],
+            "Toolbar"
+        );
+        let sync_heading = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("sync-page-heading"))
+            .expect("sync heading");
+        assert_eq!(sync_heading["aria"]["role"], "Heading");
+        assert_eq!(sync_heading["aria"]["level"], 1);
+        assert_eq!(sync_heading["aria"]["label"], "Task sync");
+
+        let sync_region = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("sync-page"))
+            .expect("sync region");
+        assert_eq!(sync_region["aria"]["role"], "Region");
+        assert_eq!(sync_region["aria"]["label"], "Task sync");
+
+        let cards_list = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("sync-project-cards-0"))
+            .expect("sync project cards list");
+        assert_eq!(cards_list["aria"]["role"], "List");
+
+        let blocked_status = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some("sync-project-blocked-0"))
+            .expect("blocked status");
+        assert_eq!(blocked_status["aria"]["role"], "Status");
+        assert_eq!(blocked_status["aria"]["value"], "Server unreachable");
+
+        let problem_banner_id = format!("sync-problem-banner-{}", problem_id.as_str());
+        assert_eq!(
+            sync_nodes
+                .values()
+                .find(|n| elem_name(n) == Some(problem_banner_id.as_str()))
+                .unwrap()["aria"]["role"],
+            "Status"
+        );
+        let cmp_region_id = format!("sync-conflict-{}-comparison", problem_id.as_str());
+        let cmp_region = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some(cmp_region_id.as_str()))
+            .expect("sync comparison region");
+        assert_eq!(cmp_region["aria"]["role"], "Region");
+        assert_eq!(cmp_region["aria"]["label"], "Version comparison");
+        let server_cmp_id = format!("sync-conflict-{}-field-0-other", problem_id.as_str());
+        let server_cmp_val = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some(server_cmp_id.as_str()))
+            .expect("sync server comparison cell")["aria"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(
+            server_cmp_val.contains("Updated server description"),
+            "server comparison cell must expose server description: {server_cmp_val}"
+        );
+        let copy_mine_id = format!("sync-conflict-{}-copy-mine", problem_id.as_str());
+        let copy_other_id = format!("sync-conflict-{}-copy-other", problem_id.as_str());
+        assert_eq!(
+            sync_nodes
+                .values()
+                .find(|n| elem_name(n) == Some(copy_mine_id.as_str()))
+                .unwrap()["aria"]["label"],
+            "Copy your version"
+        );
+        assert_eq!(
+            sync_nodes
+                .values()
+                .find(|n| elem_name(n) == Some(copy_other_id.as_str()))
+                .unwrap()["aria"]["label"],
+            "Copy server version"
+        );
+        let retry_id = format!("sync-retry-{}", problem_id.as_str());
+        let retry_label = sync_nodes
+            .values()
+            .find(|n| elem_name(n) == Some(retry_id.as_str()))
+            .unwrap()["aria"]["label"]
+            .as_str()
+            .unwrap();
+        assert!(
+            retry_label.starts_with("Use mine for "),
+            "retry button must qualify task: {retry_label}"
+        );
+        let drop_id = format!("sync-drop-{}", problem_id.as_str());
+        let mut reached_drop = false;
+        for _ in 0..40 {
+            press(&mut vcx, "tab");
+            let t = read_tree(&mut vcx);
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && elem_name(&t["nodes"][fk]) == Some(drop_id.as_str())
+            {
+                reached_drop = true;
+                break;
+            }
+        }
+        assert!(reached_drop, "Tab must reach sync-drop button");
+
+        press(&mut vcx, "enter");
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        let drop_modal_tree = read_tree(&mut vcx);
+        let drop_fk = drop_modal_tree["gpui_focus"]
+            .as_str()
+            .expect("drop confirm modal must focus Cancel initially");
+        assert_eq!(
+            elem_name(&drop_modal_tree["nodes"][drop_fk]),
+            Some("sync-cancel-drop")
+        );
+        assert_eq!(
+            drop_modal_tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|n| elem_name(n) == Some("sync-drop-dialog"))
+                .unwrap()["aria"]["role"],
+            "Group"
+        );
+        assert_eq!(
+            drop_modal_tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|n| elem_name(n) == Some("sync-drop-message"))
+                .unwrap()["aria"]["value"],
+            "This removes your saved change from the list."
+        );
+
+        press(&mut vcx, "tab");
+        let after_modal_tab = read_tree(&mut vcx);
+        let confirm_fk = after_modal_tab["gpui_focus"].as_str().unwrap();
+        assert_eq!(
+            elem_name(&after_modal_tab["nodes"][confirm_fk]),
+            Some("sync-confirm-drop")
+        );
+
+        press(&mut vcx, "escape");
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        let after_cancel = read_tree(&mut vcx);
+        let restored_fk = after_cancel["gpui_focus"].as_str().unwrap();
+        assert_eq!(
+            elem_name(&after_cancel["nodes"][restored_fk]),
+            Some(drop_id.as_str()),
+            "Escape from drop confirmation must restore focus to sync-drop trigger"
+        );
+
+        sync_status.problems = Arc::from([]);
+        sync_status.waiting = Arc::from([]);
+        sync_status.blocked.clear();
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.model.sync_status = sync_status.clone();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let after_unmount = read_tree(&mut vcx);
+        assert!(
+            vcx.update(|window, cx| window.focused(cx).is_some()),
+            "unmounting a focused sync card button must recover focus inside window"
+        );
+        assert_eq!(
+            after_unmount["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|n| elem_name(n) == Some("sync-page-empty"))
+                .unwrap()["aria"]["value"],
+            "All changes are up to date."
+        );
+
+        let mut reached_back = false;
+        for _ in 0..20 {
+            press(&mut vcx, "tab");
+            let t = read_tree(&mut vcx);
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && elem_name(&t["nodes"][fk]) == Some("sync-back")
+            {
+                reached_back = true;
+                break;
+            }
+        }
+        assert!(
+            reached_back,
+            "Tab must reach sync-back after unmount recovery"
+        );
+
+        press(&mut vcx, "escape");
+        assert!(
+            view.read_with(&vcx, |w, _| w.sync_page_open),
+            "first Escape from focused sync-back returns to root before closing page"
+        );
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        press(&mut vcx, "escape");
+        assert!(
+            view.read_with(&vcx, |w, _| !w.sync_page_open),
+            "second Escape on root must close Task sync page from List route"
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.model.select(temp_ref.clone());
+                w.open_delete_confirm(Some(temp_ref.clone()), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let temp_delete_tree = read_tree(&mut vcx);
+        let temp_delete_dialog = temp_delete_tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| n["aria"]["role"] == "Dialog")
+            .expect("delete confirm dialog for queued task");
+        assert_eq!(temp_delete_dialog["aria"]["label"], "Delete task?");
+        press(&mut vcx, "escape");
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(temp_ref.clone(), window, cx);
+                w.set_sync_page(true, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let mut reached_detail_sync_back = false;
+        for _ in 0..20 {
+            press(&mut vcx, "tab");
+            let t = read_tree(&mut vcx);
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && elem_name(&t["nodes"][fk]) == Some("sync-back")
+            {
+                reached_detail_sync_back = true;
+                break;
+            }
+        }
+        assert!(
+            reached_detail_sync_back,
+            "Tab must reach sync-back when Task sync is opened over Detail"
+        );
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(
+            view.read_with(&vcx, |w, _| w.sync_page_open),
+            "first Escape from focused sync-back over Detail must return focus to root before closing page"
+        );
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(
+            view.read_with(&vcx, |w, _| !w.sync_page_open
+                && matches!(w.model.route, Route::Detail(_))),
+            "second Escape on root must close Task sync page while staying on Detail route"
+        );
+
+        let detail_loading_tree = read_tree(&mut vcx);
+        let loading_key = detail_loading_tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| elem_name(n) == Some("detail-loading-key"))
+            .expect("detail loading key node");
+        assert_eq!(loading_key["aria"]["role"], "Label");
+        assert_eq!(loading_key["aria"]["value"], "Waiting for a task number");
     }
 }

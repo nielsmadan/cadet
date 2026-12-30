@@ -2422,3 +2422,1634 @@ fn detail_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(
         mine_body
     );
 }
+
+fn seed_required_fields_workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let alpha_dir = root.join("alpha");
+    let beta_dir = root.join("beta");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(
+        alpha_dir.join("project.toml"),
+        r#"[project]
+id = "alpha"
+name = "Alpha Required"
+prefix = "ALP"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[[fields]]
+name = "owner"
+type = "str"
+required = true
+
+[[fields]]
+name = "notes"
+type = "text"
+required = true
+
+[[fields]]
+name = "approved"
+type = "bool"
+required = true
+
+[[fields]]
+name = "tier"
+type = "enum"
+values = ["bronze", "silver", "gold"]
+required = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        beta_dir.join("project.toml"),
+        r#"[project]
+id = "beta"
+name = "Beta Plain"
+prefix = "BET"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+"#,
+    )
+    .unwrap();
+    let mut reg = cadet_registry::Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(cadet_registry::Project {
+        id: "alpha".into(),
+        path: Some(alpha_dir),
+        place: None,
+        backend: cadet_registry::BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.upsert_project(cadet_registry::Project {
+        id: "beta".into(),
+        path: Some(beta_dir),
+        place: None,
+        backend: cadet_registry::BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.set_default("alpha").unwrap();
+    reg.save().unwrap();
+
+    let svc = CadetService::new(home.clone());
+    svc.create_task(
+        "beta",
+        CreateDraft {
+            title: "Existing beta task".into(),
+            tags: vec!["existing".into()],
+            ..Default::default()
+        },
+        today(),
+    )
+    .unwrap();
+    (dir, home)
+}
+
+#[gpui::test]
+fn quick_create_modal_keyboard_popovers_required_fields_and_leave_dialog_accessibility(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, home) = seed_required_fields_workspace();
+    let (view, mut vcx) = open_window(home, cx);
+
+    let new_btn = tab_until(&mut vcx, "list-new-task-btn", false);
+    assert_eq!(new_btn["aria"]["label"], "New task");
+    press_key(&mut vcx, "enter");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+    let open_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&open_tree).unwrap()["aria"]["label"],
+        "Task title"
+    );
+    assert_eq!(
+        focused_node(&open_tree).unwrap()["aria"]["role"],
+        "TextInput"
+    );
+
+    let project_pill = tab_until(&mut vcx, "create-project-pill", false);
+    assert_eq!(project_pill["aria"]["role"], "Button");
+    assert_eq!(project_pill["aria"]["label"], "Project: Alpha Required");
+    assert_eq!(project_pill["aria"]["expanded"], false);
+    press_key(&mut vcx, "enter");
+    let proj_open = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&proj_open, "create-project-pill").unwrap()["aria"]["expanded"],
+        true
+    );
+    let proj_list =
+        find_node_by_element_id(&proj_open, "create-project-options").expect("project listbox");
+    assert_eq!(proj_list["aria"]["role"], "ListBox");
+    assert_eq!(proj_list["aria"]["size_of_set"], 2);
+    let proj_opt0 =
+        find_node_by_element_id(&proj_open, "create-project-opt-0-alpha").expect("alpha option");
+    assert_eq!(proj_opt0["aria"]["role"], "ListBoxOption");
+    assert_eq!(proj_opt0["aria"]["position_in_set"], 0);
+    assert!(proj_opt0["aria"].get("size_of_set").is_none());
+    press_key(&mut vcx, "escape");
+    assert!(
+        vcx.update(|window, cx| window.has_active_dialog(cx)),
+        "Escape must close popover before cancelling Quick Create"
+    );
+    let after_proj_esc = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_proj_esc).and_then(element_name),
+        Some("create-project-pill")
+    );
+
+    let literal_sw = tab_until(&mut vcx, "create-literal-toggle", false);
+    assert_eq!(literal_sw["aria"]["role"], "Switch");
+    assert_eq!(literal_sw["aria"]["label"], "Literal title");
+
+    press_key(&mut vcx, "tab");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).unwrap()["aria"]["label"],
+        "Task title"
+    );
+    vcx.simulate_input("Synthetic a11y created task");
+    draw(&mut vcx);
+
+    press_key(&mut vcx, "tab");
+    let body_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&body_tree).unwrap()["aria"]["label"],
+        "Task description"
+    );
+    press_key(&mut vcx, "tab");
+    let after_body_tab = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_body_tab).and_then(element_name),
+        Some("create-state-pill"),
+        "Tab must leave Quick Create description textarea without trapping focus"
+    );
+
+    press_key(&mut vcx, "enter");
+    let state_doing = tab_until(&mut vcx, "create-state-opt-1-doing", false);
+    assert_eq!(state_doing["aria"]["role"], "ListBoxOption");
+    assert_eq!(state_doing["aria"]["label"], "doing");
+    press_key(&mut vcx, "enter");
+    let after_state = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_state).and_then(element_name),
+        Some("create-state-pill")
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_state, "create-state-pill").unwrap()["aria"]["label"],
+        "State: doing"
+    );
+
+    let prio_pill = tab_until(&mut vcx, "create-priority-pill", false);
+    assert_eq!(prio_pill["aria"]["expanded"], false);
+    press_key(&mut vcx, "space");
+    let prio_high = tab_until(&mut vcx, "create-priority-opt-0-High", false);
+    assert_eq!(prio_high["aria"]["role"], "ListBoxOption");
+    press_key(&mut vcx, "space");
+    let after_prio = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_prio).and_then(element_name),
+        Some("create-priority-pill")
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_prio, "create-priority-pill").unwrap()["aria"]["label"],
+        "Priority: High"
+    );
+
+    let due_pill = tab_until(&mut vcx, "create-due-pill", false);
+    assert_eq!(due_pill["aria"]["expanded"], false);
+    press_key(&mut vcx, "enter");
+    let due_open = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&due_open).unwrap()["aria"]["label"],
+        "Due date"
+    );
+    let due_preset = tab_until(&mut vcx, "create-due-preset-today", false);
+    assert_eq!(due_preset["aria"]["label"], "Set due date to today");
+    press_key(&mut vcx, "enter");
+    let due_preview_tree = a11y_tree(&mut vcx);
+    let due_preview =
+        find_node_by_element_id(&due_preview_tree, "create-due-preview").expect("due preview");
+    assert_eq!(due_preview["aria"]["role"], "Status");
+    assert!(
+        due_preview["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("2026-08-10")
+    );
+    press_key(&mut vcx, "escape");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("create-due-pill")
+    );
+
+    let _ = tab_until(&mut vcx, "create-tags-pill", false);
+    press_key(&mut vcx, "enter");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).unwrap()["aria"]["label"],
+        "Add tag"
+    );
+    vcx.simulate_input("ux");
+    press_key(&mut vcx, "enter");
+    let tag_chk = tab_until(&mut vcx, "create-tag-opt-0-ux", false);
+    assert_eq!(tag_chk["aria"]["role"], "CheckBox");
+    assert_eq!(tag_chk["aria"]["toggled"], "True");
+    press_key(&mut vcx, "escape");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("create-tags-pill")
+    );
+
+    let req_tree = a11y_tree(&mut vcx);
+    let req_heading = find_node_by_element_id(&req_tree, "create-required-fields-heading")
+        .expect("required fields heading");
+    assert_eq!(req_heading["aria"]["role"], "Heading");
+    assert_eq!(req_heading["aria"]["level"], 2);
+    assert_eq!(req_heading["aria"]["label"], "Required Custom Fields");
+
+    for _ in 0..10 {
+        press_key(&mut vcx, "tab");
+        if focused_node(&a11y_tree(&mut vcx)).and_then(|n| n["aria"]["label"].as_str())
+            == Some("owner, required")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).unwrap()["aria"]["label"],
+        "owner, required"
+    );
+    vcx.simulate_input("kim");
+    draw(&mut vcx);
+
+    press_key(&mut vcx, "tab");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).unwrap()["aria"]["label"],
+        "notes, required"
+    );
+    vcx.simulate_input("Required notes");
+    draw(&mut vcx);
+    press_key(&mut vcx, "tab");
+    let after_req_ta = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_req_ta).and_then(element_name),
+        Some("create-req-bool-2-approved-true"),
+        "Tab must leave required Text field textarea onto Bool RadioButton"
+    );
+    assert_eq!(
+        focused_node(&after_req_ta).unwrap()["aria"]["role"],
+        "RadioButton"
+    );
+    assert_eq!(
+        focused_node(&after_req_ta).unwrap()["aria"]["toggled"],
+        "False"
+    );
+    press_key(&mut vcx, "space");
+    assert_eq!(
+        find_node_by_element_id(&a11y_tree(&mut vcx), "create-req-bool-2-approved-true").unwrap()["aria"]
+            ["toggled"],
+        "True"
+    );
+
+    let req_enum = tab_until(&mut vcx, "create-req-enum-3-tier", false);
+    assert_eq!(req_enum["aria"]["expanded"], false);
+    press_key(&mut vcx, "enter");
+    let req_enum_open = a11y_tree(&mut vcx);
+    let req_enum_list =
+        find_node_by_element_id(&req_enum_open, "create-req-enum-opts-3-tier").expect("enum list");
+    assert_eq!(req_enum_list["aria"]["role"], "ListBox");
+    assert_eq!(req_enum_list["aria"]["size_of_set"], 3);
+    press_key(&mut vcx, "escape");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("create-req-enum-3-tier")
+    );
+    press_key(&mut vcx, "enter");
+    let gold_opt = tab_until(&mut vcx, "create-req-enum-3-tier-opt-2-gold", false);
+    assert_eq!(gold_opt["aria"]["role"], "ListBoxOption");
+    press_key(&mut vcx, "enter");
+    let after_req_enum = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_req_enum).and_then(element_name),
+        Some("create-req-enum-3-tier")
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_req_enum, "create-req-enum-3-tier").unwrap()["aria"]["label"],
+        "tier, required: gold"
+    );
+
+    let cancel_btn = tab_until(&mut vcx, "create-cancel-btn", false);
+    assert_eq!(cancel_btn["aria"]["label"], "Cancel");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    draw(&mut vcx);
+    let leave_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&leave_tree).and_then(element_name),
+        Some("leave-dialog")
+    );
+    assert_eq!(focused_node(&leave_tree).unwrap()["aria"]["role"], "Group");
+    let leave_head = find_node_by_element_id(&leave_tree, "leave-dialog-unsaved-headline")
+        .expect("leave dialog headline");
+    assert_eq!(leave_head["aria"]["role"], "Heading");
+    assert_eq!(leave_head["aria"]["label"], "Create this task first?");
+    let leave_detail =
+        find_node_by_element_id(&leave_tree, "leave-dialog-detail-0").expect("leave detail");
+    assert_eq!(leave_detail["aria"]["role"], "Label");
+
+    let stay_btn = tab_until(&mut vcx, "leave-stay-btn", false);
+    assert_eq!(stay_btn["aria"]["label"], "Cancel");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    draw(&mut vcx);
+    assert!(
+        vcx.update(|window, cx| window.has_active_dialog(cx)),
+        "Enter on LeaveDialog Cancel button must stay in Quick Create and not fire Save"
+    );
+    assert!(
+        view.read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .is_empty()
+        }),
+        "LeaveDialog Cancel must not create the task"
+    );
+
+    let submit_btn = tab_until(&mut vcx, "create-submit-btn", false);
+    assert_eq!(submit_btn["aria"]["label"], "Create Task");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .is_some_and(|p| p.tasks.len() == 1)
+    });
+    let created = view.read_with(&vcx, |w, _| {
+        w.model().project_snapshot("alpha").unwrap().tasks[0]
+            .summary
+            .clone()
+    });
+    assert_eq!(created.title, "Synthetic a11y created task");
+    assert_eq!(created.state, "doing");
+    assert_eq!(created.priority, Priority::from("high"));
+    assert_eq!(created.due.as_deref(), Some("2026-08-10"));
+    assert_eq!(created.tags, vec!["ux".to_string()]);
+}
+
+#[gpui::test]
+fn triage_pickers_delete_confirm_and_undo_dialog_accessibility(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (view, mut vcx) = open_window(home.clone(), cx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            w.select_nav(NavTarget::Project("alpha".into()), window, cx);
+        });
+    });
+    draw(&mut vcx);
+
+    press_key(&mut vcx, "s");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let state_tree = a11y_tree(&mut vcx);
+    let state_list =
+        find_node_by_element_id(&state_tree, "triage-state-picker").expect("state listbox");
+    assert_eq!(state_list["aria"]["role"], "ListBox");
+    assert_eq!(state_list["aria"]["size_of_set"], 3);
+    assert_eq!(
+        active_descendant_node(&state_tree).and_then(element_name),
+        Some("state-opt-0-todo")
+    );
+    let state_done = tab_until(&mut vcx, "state-opt-2-done", false);
+    assert_eq!(state_done["aria"]["role"], "ListBoxOption");
+    assert_eq!(state_done["aria"]["position_in_set"], 2);
+    assert!(state_done["aria"].get("size_of_set").is_none());
+    press_key(&mut vcx, "up");
+    let after_state_up = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_state_up).and_then(element_name),
+        Some("triage-state-picker")
+    );
+    press_key(&mut vcx, "down");
+    press_key(&mut vcx, "space");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .any(|t| t.summary.key.to_string() == "ALP-1" && t.summary.state == "doing")
+    });
+
+    press_key(&mut vcx, "p");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let prio_tree = a11y_tree(&mut vcx);
+    let prio_list =
+        find_node_by_element_id(&prio_tree, "triage-priority-picker").expect("priority listbox");
+    assert_eq!(prio_list["aria"]["role"], "ListBox");
+    assert_eq!(prio_list["aria"]["size_of_set"], 3);
+    let prio_low = tab_until(&mut vcx, "priority-opt-2-Low", false);
+    assert_eq!(prio_low["aria"]["role"], "ListBoxOption");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .any(|t| {
+                    t.summary.key.to_string() == "ALP-1"
+                        && t.summary.priority == Priority::from("low")
+                })
+    });
+
+    press_key(&mut vcx, "d");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let due_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&due_tree).unwrap()["aria"]["label"],
+        "Due date"
+    );
+    vcx.simulate_input("not-a-valid-date");
+    draw(&mut vcx);
+    let invalid_due = a11y_tree(&mut vcx);
+    let hint_node =
+        find_node_by_element_id(&invalid_due, "due-picker-enter-hint").expect("due hint");
+    assert_eq!(hint_node["aria"]["role"], "Status");
+    assert!(
+        hint_node["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Enter will not save")
+    );
+    let apply_disabled = find_node_by_element_id(&invalid_due, "due-save-btn").expect("apply btn");
+    assert_eq!(apply_disabled["aria"]["role"], "Button");
+    assert_eq!(apply_disabled["aria"]["label"], "Apply");
+    let due_cancel = tab_until(&mut vcx, "due-cancel-btn", false);
+    assert_eq!(due_cancel["aria"]["label"], "Cancel");
+    press_key(&mut vcx, "tab");
+    assert_ne!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("due-save-btn"),
+        "Disabled Apply button must not receive Tab focus while due input is invalid"
+    );
+
+    let due_today = tab_until(&mut vcx, "due-preset-0", false);
+    assert_eq!(due_today["aria"]["role"], "Button");
+    assert!(
+        due_today["aria"]["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("Today")
+    );
+    press_key(&mut vcx, "space");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .any(|t| {
+                    t.summary.key.to_string() == "ALP-1"
+                        && t.summary.due.as_deref() == Some("2026-08-10")
+                })
+    });
+
+    press_key(&mut vcx, "t");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).unwrap()["aria"]["label"],
+        "Add tag"
+    );
+    let a11y_chk = tab_until(&mut vcx, "tag-opt-0-a11y", false);
+    assert_eq!(a11y_chk["aria"]["role"], "CheckBox");
+    assert_eq!(a11y_chk["aria"]["toggled"], "True");
+    press_key(&mut vcx, "space");
+    assert_eq!(
+        find_node_by_element_id(&a11y_tree(&mut vcx), "tag-opt-0-a11y").unwrap()["aria"]["toggled"],
+        "False"
+    );
+    let save_tags = tab_until(&mut vcx, "tag-save-btn", false);
+    assert_eq!(save_tags["aria"]["label"], "Save Tags");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .any(|t| t.summary.key.to_string() == "ALP-1" && t.summary.tags.is_empty())
+    });
+
+    press_key(&mut vcx, "shift-cmd-backspace");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let del_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&del_tree).and_then(element_name),
+        Some("triage-delete-confirm")
+    );
+    assert_eq!(focused_node(&del_tree).unwrap()["aria"]["role"], "Group");
+    assert_eq!(
+        find_node_by_element_id(&del_tree, "delete-task-key").unwrap()["aria"]["value"],
+        "ALP-1"
+    );
+    assert_eq!(
+        find_node_by_element_id(&del_tree, "delete-task-title").unwrap()["aria"]["role"],
+        "Heading"
+    );
+    assert_eq!(
+        find_node_by_element_id(&del_tree, "delete-task-note").unwrap()["aria"]["role"],
+        "Label"
+    );
+    let del_cancel = tab_until(&mut vcx, "delete-cancel-btn", false);
+    assert_eq!(del_cancel["aria"]["label"], "Cancel");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    draw(&mut vcx);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_snapshot("alpha").unwrap().tasks.len()
+        }),
+        2,
+        "Enter on DeleteConfirm Cancel button must not delete the task"
+    );
+
+    let svc = CadetService::new(home);
+    svc.create_task(
+        "alpha",
+        CreateDraft {
+            title: "External CLI task".into(),
+            ..Default::default()
+        },
+        today(),
+    )
+    .unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |w, cx| w.request_refresh_workspace(cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0 && w.model().project_snapshot("alpha").unwrap().tasks.len() == 3
+    });
+
+    press_key(&mut vcx, "cmd-z");
+    wait_for(&mut vcx, &view, |w| w.active_requests() == 0);
+    draw(&mut vcx);
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let undo_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&undo_tree).and_then(element_name),
+        Some("undo-dialog")
+    );
+    assert_eq!(focused_node(&undo_tree).unwrap()["aria"]["role"], "Group");
+    let undo_head =
+        find_node_by_element_id(&undo_tree, "undo-dialog-headline").expect("undo headline");
+    assert_eq!(undo_head["aria"]["role"], "Heading");
+    assert_eq!(undo_head["aria"]["level"], 2);
+    let undo_detail =
+        find_node_by_element_id(&undo_tree, "undo-dialog-detail-0").expect("undo detail");
+    assert_eq!(undo_detail["aria"]["role"], "Label");
+
+    let undo_confirm = tab_until(&mut vcx, "undo-confirm-btn", false);
+    assert_eq!(undo_confirm["aria"]["label"], "Take Back");
+    press_key(&mut vcx, "enter");
+    vcx.executor()
+        .advance_clock(*gpui_component::dialog::ANIMATION_DURATION);
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0 && w.model().project_snapshot("alpha").unwrap().tasks.len() == 2
+    });
+}
+
+#[gpui::test]
+fn settings_window_sources_view_and_shortcutkit_v0_2_accessibility(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (view, mut vcx) = open_window(home, cx);
+
+    press_key(&mut vcx, "shift-/");
+    let legend_tree = a11y_tree(&mut vcx);
+    let has_dialog = legend_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|n| n["aria"]["role"] == "Dialog");
+    assert!(has_dialog, "Shortcut legend must expose Dialog role");
+    press_key(&mut vcx, "escape");
+
+    press_key(&mut vcx, "cmd-k");
+    let pal_tree = a11y_tree(&mut vcx);
+    let pal_search = pal_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "SearchInput");
+    assert!(
+        pal_search.is_some(),
+        "Command palette must expose SearchInput under gpui-shortcutkit 0.2.0"
+    );
+    let pal_listbox = pal_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "ListBox");
+    assert!(
+        pal_listbox.is_some(),
+        "Command palette must expose ListBox under gpui-shortcutkit 0.2.0"
+    );
+    press_key(&mut vcx, "escape");
+
+    vcx.update(|_, cx| {
+        view.update(cx, |w, cx| w.open_preferences(cx));
+    });
+    vcx.run_until_parked();
+    let settings_handle = view
+        .read_with(&vcx, |w, _| w.settings_controller().slot().handle())
+        .expect("settings window handle");
+    let mut settings_vcx = VisualTestContext::from_window(settings_handle, cx);
+    settings_vcx.simulate_accessibility_activation();
+    draw(&mut settings_vcx);
+
+    let settings_tree = a11y_tree(&mut settings_vcx);
+    let nav_toolbar =
+        find_node_by_element_id(&settings_tree, "settings-nav-toolbar").expect("settings toolbar");
+    assert_eq!(nav_toolbar["aria"]["role"], "Toolbar");
+    assert_eq!(nav_toolbar["aria"]["label"], "Preferences sections");
+
+    let shortcuts_btn = settings_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "Button" && n["aria"]["label"] == "Shortcuts, current")
+        .expect("Shortcuts current button");
+    assert_eq!(shortcuts_btn["aria"]["label"], "Shortcuts, current");
+
+    let theme_group =
+        find_node_by_element_id(&settings_tree, "settings-theme-group").expect("theme group");
+    assert_eq!(theme_group["aria"]["role"], "Group");
+    assert_eq!(theme_group["aria"]["label"], "Theme");
+
+    let search_input = settings_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "SearchInput")
+        .expect("gpui-shortcutkit 0.2.0 settings SearchInput");
+    assert_eq!(search_input["aria"]["label"], "Search shortcuts");
+
+    let context_tablist = settings_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "TabList" && n["aria"]["label"] == "Shortcut contexts")
+        .or_else(|| {
+            settings_tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|n| {
+                    n["aria"]["role"] == "TabList"
+                        && element_name(n) != Some("cadet-settings-theme")
+                })
+        });
+    assert!(
+        context_tablist.is_some(),
+        "gpui-shortcutkit 0.2.0 settings must expose shortcut context picker TabList"
+    );
+    let recorder_buttons: Vec<&Value> = settings_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| {
+            n["aria"]["role"] == "Button"
+                && n["aria"]["label"]
+                    .as_str()
+                    .is_some_and(|l| l.contains("shortcut"))
+        })
+        .collect();
+    assert!(
+        !recorder_buttons.is_empty(),
+        "gpui-shortcutkit 0.2.0 settings must expose named shortcut recorder buttons"
+    );
+
+    let sources_btn = settings_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "Button" && n["aria"]["label"] == "Sources")
+        .expect("Sources button");
+    assert_eq!(sources_btn["aria"]["role"], "Button");
+
+    for _ in 0..10 {
+        press_key(&mut settings_vcx, "tab");
+        if focused_node(&a11y_tree(&mut settings_vcx)).and_then(|n| n["aria"]["label"].as_str())
+            == Some("Sources")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        focused_node(&a11y_tree(&mut settings_vcx)).unwrap()["aria"]["label"],
+        "Sources"
+    );
+    press_key(&mut settings_vcx, "enter");
+    draw(&mut settings_vcx);
+
+    let sources_tree = a11y_tree(&mut settings_vcx);
+    let sources_region =
+        find_node_by_element_id(&sources_tree, "sources-scroll").expect("sources region");
+    assert_eq!(sources_region["aria"]["role"], "Region");
+    assert_eq!(sources_region["aria"]["label"], "Sources");
+    assert_eq!(
+        find_node_by_element_id(&sources_tree, "sources-empty").unwrap()["aria"]["value"],
+        "No sources yet."
+    );
+
+    let add_btn = tab_until(&mut settings_vcx, "source-add", false);
+    assert_eq!(add_btn["aria"]["role"], "Button");
+    press_key(&mut settings_vcx, "enter");
+    draw(&mut settings_vcx);
+
+    let editor_tree = a11y_tree(&mut settings_vcx);
+    let editor_head =
+        find_node_by_element_id(&editor_tree, "source-editor-heading").expect("editor heading");
+    assert_eq!(editor_head["aria"]["role"], "Heading");
+    assert_eq!(editor_head["aria"]["level"], 2);
+    assert_eq!(editor_head["aria"]["label"], "Add a Source");
+    assert_eq!(
+        focused_node(&editor_tree).unwrap()["aria"]["label"],
+        "Source name"
+    );
+
+    press_key(&mut settings_vcx, "tab");
+    assert_eq!(
+        focused_node(&a11y_tree(&mut settings_vcx)).unwrap()["aria"]["label"],
+        "Server address"
+    );
+    settings_vcx.simulate_input("http://example.invalid:7485");
+    draw(&mut settings_vcx);
+    let http_warn_tree = a11y_tree(&mut settings_vcx);
+    let http_warn = find_node_by_element_id(&http_warn_tree, "source-plain-http-warning")
+        .expect("plain HTTP warning");
+    assert_eq!(http_warn["aria"]["role"], "Status");
+    assert!(
+        http_warn["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("plain HTTP")
+    );
+
+    let submit_src = tab_until(&mut settings_vcx, "source-submit", false);
+    assert_eq!(submit_src["aria"]["role"], "Button");
+    press_key(&mut settings_vcx, "enter");
+    draw(&mut settings_vcx);
+    let err_tree = a11y_tree(&mut settings_vcx);
+    let src_err =
+        find_node_by_element_id(&err_tree, "source-editor-error").expect("source editor error");
+    assert_eq!(src_err["aria"]["role"], "Status");
+    assert_eq!(src_err["aria"]["value"], "Give the source a name.");
+
+    press_key(&mut settings_vcx, "escape");
+    draw(&mut settings_vcx);
+    assert_eq!(
+        focused_node(&a11y_tree(&mut settings_vcx)).and_then(element_name),
+        Some("source-add"),
+        "Escape from SourceEditor must restore focus to Add Source button"
+    );
+}
+
+#[gpui::test]
+fn sources_view_row_labels_and_confirmation_accessibility(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let data = cx.new(|_| cadet_desktop::shortcuts::SettingsData {
+        theme_mode: cadet_desktop::prefs::ThemeMode::System,
+        persistence_notice: None,
+        global_error: None,
+        sources: Some(cadet_desktop::views::sources::SourceList {
+            states: vec![cadet_desktop::state::SourceState {
+                source: cadet_desktop::remote::SourceSnapshot {
+                    name: "studio".into(),
+                    config: Ok(cadet_registry::CadetSource {
+                        url: "https://studio.example:7485".into(),
+                        projects: None,
+                        exclude: Vec::new(),
+                        token_env: None,
+                        renames: Default::default(),
+                    }),
+                    synced_ms: Some(1_700_000_000_000),
+                    server_version: Some("0.9.1".into()),
+                    hidden: vec!["local-dup".into()],
+                    warnings: vec!["One remote warning".into()],
+                },
+                problem: None,
+                warnings: vec!["One remote warning".into()],
+                asking: false,
+                asked_at: None,
+                ask_again: false,
+            }],
+            error: None,
+            project_counts: [("studio".to_string(), 2usize)].into_iter().collect(),
+            source_projects: [(
+                "studio".to_string(),
+                vec![
+                    cadet_desktop::views::sources::SourceProjectInfo {
+                        name: "work".into(),
+                        storage: Some(cadet_sources::StorageKind::Markdown),
+                        listed: true,
+                    },
+                    cadet_desktop::views::sources::SourceProjectInfo {
+                        name: "archive".into(),
+                        storage: Some(cadet_sources::StorageKind::Sqlite),
+                        listed: false,
+                    },
+                ],
+            )]
+            .into_iter()
+            .collect(),
+        }),
+    });
+    let actions = cadet_desktop::views::sources::SourceActions {
+        save: Rc::new(|_, _| None),
+        remove: Rc::new(|_, _| false),
+        refresh: Rc::new(|_, _| {}),
+    };
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| cadet_desktop::views::sources::SourcesView::new(data, actions, cx));
+        Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.simulate_accessibility_activation();
+    draw(&mut vcx);
+
+    let tree = a11y_tree(&mut vcx);
+    let list = find_node_by_element_id(&tree, "sources-list").expect("sources list");
+    assert_eq!(list["aria"]["role"], "List");
+    let row = find_node_by_element_id(&tree, "source-row-0-studio").expect("source row");
+    assert_eq!(row["aria"]["role"], "ListItem");
+    let heading = find_node_by_element_id(&tree, "source-name-0-studio").expect("source heading");
+    assert_eq!(heading["aria"]["role"], "Heading");
+    assert_eq!(heading["aria"]["level"], 3);
+    assert_eq!(heading["aria"]["label"], "studio");
+    let meta = find_node_by_element_id(&tree, "source-meta-0-studio").expect("source meta");
+    assert_eq!(meta["aria"]["role"], "Label");
+    assert!(
+        meta["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("https://studio.example:7485 · version 0.9.1 · 2 projects")
+    );
+    let md_badge =
+        find_node_by_element_id(&tree, "source-project-0-0-studio").expect("markdown badge");
+    assert_eq!(md_badge["aria"]["role"], "Label");
+    assert_eq!(md_badge["aria"]["value"], "work · Markdown");
+    let db_badge =
+        find_node_by_element_id(&tree, "source-project-0-1-studio").expect("sqlite badge");
+    assert_eq!(db_badge["aria"]["role"], "Label");
+    assert_eq!(db_badge["aria"]["value"], "archive · SQLite · not listed");
+    assert_eq!(
+        find_node_by_element_id(&tree, "source-warning-0-0-studio").unwrap()["aria"]["value"],
+        "One remote warning"
+    );
+    assert!(
+        find_node_by_element_id(&tree, "source-hidden-0-studio").unwrap()["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("local-dup")
+    );
+    assert_eq!(
+        find_node_by_element_id(&tree, "source-refresh-studio").unwrap()["aria"]["label"],
+        "Refresh studio"
+    );
+    assert_eq!(
+        find_node_by_element_id(&tree, "source-edit-studio").unwrap()["aria"]["label"],
+        "Edit studio"
+    );
+    let rm_btn = tab_until(&mut vcx, "source-remove-studio", false);
+    assert_eq!(rm_btn["aria"]["label"], "Remove studio");
+    press_key(&mut vcx, "enter");
+    draw(&mut vcx);
+
+    let confirm_tree = a11y_tree(&mut vcx);
+    let msg =
+        find_node_by_element_id(&confirm_tree, "source-confirm-msg-0-studio").expect("confirm msg");
+    assert_eq!(msg["aria"]["role"], "Status");
+    assert_eq!(
+        focused_node(&confirm_tree).and_then(element_name),
+        Some("source-keep-studio")
+    );
+    assert_eq!(
+        find_node_by_element_id(&confirm_tree, "source-keep-studio").unwrap()["aria"]["label"],
+        "Keep studio"
+    );
+    assert_eq!(
+        find_node_by_element_id(&confirm_tree, "source-confirm-studio").unwrap()["aria"]["label"],
+        "Confirm remove studio"
+    );
+}
+
+#[gpui::test]
+fn hold_reason_dialog_chained_from_state_picker_accessibility_and_focus_restoration(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let md_dir = root.join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&md_dir).unwrap();
+    std::fs::write(
+        md_dir.join("project.toml"),
+        r#"[project]
+id = "work"
+name = "Work Synthetic"
+prefix = "WRK"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "blocked", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[rules]
+require_hold_reason = true
+
+[[fields]]
+name = "hold_reason"
+type = "str"
+"#,
+    )
+    .unwrap();
+    let mut reg = cadet_registry::Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(cadet_registry::Project {
+        id: "work".into(),
+        backend: cadet_registry::BackendKind::Markdown,
+        path: Some(md_dir),
+        place: None,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.set_default("work").unwrap();
+    reg.save().unwrap();
+    let svc = CadetService::new(home.clone());
+    let created = svc
+        .create_task(
+            "work",
+            CreateDraft {
+                title: "Blocked task candidate".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap()
+        .created;
+
+    let (view, mut vcx) = open_window(home, cx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(created.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+    draw(&mut vcx);
+
+    let state_btn = tab_until(&mut vcx, "detail-prop-state", false);
+    assert_eq!(state_btn["aria"]["role"], "Button");
+    press_key(&mut vcx, "enter");
+    draw(&mut vcx);
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+    press_key(&mut vcx, "down");
+    press_key(&mut vcx, "down");
+    press_key(&mut vcx, "enter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while find_node_by_element_id(&a11y_tree(&mut vcx), "hold-reason-dialog").is_none() {
+        assert!(Instant::now() < deadline, "hold-reason dialog did not open");
+        draw(&mut vcx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let dialog_tree = a11y_tree(&mut vcx);
+    let group =
+        find_node_by_element_id(&dialog_tree, "hold-reason-dialog").expect("hold reason group");
+    assert_eq!(group["aria"]["role"], "Group");
+    assert_eq!(group["aria"]["label"], "Why is this task blocked?");
+    assert_eq!(
+        focused_node(&dialog_tree).unwrap()["aria"]["label"],
+        "Reason for blocking this task",
+        "hold-reason dialog must focus the reason input initially"
+    );
+
+    let save_btn = tab_until(&mut vcx, "hold-reason-save", false);
+    assert_eq!(save_btn["aria"]["role"], "Button");
+    assert_eq!(save_btn["aria"]["label"], "Move to blocked");
+    press_key(&mut vcx, "enter");
+    draw(&mut vcx);
+
+    let err_tree = a11y_tree(&mut vcx);
+    let err_node = find_node_by_element_id(&err_tree, "hold-reason-error")
+        .expect("empty hold-reason submit must show accessible alert");
+    assert_eq!(err_node["aria"]["role"], "Status");
+    assert_eq!(
+        err_node["aria"]["value"],
+        "Enter a reason for blocking this task."
+    );
+    assert_eq!(
+        focused_node(&err_tree).unwrap()["aria"]["label"],
+        "Reason for blocking this task",
+        "empty hold-reason submit must return focus to the input"
+    );
+
+    press_key(&mut vcx, "escape");
+    draw(&mut vcx);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-prop-state"),
+        "cancelling chained hold-reason dialog must restore focus to detail-prop-state"
+    );
+
+    press_key(&mut vcx, "enter");
+    draw(&mut vcx);
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    press_key(&mut vcx, "down");
+    press_key(&mut vcx, "down");
+    press_key(&mut vcx, "enter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while find_node_by_element_id(&a11y_tree(&mut vcx), "hold-reason-dialog").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "hold-reason dialog did not reopen"
+        );
+        draw(&mut vcx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    vcx.simulate_input("Waiting on upstream approval");
+    press_key(&mut vcx, "enter");
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .detail_row(&created)
+                .is_some_and(|r| r.summary.state == "blocked")
+    });
+    draw(&mut vcx);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-prop-state"),
+        "submitting hold-reason dialog via Enter must restore focus to detail-prop-state"
+    );
+    let saved = svc.load_task_detail("work", &created.uid).unwrap().task;
+    assert_eq!(saved.state, "blocked");
+    assert_eq!(
+        saved.fields.get("hold_reason"),
+        Some(&cadet_core::FieldValue::Str(
+            "Waiting on upstream approval".into()
+        ))
+    );
+}
+
+#[gpui::test]
+fn terminal_state_picker_accessibility_traversal_and_unnumbered_labels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let md_dir = root.join("multi");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&md_dir).unwrap();
+    std::fs::write(
+        md_dir.join("project.toml"),
+        r#"[project]
+id = "multi"
+name = "Multi Synthetic"
+prefix = "MUL"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["open", "shipped", "wontfix"]
+initial = "open"
+terminal = ["shipped", "wontfix"]
+"#,
+    )
+    .unwrap();
+    let mut reg = cadet_registry::Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(cadet_registry::Project {
+        id: "multi".into(),
+        backend: cadet_registry::BackendKind::Markdown,
+        path: Some(md_dir),
+        place: None,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.set_default("multi").unwrap();
+    reg.save().unwrap();
+    let svc = CadetService::new(home.clone());
+    let created = svc
+        .create_task(
+            "multi",
+            CreateDraft {
+                title: "Multi-terminal synthetic task".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap()
+        .created;
+
+    let (view, mut vcx) = open_window(home, cx);
+    let status_id = format!("task-status-multi-{}", created.uid);
+    let status_btn = tab_until(&mut vcx, &status_id, false);
+    assert_eq!(status_btn["aria"]["role"], "Button");
+    press_key(&mut vcx, "enter");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while find_node_by_element_id(&a11y_tree(&mut vcx), "terminal-state-picker").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "terminal state picker did not open"
+        );
+        draw(&mut vcx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let picker_tree = a11y_tree(&mut vcx);
+    let dialog = picker_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "Dialog")
+        .expect("terminal picker dialog");
+    assert_eq!(dialog["aria"]["label"], "Complete · MUL-1");
+    let group = find_node_by_element_id(&picker_tree, "terminal-state-picker")
+        .expect("terminal picker group");
+    assert_eq!(group["aria"]["role"], "Group");
+    assert_eq!(group["aria"]["label"], "Complete MUL-1");
+    let prompt = find_node_by_element_id(&picker_tree, "terminal-picker-prompt")
+        .expect("terminal picker prompt");
+    assert_eq!(prompt["aria"]["role"], "Label");
+    assert_eq!(
+        prompt["aria"]["value"],
+        "Choose a terminal state for MUL-1."
+    );
+    assert_eq!(
+        focused_node(&picker_tree).and_then(element_name),
+        Some("terminal-opt-shipped")
+    );
+    assert_eq!(
+        focused_node(&picker_tree).unwrap()["aria"]["role"],
+        "Button"
+    );
+    assert_eq!(
+        focused_node(&picker_tree).unwrap()["aria"]["label"],
+        "Complete MUL-1 as shipped"
+    );
+
+    press_key(&mut vcx, "tab");
+    draw(&mut vcx);
+    let opt2_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&opt2_tree).and_then(element_name),
+        Some("terminal-opt-wontfix")
+    );
+    assert_eq!(
+        focused_node(&opt2_tree).unwrap()["aria"]["label"],
+        "Complete MUL-1 as wontfix"
+    );
+
+    press_key(&mut vcx, "tab");
+    draw(&mut vcx);
+    let cancel_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&cancel_tree).and_then(element_name),
+        Some("terminal-picker-cancel")
+    );
+    assert_eq!(
+        focused_node(&cancel_tree).unwrap()["aria"]["role"],
+        "Button"
+    );
+    assert_eq!(
+        focused_node(&cancel_tree).unwrap()["aria"]["label"],
+        "Cancel completion"
+    );
+
+    press_key(&mut vcx, "escape");
+    draw(&mut vcx);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some(status_id.as_str()),
+        "Escape from terminal picker must restore focus to triggering status button"
+    );
+
+    vcx.update(|window, cx| {
+        let (registry, palette) = {
+            let w = view.read(cx);
+            (w.shortcuts().registry.clone(), w.palette())
+        };
+        cadet_desktop::views::triage::open_terminal_state_picker(
+            cadet_desktop::views::triage::TriageContext { registry, palette },
+            cadet_desktop::service::ChooseTerminalQuestion {
+                task: cadet_desktop::service::TaskRef {
+                    project_id: "multi".into(),
+                    uid: "temp-uid".into(),
+                    key: cadet_core::TaskKey::new("WRK", 0),
+                },
+                current_state: "open".into(),
+                states: vec!["shipped".into(), "wontfix".into()],
+            },
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    });
+    draw(&mut vcx);
+
+    let unnumbered_tree = a11y_tree(&mut vcx);
+    let unnumbered_dialog = unnumbered_tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "Dialog")
+        .expect("unnumbered terminal picker dialog");
+    assert_eq!(unnumbered_dialog["aria"]["label"], "Complete task");
+    assert_eq!(
+        find_node_by_element_id(&unnumbered_tree, "terminal-state-picker").unwrap()["aria"]["label"],
+        "Complete this task"
+    );
+    assert_eq!(
+        find_node_by_element_id(&unnumbered_tree, "terminal-picker-prompt").unwrap()["aria"]["value"],
+        "Choose a terminal state for this task."
+    );
+    assert_eq!(
+        find_node_by_element_id(&unnumbered_tree, "terminal-opt-shipped").unwrap()["aria"]["label"],
+        "Complete this task as shipped"
+    );
+
+    press_key(&mut vcx, "escape");
+    draw(&mut vcx);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui::test]
+fn sync_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(cx: &mut TestAppContext) {
+    use crate::support::Machines;
+    use crate::support::desk::{Desk, WORK};
+    use cadet_app::{
+        TaskChanges,
+        outbox::{Outbox, ProblemResolution},
+    };
+    use cadet_desktop::service::TaskQueue;
+
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    desk.cx.simulate_accessibility_activation();
+    desk.wait("remote queue support", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| matches!(r.queue, TaskQueue::Ready(_)))
+    });
+
+    let server = CadetService::new(machines.studio());
+    let title = "Synthetic sync a11y conflict";
+    server
+        .create_task(
+            "work",
+            CreateDraft {
+                title: title.into(),
+                body: "Base sync body".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    let task = desk.wait_task(WORK, title);
+
+    let shared_prefix = "Shared sync context line for long conflict comparison.\n".repeat(12);
+    assert!(shared_prefix.len() > 500);
+    let server_body = format!("{shared_prefix}Server version\n  Must be reviewed first beta");
+    let mine_body = format!("{shared_prefix}Client version\n  Stays copyable on error alpha");
+    server
+        .change_task(
+            "work",
+            &task.uid,
+            TaskChanges {
+                body: Some(server_body.clone()),
+                ..Default::default()
+            },
+            &Default::default(),
+            today(),
+        )
+        .unwrap();
+    desk.act(|view, _, cx| {
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                body: Some(mine_body.clone()),
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    desk.wait("remote conflict problem", |_| {
+        queue
+            .problems()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.retry_action == Some(ProblemResolution::UseMine))
+    });
+    let issue = queue.problems().unwrap().remove(0);
+    let scope = format!("sync-conflict-{}", issue.id.as_str());
+    let cmp_id = format!("{scope}-comparison");
+    let mine_heading_id = format!("{scope}-heading-mine");
+    let other_heading_id = format!("{scope}-heading-other");
+    let mine_cell_id = format!("{scope}-field-0-mine");
+    let other_cell_id = format!("{scope}-field-0-other");
+    let other_status_id = format!("{scope}-other-status");
+    let copy_mine_id = format!("{scope}-copy-mine");
+    let copy_other_id = format!("{scope}-copy-other");
+    let retry_load_id = format!("{scope}-retry-load");
+    let retry_id = format!("sync-retry-{}", issue.id.as_str());
+    let drop_id = format!("sync-drop-{}", issue.id.as_str());
+
+    fn wait_a11y_pred(
+        vcx: &mut VisualTestContext,
+        what: &str,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let tree = a11y_tree(vcx);
+            if pred(&tree) {
+                return tree;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let _ = tab_until(&mut desk.cx, "titlebar-sync-status", false);
+    press_key(&mut desk.cx, "enter");
+    let _ = wait_a11y_pred(&mut desk.cx, "initial sync comparison", |tree| {
+        find_node_by_element_id(tree, &other_cell_id).is_some()
+    });
+
+    let index_files = ["index.db", "index.db-wal", "index.db-shm"];
+    for name in index_files {
+        let path = machines.mac().join(name);
+        if path.exists() {
+            std::fs::rename(&path, machines.mac().join(format!("{name}.backup"))).unwrap();
+        }
+    }
+    std::fs::write(machines.mac().join("index.db"), b"not a sqlite database").unwrap();
+    let err_tree = wait_a11y_pred(&mut desk.cx, "errored sync comparison", |tree| {
+        find_node_by_element_id(tree, &other_status_id).is_some_and(|node| {
+            node["aria"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Could not read the server’s version")
+        })
+    });
+    let cmp = find_node_by_element_id(&err_tree, &cmp_id).expect("sync comparison region");
+    assert_eq!(cmp["aria"]["role"], "Region");
+    assert_eq!(cmp["aria"]["label"], "Version comparison");
+    let mine_head = find_node_by_element_id(&err_tree, &mine_heading_id).expect("mine heading");
+    assert_eq!(mine_head["aria"]["role"], "Heading");
+    assert_eq!(mine_head["aria"]["level"], 4);
+    assert_eq!(mine_head["aria"]["label"], "Yours");
+    let other_head = find_node_by_element_id(&err_tree, &other_heading_id).expect("other heading");
+    assert_eq!(other_head["aria"]["role"], "Heading");
+    assert_eq!(other_head["aria"]["level"], 4);
+    assert_eq!(other_head["aria"]["label"], "Server");
+    let status = find_node_by_element_id(&err_tree, &other_status_id).expect("error status");
+    assert_eq!(status["aria"]["role"], "Status");
+    assert!(
+        status["aria"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Could not read the server’s version")
+    );
+
+    let copy_mine = find_node_by_element_id(&err_tree, &copy_mine_id).expect("copy mine");
+    assert_eq!(copy_mine["aria"]["role"], "Button");
+    assert_eq!(copy_mine["aria"]["label"], "Copy your version");
+    assert!(node_is_actionable(copy_mine));
+
+    let copy_other = find_node_by_element_id(&err_tree, &copy_other_id).expect("copy other");
+    assert_eq!(copy_other["aria"]["role"], "Button");
+    assert_eq!(copy_other["aria"]["label"], "Copy server version");
+    assert!(
+        !node_is_actionable(copy_other),
+        "Copy server must be disabled while server value failed to load"
+    );
+
+    let drop_disabled = find_node_by_element_id(&err_tree, &drop_id).expect("disabled drop");
+    assert_eq!(drop_disabled["aria"]["role"], "Button");
+    assert!(
+        drop_disabled["aria"]["label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Keep the server’s for ")
+    );
+    assert!(
+        !node_is_actionable(drop_disabled),
+        "Keep the server’s must be disabled while server value failed to load"
+    );
+    assert!(find_node_by_element_id(&err_tree, &retry_id).is_none());
+
+    let retry_load = find_node_by_element_id(&err_tree, &retry_load_id).expect("retry load");
+    assert_eq!(retry_load["aria"]["role"], "Button");
+    assert!(
+        retry_load["aria"]["label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Retry loading server version for ")
+    );
+    assert!(node_is_actionable(retry_load));
+
+    let stops = tab_collect_stops(&mut desk.cx, false, 25);
+    assert!(
+        !stops.iter().any(|id| id == &copy_other_id),
+        "Tab must skip disabled sync copy-other"
+    );
+    assert!(
+        !stops.iter().any(|id| id == &drop_id),
+        "Tab must skip disabled sync drop"
+    );
+    assert!(stops.iter().any(|id| id == &copy_mine_id));
+    assert!(stops.iter().any(|id| id == &retry_load_id));
+
+    let _ = tab_until(&mut desk.cx, &copy_mine_id, false);
+    desk.cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "sentinel-sync-enter".into(),
+    ));
+    press_key(&mut desk.cx, "enter");
+    assert_eq!(
+        desk.cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(mine_body.as_str()),
+        "Enter on sync Copy yours must copy verbatim local text"
+    );
+    assert!(!desk.cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    let _ = tab_until(&mut desk.cx, &retry_load_id, false);
+    for name in index_files {
+        let path = machines.mac().join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let backup = machines.mac().join(format!("{name}.backup"));
+        if backup.exists() {
+            std::fs::rename(&backup, &path).unwrap();
+        }
+    }
+    press_key(&mut desk.cx, "space");
+    assert!(
+        a11y_tree(&mut desk.cx)["gpui_focus"].as_str().is_some(),
+        "focus must remain valid when sync Retry load is activated"
+    );
+    let avail_tree = wait_a11y_pred(&mut desk.cx, "recovered sync comparison", |tree| {
+        find_node_by_element_id(tree, &other_cell_id).is_some()
+            && find_node_by_element_id(tree, &retry_load_id).is_none()
+    });
+    assert!(
+        avail_tree["gpui_focus"].as_str().is_some(),
+        "focus must remain valid after sync Retry load unmounts"
+    );
+    assert!(find_node_by_element_id(&avail_tree, &retry_load_id).is_none());
+    let mine_cell = find_node_by_element_id(&avail_tree, &mine_cell_id).expect("mine cell");
+    assert_eq!(mine_cell["aria"]["role"], "Label");
+    assert_eq!(
+        mine_cell["aria"]["value"].as_str(),
+        Some(format!("Yours, Description: {mine_body}").as_str()),
+        "sync mine AccessKit value must expose complete differing suffix beyond 500 chars"
+    );
+    let server_cell = find_node_by_element_id(&avail_tree, &other_cell_id).expect("server cell");
+    assert_eq!(server_cell["aria"]["role"], "Label");
+    assert_eq!(
+        server_cell["aria"]["value"].as_str(),
+        Some(format!("Server, Description: {server_body}").as_str()),
+        "sync server AccessKit value must expose complete differing suffix beyond 500 chars"
+    );
+    for enabled_id in [&copy_mine_id, &copy_other_id, &retry_id, &drop_id] {
+        let node = find_node_by_element_id(&avail_tree, enabled_id).expect(enabled_id);
+        assert!(
+            node_is_actionable(node),
+            "{enabled_id} must be actionable once server comparison loads"
+        );
+    }
+
+    let _ = tab_until(&mut desk.cx, &copy_other_id, false);
+    desk.cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "sentinel-sync-space".into(),
+    ));
+    press_key(&mut desk.cx, "space");
+    assert_eq!(
+        desk.cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(server_body.as_str()),
+        "Space on sync Copy server must copy verbatim server text"
+    );
+    assert!(!desk.cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    let _ = tab_until(&mut desk.cx, &drop_id, false);
+    press_key(&mut desk.cx, "enter");
+    assert!(desk.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut desk.cx)).and_then(element_name),
+        Some("sync-cancel-drop")
+    );
+
+    server.delete_task("work", &task.uid, today()).unwrap();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    let _ = wait_a11y_pred(
+        &mut desk.cx,
+        "server value gone while drop dialog open",
+        |tree| {
+            find_node_by_element_id(tree, &other_status_id).is_some_and(|node| {
+                node["aria"]["value"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no longer available")
+            })
+        },
+    );
+
+    let _ = tab_until(&mut desk.cx, "sync-confirm-drop", false);
+    press_key(&mut desk.cx, "enter");
+    assert!(!desk.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(queue.problems().unwrap().len(), 1);
+    assert!(
+        desk.toast().contains("server version changed"),
+        "expected stale drop refusal toast, got: {}",
+        desk.toast()
+    );
+    let after_stale = a11y_tree(&mut desk.cx);
+    assert_eq!(
+        focused_node(&after_stale).and_then(element_name),
+        Some(drop_id.as_str()),
+        "stale drop refusal must restore keyboard focus to sync-drop trigger"
+    );
+    let updated_drop = find_node_by_element_id(&after_stale, &drop_id).expect("updated drop");
+    assert!(
+        updated_drop["aria"]["label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Drop for ")
+    );
+    let _ = tab_until(&mut desk.cx, &copy_mine_id, true);
+}

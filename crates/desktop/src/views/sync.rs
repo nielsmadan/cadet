@@ -2,12 +2,15 @@ use crate::service::ProjectSnapshot;
 use crate::state::AppModel;
 use crate::task_changes::task_number_label;
 use crate::theme::CadetPalette;
-use crate::views::a11y::accessible_toggle;
+use crate::views::a11y::{
+    accessible_button, accessible_button_with_focus, accessible_heading, accessible_label_node,
+    accessible_toggle, is_cadet_control_context, live_alert, live_status,
+};
 use crate::views::conflict::{
     ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
     ordered_task_fields, render_comparison, task_field_content, task_field_label,
 };
-use crate::views::glyphs::{clickable, svg_icon};
+use crate::views::glyphs::svg_icon;
 use crate::window::CadetWindow;
 use cadet_app::outbox::{
     OutboxProblem, OutboxProject, ProblemResolution, TaskChange, WaitingChange,
@@ -15,12 +18,20 @@ use cadet_app::outbox::{
 use cadet_core::{Task, TaskKey, merge::TaskField};
 use cadet_sources::outbox::client_project_id;
 use gpui::{
-    AnyElement, AnyView, App, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyView, App, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 use std::collections::BTreeSet;
+
+pub(crate) fn task_key_accessible_name(key: &TaskKey) -> String {
+    if key.number == 0 {
+        "Waiting for a task number".into()
+    } else {
+        key.to_string()
+    }
+}
 
 pub(crate) fn task_number(
     key: &TaskKey,
@@ -268,12 +279,16 @@ pub(crate) fn page(
         .chain(status.problems.iter().map(|row| &row.project))
         .collect();
     v_flex()
+        .id("sync-page-root")
         .flex_1()
         .min_h_0()
         .min_w_0()
         .bg(palette.canvas)
         .child(
             h_flex()
+                .id("sync-page-header")
+                .role(Role::Toolbar)
+                .aria_label("Task sync actions")
                 .h(px(44.))
                 .flex_shrink_0()
                 .px(px(16.))
@@ -281,20 +296,27 @@ pub(crate) fn page(
                 .items_center()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(action("sync-back", "Back", palette, move |window, cx| {
-                    let _ = back.update(cx, |view, cx| view.set_sync_page(false, window, cx));
-                }))
+                .child(action_with_aria(
+                    "sync-back",
+                    "Back",
+                    "Back from Task sync",
+                    palette,
+                    move |window, cx| {
+                        let _ = back.update(cx, |view, cx| view.set_sync_page(false, window, cx));
+                    },
+                ))
                 .child(
-                    div()
+                    accessible_heading("sync-page-heading", 1, "Task sync")
                         .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Task sync"),
+                        .font_weight(FontWeight::SEMIBOLD),
                 ),
         )
         .child(
             v_flex()
                 .id("sync-page")
                 .debug_selector(|| "sync-page".into())
+                .role(Role::Region)
+                .aria_label("Task sync")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -302,17 +324,16 @@ pub(crate) fn page(
                 .py(px(16.))
                 .gap(px(16.))
                 .when_some(status.error.clone(), |area, error| {
-                    area.child(div().text_color(palette.danger).child(error))
+                    area.child(live_alert("sync-page-error", error).text_color(palette.danger))
                 })
                 .when(projects.is_empty() && status.error.is_none(), |area| {
                     area.child(
-                        div()
+                        live_status("sync-page-empty", "All changes are up to date.")
                             .text_color(palette.text_muted)
-                            .text_size(px(13.))
-                            .child("All changes are up to date."),
+                            .text_size(px(13.)),
                     )
                 })
-                .children(projects.into_iter().map(|target| {
+                .children(projects.into_iter().enumerate().map(|(proj_idx, target)| {
                     let waiting = status.waiting.iter().filter(|row| &row.project == target);
                     let count = waiting.clone().count();
                     let problems = status.problems.iter().filter(|row| &row.project == target);
@@ -322,52 +343,74 @@ pub(crate) fn page(
                     let reason = blocked_reason(model, target);
                     let retry = weak.clone();
                     let retry_target = target.clone();
+                    let try_aria = format!("Try syncing {name} now");
                     v_flex()
+                        .id(format!("sync-project-section-{proj_idx}"))
+                        .role(Role::Region)
+                        .aria_label(name.clone())
                         .gap(px(8.))
                         .child(
                             h_flex()
                                 .items_center()
                                 .gap(px(10.))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(13.))
-                                        .child(name),
+                                    accessible_heading(
+                                        format!("sync-project-heading-{proj_idx}"),
+                                        2,
+                                        name.clone(),
+                                    )
+                                    .flex_1()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.)),
                                 )
                                 .when(count > 0, |row| {
                                     row.child(
-                                        div()
-                                            .text_color(palette.text_muted)
-                                            .text_size(px(12.))
-                                            .child(waiting_label(count)),
+                                        accessible_label_node(
+                                            format!("sync-project-waiting-{proj_idx}"),
+                                            waiting_label(count),
+                                        )
+                                        .text_color(palette.text_muted)
+                                        .text_size(px(12.)),
                                     )
-                                    .child(action(
-                                        format!("sync-try-{}", client_project_id(target)),
-                                        "Try now",
-                                        palette,
-                                        move |_, cx| {
-                                            let _ = retry.update(cx, |view, cx| {
-                                                view.try_sync_project(retry_target.clone(), cx)
-                                            });
-                                        },
-                                    ))
+                                    .child({
+                                        let cid = client_project_id(target);
+                                        action_button_with_selector(
+                                            format!("sync-try-{proj_idx}-{cid}"),
+                                            format!("sync-try-{cid}"),
+                                            "Try now",
+                                            try_aria,
+                                            true,
+                                            palette,
+                                            move |_, cx| {
+                                                let _ = retry.update(cx, |view, cx| {
+                                                    view.try_sync_project(retry_target.clone(), cx)
+                                                });
+                                            },
+                                        )
+                                    })
                                 }),
                         )
                         .when_some(reason, |section, reason| {
                             section.child(
-                                div()
+                                live_status(format!("sync-project-blocked-{proj_idx}"), reason)
                                     .text_color(palette.warning)
-                                    .text_size(px(12.))
-                                    .child(reason),
+                                    .text_size(px(12.)),
                             )
                         })
-                        .children(
-                            problems.map(|problem| {
-                                problem_card(model, problem, pane_size, palette, &weak)
-                            }),
+                        .child(
+                            v_flex()
+                                .id(format!("sync-project-cards-{proj_idx}"))
+                                .role(Role::List)
+                                .aria_label(format!("{name} sync items"))
+                                .gap(px(8.))
+                                .children(problems.map(|problem| {
+                                    problem_card(model, problem, pane_size, palette, &weak)
+                                }))
+                                .children(
+                                    waiting
+                                        .map(|change| waiting_card(model, change, palette, &weak)),
+                                ),
                         )
-                        .children(waiting.map(|change| waiting_card(model, change, palette, &weak)))
                 })),
         )
         .into_any_element()
@@ -429,8 +472,33 @@ fn task_label(model: &AppModel, project: &OutboxProject, change: &TaskChange) ->
     format!("{} · {}", task_number_label(&key), task.title)
 }
 
-fn card(palette: &CadetPalette, title: String, operation: String) -> gpui::Div {
+fn task_accessible_label(model: &AppModel, project: &OutboxProject, change: &TaskChange) -> String {
+    let task = change.task();
+    let key = target_project(model, project)
+        .and_then(|p| p.remote.as_ref())
+        .map_or_else(
+            || task.key.clone(),
+            |remote| remote.names.client_key(&task.key).into_owned(),
+        );
+    if key.number == 0 {
+        format!("{} (waiting for a task number)", task.title)
+    } else {
+        format!("{key} · {}", task.title)
+    }
+}
+
+fn card(
+    card_id: &str,
+    palette: &CadetPalette,
+    title: String,
+    aria_title: &str,
+    operation: String,
+) -> Stateful<gpui::Div> {
+    let summary = format!("{aria_title}, {operation}");
     v_flex()
+        .id(format!("sync-card-{card_id}"))
+        .role(Role::ListItem)
+        .aria_label(summary)
         .gap(px(6.))
         .p(px(12.))
         .rounded(px(7.))
@@ -439,15 +507,18 @@ fn card(palette: &CadetPalette, title: String, operation: String) -> gpui::Div {
         .bg(palette.surface)
         .child(
             div()
+                .id(format!("sync-card-title-{card_id}"))
+                .role(Role::Heading)
+                .aria_level(3)
+                .aria_label(aria_title.to_owned())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(13.))
                 .child(title),
         )
         .child(
-            div()
+            accessible_label_node(format!("sync-card-op-{card_id}"), operation)
                 .text_size(px(12.))
-                .text_color(palette.text_secondary)
-                .child(operation),
+                .text_color(palette.text_secondary),
         )
 }
 
@@ -459,30 +530,43 @@ fn waiting_card(
 ) -> AnyElement {
     let change = change.clone();
     let weak = weak.clone();
+    let card_id = format!("waiting-{}", change.id.as_str());
+    let title = task_label(model, &change.project, &change.change);
+    let aria_title = task_accessible_label(model, &change.project, &change.change);
+    let take_back_aria = format!("Take back {aria_title}");
     card(
+        &card_id,
         palette,
-        task_label(model, &change.project, &change.change),
+        title,
+        &aria_title,
         change_label(&change.change),
     )
     .child(if change.can_take_back {
         h_flex()
-            .child(action(
+            .child(action_with_aria(
                 format!("take-back-{}", change.id.as_str()),
                 "Take back",
+                take_back_aria,
                 palette,
-                move |_, cx| {
+                move |window, cx| {
+                    let was_control = is_cadet_control_context(window);
                     let _ = weak.update(cx, |view, cx| {
-                        view.take_back_sync_change(change.project.clone(), change.id.clone(), cx)
+                        view.take_back_sync_change(change.project.clone(), change.id.clone(), cx);
+                        if was_control {
+                            view.restore_root_focus_after_control(window, cx);
+                        }
                     });
                 },
             ))
             .into_any_element()
     } else {
-        div()
-            .text_size(px(12.))
-            .text_color(palette.text_muted)
-            .child("This change may already have reached the server.")
-            .into_any_element()
+        accessible_label_node(
+            format!("sync-waiting-sent-{}", change.id.as_str()),
+            "This change may already have reached the server.",
+        )
+        .text_size(px(12.))
+        .text_color(palette.text_muted)
+        .into_any_element()
     })
     .into_any_element()
 }
@@ -550,25 +634,37 @@ fn problem_card(
     let max_body_height = (f32::from(pane_size.height) - 360.0).clamp(96.0, 320.0);
     let fields = sync_comparison_fields(problem, server);
     let scope = format!("sync-conflict-{}", problem.id.as_str());
-
+    let card_id = format!("problem-{}", problem.id.as_str());
+    let title = task_label(model, &problem.project, &problem.change);
+    let aria_title = task_accessible_label(model, &problem.project, &problem.change);
+    let retry_load_title = aria_title.clone();
+    let retry_title = aria_title.clone();
+    let drop_title = aria_title.clone();
+    let reason_selector = reason.clone();
     card(
+        &card_id,
         palette,
-        task_label(model, &problem.project, &problem.change),
+        title,
+        &aria_title,
         change_label(&problem.change),
     )
     .child(
-        div()
-            .text_size(px(12.))
-            .text_color(palette.warning)
-            .child("Could not be saved on the server"),
+        live_alert(
+            format!("sync-problem-banner-{}", problem.id.as_str()),
+            "Could not be saved on the server",
+        )
+        .text_size(px(12.))
+        .text_color(palette.warning),
     )
     .child(
-        div()
-            .debug_selector(|| format!("sync-reason-{reason}"))
-            .text_size(px(12.))
-            .whitespace_normal()
-            .text_color(palette.text_secondary)
-            .child(reason.clone()),
+        accessible_label_node(
+            format!("sync-problem-reason-{}", problem.id.as_str()),
+            reason,
+        )
+        .debug_selector(move || format!("sync-reason-{reason_selector}"))
+        .text_size(px(12.))
+        .whitespace_normal()
+        .text_color(palette.text_secondary),
     )
     .when(use_mine || problem.change.after().is_some(), |item| {
         item.child(render_comparison(ConflictComparisonProps {
@@ -589,13 +685,14 @@ fn problem_card(
             .flex_wrap()
             .gap(px(6.))
             .when(can_retry_load, |row| {
-                row.child(action(
+                row.child(action_with_aria(
                     format!("sync-conflict-{}-retry-load", problem.id.as_str()),
                     "Retry load",
+                    format!("Retry loading server version for {retry_load_title}"),
                     palette,
-                    move |_, cx| {
+                    move |window, cx| {
                         let _ = weak_retry_load.update(cx, |view, cx| {
-                            view.retry_sync_comparison(retry_load_project.clone(), cx);
+                            view.retry_sync_comparison(retry_load_project.clone(), window, cx);
                         });
                     },
                 ))
@@ -607,11 +704,14 @@ fn problem_card(
                     ProblemResolution::CloseAnyway => "Close anyway",
                     _ => "Retry",
                 };
-                row.child(action(
+                let aria_label = format!("{label} for {retry_title}");
+                row.child(action_with_aria(
                     format!("sync-retry-{}", retry.id.as_str()),
                     label,
+                    aria_label,
                     palette,
-                    move |_, cx| {
+                    move |window, cx| {
+                        let was_control = is_cadet_control_context(window);
                         let _ = weak_retry.update(cx, |view, cx| {
                             view.resolve_sync_problem(
                                 retry.project.clone(),
@@ -619,14 +719,18 @@ fn problem_card(
                                 resolution,
                                 shown.clone(),
                                 cx,
-                            )
+                            );
+                            if was_control {
+                                view.restore_root_focus_after_control(window, cx);
+                            }
                         });
                     },
                 ))
             })
-            .child(action_button(
+            .child(action_button_with_aria(
                 format!("sync-drop-{}", discard.id.as_str()),
                 drop_label,
+                format!("{drop_label} for {drop_title}"),
                 can_drop,
                 palette,
                 move |window, cx| {
@@ -733,38 +837,87 @@ pub(crate) fn action(
     palette: &CadetPalette,
     click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    action_button(id, label, true, palette, click)
+    action_with_aria(id, label, label, palette, click)
 }
 
-fn action_button(
+pub(crate) fn action_with_aria(
     id: impl Into<String>,
     label: &'static str,
+    aria_label: impl Into<SharedString>,
+    palette: &CadetPalette,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    action_button_with_aria(id, label, aria_label, true, palette, click)
+}
+
+fn action_button_with_aria(
+    id: impl Into<String>,
+    label: &'static str,
+    aria_label: impl Into<SharedString>,
     enabled: bool,
     palette: &CadetPalette,
     click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = id.into();
-    let accent = palette.accent;
-    let button = div()
-        .id(id.clone())
-        .debug_selector(move || id)
-        .role(gpui::Role::Button)
-        .aria_label(label)
-        .when(enabled, |el| {
-            el.focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.border_color(accent))
-        })
-        .px(px(8.))
-        .py(px(4.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface_elevated)
-        .text_size(px(12.));
-    clickable(button, enabled, palette.surface_hover, click)
-        .child(label)
-        .into_any_element()
+    action_button_with_selector(id.clone(), id, label, aria_label, enabled, palette, click)
+}
+
+fn action_button_with_selector(
+    id: impl Into<String>,
+    selector: String,
+    label: &'static str,
+    aria_label: impl Into<SharedString>,
+    enabled: bool,
+    palette: &CadetPalette,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let hover = palette.surface_hover;
+    accessible_button(
+        div().id(id.into()).debug_selector(move || selector),
+        aria_label,
+        enabled,
+        palette,
+        click,
+    )
+    .px(px(8.))
+    .py(px(4.))
+    .rounded(px(5.))
+    .border_1()
+    .border_color(palette.border)
+    .bg(palette.surface_elevated)
+    .text_size(px(12.))
+    .when(enabled, |item| item.hover(move |s| s.bg(hover)))
+    .when(!enabled, |item| item.opacity(0.45))
+    .child(label)
+    .into_any_element()
+}
+
+pub(crate) fn action_with_focus(
+    id: impl Into<String>,
+    label: &'static str,
+    focus: &FocusHandle,
+    palette: &CadetPalette,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = id.into();
+    accessible_button_with_focus(
+        div().id(id.clone()).debug_selector(move || id),
+        focus,
+        label,
+        true,
+        palette,
+        click,
+    )
+    .px(px(8.))
+    .py(px(4.))
+    .rounded(px(5.))
+    .border_1()
+    .border_color(palette.border)
+    .bg(palette.surface_elevated)
+    .text_size(px(12.))
+    .hover(|item| item.bg(palette.surface_hover))
+    .child(label)
+    .into_any_element()
 }
 
 #[cfg(test)]

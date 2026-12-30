@@ -2,15 +2,166 @@ use super::{CadetWindow, ProjectSnapshot, ServiceError, WorkerCommand, WorkerEnq
 use crate::service::{QueuedMutation, TagChange, TaskQueue, TaskRef};
 use crate::task_changes;
 use crate::task_sync::{RetryTargets, SyncEvent};
+use crate::theme::CadetPalette;
+use crate::views::a11y::{accessible_label_node, is_cadet_control_context, live_alert};
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, open_owned_dialog};
 use crate::worker::CommandReply;
 use cadet_app::outbox::{ChangeId, OutboxProject, ProblemResolution};
 use gpui::{
-    AppContext as _, Context, IntoElement as _, ParentElement as _, Styled as _, Window, div, px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_shortcutkit::GpuiShortcutRegistry;
 use std::{cell::RefCell, rc::Rc};
+
+struct HoldReasonDialogView {
+    reason: Entity<InputState>,
+    error: Option<String>,
+    task: TaskRef,
+    palette: CadetPalette,
+    close: CloseSlot,
+    weak: WeakEntity<CadetWindow>,
+    _sub: Subscription,
+}
+
+impl HoldReasonDialogView {
+    fn new(
+        registry: Entity<GpuiShortcutRegistry>,
+        task: TaskRef,
+        palette: CadetPalette,
+        close: CloseSlot,
+        weak: WeakEntity<CadetWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reason =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Reason for blocking this task"));
+        let sub = cx.subscribe_in(
+            &reason,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    if this.error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit(window, cx);
+                }
+                InputEvent::Blur => {}
+            },
+        );
+        Self {
+            reason,
+            error: None,
+            task,
+            palette,
+            close,
+            weak,
+            _sub: sub,
+        }
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        let _ = self.weak.update(cx, |view, cx| {
+            if !window.has_active_dialog(cx) {
+                view.dialog_was_open = false;
+                view.restore_keyboard_focus(window, cx);
+            }
+        });
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.reason.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            self.error = Some("Enter a reason for blocking this task.".into());
+            self.reason
+                .update(cx, |reason, cx| reason.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let changes = cadet_app::TaskChanges {
+            state: Some("blocked".into()),
+            fields: [(
+                "hold_reason".into(),
+                Some(cadet_core::FieldValue::Str(text)),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        let task = self.task.clone();
+        let _ = self.weak.update(cx, |view, cx| {
+            if !window.has_active_dialog(cx) {
+                view.dialog_was_open = false;
+                view.restore_keyboard_focus(window, cx);
+            }
+            view.change_task(task, changes, TagChange::default(), cx);
+        });
+    }
+}
+
+impl Render for HoldReasonDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak_keys = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let weak_submit = cx.weak_entity();
+        gpui_component::v_flex()
+            .id("hold-reason-dialog")
+            .role(Role::Group)
+            .aria_label("Why is this task blocked?")
+            .p(px(12.))
+            .gap(px(12.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    let _ = weak_keys.update(cx, |this, cx| this.cancel(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(Input::new(&self.reason).aria_label("Reason for blocking this task"))
+            .when_some(self.error.clone(), |el, error| {
+                el.child(
+                    live_alert("hold-reason-error", error)
+                        .text_size(px(12.))
+                        .text_color(palette.danger),
+                )
+            })
+            .child(
+                gpui_component::h_flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(crate::views::sync::action(
+                        "hold-reason-cancel",
+                        "Cancel",
+                        &palette,
+                        move |window, cx| {
+                            let _ = weak_cancel.update(cx, |this, cx| this.cancel(window, cx));
+                        },
+                    ))
+                    .child(crate::views::sync::action(
+                        "hold-reason-save",
+                        "Move to blocked",
+                        &palette,
+                        move |window, cx| {
+                            let _ = weak_submit.update(cx, |this, cx| this.submit(window, cx));
+                        },
+                    )),
+            )
+    }
+}
 
 impl CadetWindow {
     pub(crate) fn refresh_source_now(&mut self, source: &str, cx: &mut Context<Self>) {
@@ -60,38 +211,58 @@ impl CadetWindow {
             );
             return;
         }
+        self.snapshot_page_focus(window, cx);
         let close: CloseSlot = Rc::new(RefCell::new(None));
         let actions = close.clone();
         let weak = cx.weak_entity();
         let palette = self.palette;
+        let cancel_focus = cx.focus_handle();
+        let initial_cancel = cancel_focus.clone();
         let (_, dismiss) = open_owned_dialog(
             self.shortcuts.registry.clone(),
             OwnedDialogSpec {
                 title: "Drop this change?".into(),
                 width: 410.,
-                initial_focus: Rc::new(|_, _| {}),
+                initial_focus: Rc::new(move |window, cx| {
+                    initial_cancel.focus(window, cx);
+                }),
                 body: Rc::new(move |_, _| {
                     let cancel = actions.clone();
+                    let cancel_weak = weak.clone();
                     let confirm = actions.clone();
                     let (project, id, shown, weak) =
                         (project.clone(), id.clone(), shown.clone(), weak.clone());
+                    let cancel_focus = cancel_focus.clone();
                     gpui_component::v_flex()
+                        .id("sync-drop-dialog")
+                        .role(Role::Group)
+                        .aria_label("Drop this change?")
                         .gap(px(14.))
                         .p(px(12.))
                         .text_size(px(13.))
-                        .child(div().child("This removes your saved change from the list."))
+                        .child(accessible_label_node(
+                            "sync-drop-message",
+                            "This removes your saved change from the list.",
+                        ))
                         .child(
                             gpui_component::h_flex()
                                 .justify_end()
                                 .gap(px(8.))
-                                .child(crate::views::sync::action(
+                                .child(crate::views::sync::action_with_focus(
                                     "sync-cancel-drop",
                                     "Cancel",
+                                    &cancel_focus,
                                     &palette,
                                     move |window, cx| {
-                                        if let Some(close) = cancel.borrow().as_ref() {
+                                        if let Some(close) = cancel.borrow().clone() {
                                             close(window, cx);
                                         }
+                                        let _ = cancel_weak.update(cx, |view, cx| {
+                                            if !window.has_active_dialog(cx) {
+                                                view.dialog_was_open = false;
+                                                view.restore_keyboard_focus(window, cx);
+                                            }
+                                        });
                                     },
                                 ))
                                 .child(crate::views::sync::action(
@@ -99,16 +270,25 @@ impl CadetWindow {
                                     "Drop change",
                                     &palette,
                                     move |window, cx| {
-                                        if let Some(close) = confirm.borrow().as_ref() {
+                                        if let Some(close) = confirm.borrow().clone() {
                                             close(window, cx);
                                         }
                                         let _ = weak.update(cx, |view, cx| {
-                                            view.resolve_sync_drop(
+                                            let dropped = view.resolve_sync_drop(
                                                 project.clone(),
                                                 id.clone(),
                                                 shown.clone(),
                                                 cx,
-                                            )
+                                            );
+                                            if !window.has_active_dialog(cx) {
+                                                view.dialog_was_open = false;
+                                                if dropped {
+                                                    view.focus_handle.focus(window, cx);
+                                                    view.remember_root_focus();
+                                                } else {
+                                                    view.restore_keyboard_focus(window, cx);
+                                                }
+                                            }
                                         });
                                     },
                                 )),
@@ -129,16 +309,17 @@ impl CadetWindow {
         id: ChangeId,
         shown: Option<Box<cadet_core::Task>>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.sync_drop_matches_shown(&id, shown.as_deref()) {
             self.show_toast(
                 "The server version changed while this dialog was open; review it before dropping.",
                 true,
                 cx,
             );
-            return;
+            return false;
         }
         self.resolve_sync_problem(project, id, ProblemResolution::Drop, None, cx);
+        true
     }
 
     pub(super) fn ask_for_hold_reason(
@@ -173,80 +354,30 @@ impl CadetWindow {
         let (registry, palette) = (self.shortcuts.registry.clone(), self.palette);
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                let reason = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Reason for blocking this task")
-                });
-                let focus = reason.clone();
+                let _ = weak.update(cx, |view, cx| view.snapshot_page_focus(window, cx));
                 let close: CloseSlot = Rc::new(RefCell::new(None));
-                let actions = close.clone();
+                let view = cx.new(|cx| {
+                    HoldReasonDialogView::new(
+                        registry.clone(),
+                        task,
+                        palette,
+                        close.clone(),
+                        weak,
+                        window,
+                        cx,
+                    )
+                });
+                let focus_input = view.read(cx).reason.clone();
+                let render_view = view.clone();
                 let (_, dismiss) = open_owned_dialog(
                     registry,
                     OwnedDialogSpec {
                         title: "Why is this task blocked?".into(),
                         width: 410.,
                         initial_focus: Rc::new(move |window, cx| {
-                            focus.update(cx, |reason, cx| reason.focus(window, cx))
+                            focus_input.update(cx, |reason, cx| reason.focus(window, cx))
                         }),
-                        body: Rc::new(move |_, _| {
-                            let (reason, task, weak) = (reason.clone(), task.clone(), weak.clone());
-                            let cancel = actions.clone();
-                            let submit = actions.clone();
-                            gpui_component::v_flex()
-                                .p(px(12.))
-                                .gap(px(12.))
-                                .child(Input::new(&reason))
-                                .child(
-                                    gpui_component::h_flex()
-                                        .justify_end()
-                                        .gap(px(8.))
-                                        .child(crate::views::sync::action(
-                                            "hold-reason-cancel",
-                                            "Cancel",
-                                            &palette,
-                                            move |window, cx| {
-                                                if let Some(close) = cancel.borrow().as_ref() {
-                                                    close(window, cx);
-                                                }
-                                            },
-                                        ))
-                                        .child(crate::views::sync::action(
-                                            "hold-reason-save",
-                                            "Move to blocked",
-                                            &palette,
-                                            move |window, cx| {
-                                                let text =
-                                                    reason.read(cx).value().trim().to_owned();
-                                                if text.is_empty() {
-                                                    reason.update(cx, |reason, cx| {
-                                                        reason.focus(window, cx)
-                                                    });
-                                                    return;
-                                                }
-                                                let changes = cadet_app::TaskChanges {
-                                                    state: Some("blocked".into()),
-                                                    fields: [(
-                                                        "hold_reason".into(),
-                                                        Some(cadet_core::FieldValue::Str(text)),
-                                                    )]
-                                                    .into(),
-                                                    ..Default::default()
-                                                };
-                                                if let Some(close) = submit.borrow().as_ref() {
-                                                    close(window, cx);
-                                                }
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    view.change_task(
-                                                        task.clone(),
-                                                        changes,
-                                                        TagChange::default(),
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        )),
-                                )
-                                .into_any_element()
-                        }),
+                        body: Rc::new(move |_, _| render_view.clone().into_any_element()),
                         on_dismiss: None,
                     },
                     window,
@@ -285,7 +416,24 @@ impl CadetWindow {
         cx.notify();
     }
 
-    pub(crate) fn retry_sync_comparison(&mut self, project: OutboxProject, cx: &mut Context<Self>) {
+    pub(crate) fn restore_root_focus_after_control(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.has_active_dialog(cx) {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
+        }
+    }
+
+    pub(crate) fn retry_sync_comparison(
+        &mut self,
+        project: OutboxProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_control = is_cadet_control_context(window);
         let id = cadet_sources::outbox::client_project_id(&project);
         if self.model.project_snapshot(&id).is_some_and(|p| {
             cadet_sources::outbox::target(&p.project)
@@ -295,6 +443,9 @@ impl CadetWindow {
             self.request_refresh_project(&id, cx);
         }
         self.task_sync.refresh_comparisons();
+        if was_control {
+            self.restore_root_focus_after_control(window, cx);
+        }
         cx.notify();
     }
 

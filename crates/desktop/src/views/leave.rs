@@ -2,13 +2,17 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, v_flex};
 use gpui_shortcutkit::GpuiShortcutRegistry;
 
 use crate::theme::CadetPalette;
+use crate::views::a11y::{
+    accessible_button, accessible_heading, accessible_label_node, accessible_primary_button,
+    live_alert, live_status,
+};
 use crate::views::glyphs::kbd_hint;
 use crate::views::triage::{CloseDialogFn, DismissDialogFn, OwnedDialogSpec, open_owned_dialog};
 
@@ -134,6 +138,7 @@ pub struct LeaveDialog {
     palette: CadetPalette,
     on_answer: AnswerFn,
     focus_handle: FocusHandle,
+    refocus: bool,
 }
 
 // `on_dismiss` runs however the dialog closes, `on_answer` only for a button or its key.
@@ -152,6 +157,7 @@ pub fn open_leave_dialog(
         palette,
         on_answer: Rc::new(on_answer),
         focus_handle: cx.focus_handle(),
+        refocus: false,
     });
     let (focus_view, body_view) = (view.clone(), view.clone());
     let (_, close) = open_owned_dialog(
@@ -180,6 +186,9 @@ impl LeaveDialog {
 
     pub fn set_step(&mut self, step: LeaveStep, cx: &mut Context<Self>) {
         if self.step != step {
+            if std::mem::discriminant(&self.step) != std::mem::discriminant(&step) {
+                self.refocus = true;
+            }
             self.step = step;
             cx.notify();
         }
@@ -200,8 +209,36 @@ impl LeaveDialog {
         is_primary: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        dialog_button(id, label, keys, is_primary, &self.palette)
-            .on_click(cx.listener(move |this, _, window, cx| this.answer(answer, window, cx)))
+        let weak = cx.weak_entity();
+        dialog_button(
+            id,
+            label,
+            keys,
+            is_primary,
+            &self.palette,
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.answer(answer, window, cx));
+            },
+        )
+    }
+}
+
+fn aria_shortcut_for_hint(keys: &str) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    match keys {
+        "⌘D" => Some("Meta+D"),
+        "esc" => Some("Escape"),
+        "↩" => Some("Enter"),
+        "⌘↩" => Some("Meta+Enter"),
+        _ => None,
+    }
+    #[cfg(not(target_os = "macos"))]
+    match keys {
+        "⌘D" => Some("Control+D"),
+        "esc" => Some("Escape"),
+        "↩" => Some("Enter"),
+        "⌘↩" => Some("Control+Enter"),
+        _ => None,
     }
 }
 
@@ -211,7 +248,9 @@ pub(crate) fn dialog_button(
     keys: &str,
     is_primary: bool,
     palette: &CadetPalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let label = label.into();
     let (background, border, text, hover) = if is_primary {
         (
             palette.accent,
@@ -227,24 +266,29 @@ pub(crate) fn dialog_button(
             palette.surface_hover,
         )
     };
-    h_flex()
-        .id(id)
-        .debug_selector(move || id.into())
-        .h(px(28.))
-        .px(px(10.))
-        .gap(px(6.))
-        .items_center()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .text_size(px(12.))
-        .text_color(text)
-        .when(is_primary, |el| el.font_weight(FontWeight::MEDIUM))
-        .child(label.into())
-        .child(kbd_hint(keys, palette))
+    let base = h_flex().id(id).debug_selector(move || id.into());
+    let btn = if is_primary {
+        accessible_primary_button(base, label.clone(), true, palette, on_click)
+    } else {
+        accessible_button(base, label.clone(), true, palette, on_click)
+    };
+    btn.when_some(aria_shortcut_for_hint(keys), |el, shortcut| {
+        el.aria_keyshortcuts(shortcut)
+    })
+    .h(px(28.))
+    .px(px(10.))
+    .gap(px(6.))
+    .items_center()
+    .rounded(px(5.))
+    .border_1()
+    .border_color(border)
+    .bg(background)
+    .hover(move |s| s.bg(hover))
+    .text_size(px(12.))
+    .text_color(text)
+    .when(is_primary, |el| el.font_weight(FontWeight::MEDIUM))
+    .child(label)
+    .child(kbd_hint(keys, palette))
 }
 
 impl Focusable for LeaveDialog {
@@ -254,13 +298,19 @@ impl Focusable for LeaveDialog {
 }
 
 impl Render for LeaveDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.refocus {
+            self.refocus = false;
+            self.focus_handle.focus(window, cx);
+        }
         let palette = self.palette;
         let primary = self.step.primary(self.how);
         let goes_back = primary.is_some_and(|(_, answer)| answer == LeaveAnswer::Stay);
 
         v_flex()
             .id("leave-dialog")
+            .role(Role::Group)
+            .aria_label(self.step.headline(self.how))
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(16.))
@@ -269,7 +319,11 @@ impl Render for LeaveDialog {
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                     let keystroke = &event.keystroke;
                     let answer = match keystroke.key.as_str() {
-                        "enter" if !keystroke.modifiers.modified() => {
+                        "enter"
+                            if !keystroke.modifiers.modified()
+                                && this.focus_handle.is_focused(window)
+                                && !window.default_prevented() =>
+                        {
                             primary.map(|(_, answer)| answer)
                         }
                         "escape" if !keystroke.modifiers.modified() => Some(LeaveAnswer::Stay),
@@ -285,19 +339,39 @@ impl Render for LeaveDialog {
             .child(
                 v_flex()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(self.step.headline(self.how)),
-                    )
-                    .children(self.step.details(self.how).into_iter().map(|line| {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .child(line)
-                    })),
+                    .child(match &self.step {
+                        LeaveStep::Unsaved => accessible_heading(
+                            "leave-dialog-unsaved-headline",
+                            2,
+                            self.step.headline(self.how),
+                        )
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .into_any_element(),
+                        LeaveStep::Waiting { .. } => live_status(
+                            "leave-dialog-waiting-headline",
+                            self.step.headline(self.how),
+                        )
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .into_any_element(),
+                        LeaveStep::Failed { .. } => {
+                            live_alert("leave-dialog-failed-headline", self.step.headline(self.how))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .into_any_element()
+                        }
+                    })
+                    .children(self.step.details(self.how).into_iter().enumerate().map(
+                        |(idx, line)| {
+                            accessible_label_node(format!("leave-dialog-detail-{idx}"), line)
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                        },
+                    )),
             )
             .child(
                 h_flex()

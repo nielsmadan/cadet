@@ -440,8 +440,16 @@ impl CommandContext {
                 .enumerate()
                 .filter_map(|(idx, row)| {
                     let info = task_info_from_row(row);
-                    let key = crate::task_changes::task_number_label(&info.task_ref.key);
-                    let display_name = format!("{key} · {}", info.title);
+                    let key = if info.task_ref.key.number > 0 {
+                        info.task_ref.key.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let display_name = if key.is_empty() {
+                        info.title.clone()
+                    } else {
+                        format!("{key} · {}", info.title)
+                    };
                     let subtitle = format!("{} · {}", info.project_name, info.state);
                     let mut best = fuzzy.score_pattern(&pattern, &display_name);
                     best = max_score(best, fuzzy.score_pattern(&pattern, &subtitle));
@@ -750,7 +758,11 @@ impl CommandProvider for CadetCommandProvider {
 
         if let Some(focused) = &ctx.focused_task {
             let task = &focused.info;
-            let key = crate::task_changes::task_number_label(&task.task_ref.key);
+            let key = if task.task_ref.key.number == 0 {
+                "Task".to_string()
+            } else {
+                task.task_ref.key.to_string()
+            };
             let base_id = format!("{}/{}", task.task_ref.project_id, task.task_ref.uid);
 
             for state in &focused.allowed_transitions {
@@ -862,19 +874,26 @@ impl CommandProvider for CadetCommandProvider {
         }
 
         for task in ctx.tasks.iter().take(MAX_TASK_COMMANDS) {
-            let key = crate::task_changes::task_number_label(&task.task_ref.key);
+            let (display_name, key_keyword) = if task.task_ref.key.number == 0 {
+                (task.title.clone(), None)
+            } else {
+                let key = task.task_ref.key.to_string();
+                (format!("{key} · {}", task.title), Some(key))
+            };
             let mut keywords = vec![
-                key.clone(),
                 task.task_ref.project_id.clone(),
                 task.project_name.clone(),
                 task.project_prefix.clone(),
                 task.state.clone(),
             ];
+            if let Some(key) = key_keyword {
+                keywords.insert(0, key);
+            }
             keywords.extend(task.tags.iter().cloned());
             keywords.extend(task.field_values.iter().cloned());
             commands.push(make_command(
                 format!("task:{}/{}", task.task_ref.project_id, task.task_ref.uid),
-                format!("{key} · {}", task.title),
+                display_name,
                 Some(format!("{} · {}", task.project_name, task.state)),
                 keywords,
                 handler.clone(),
@@ -1557,9 +1576,9 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn render_notice(label: String, cx: &App) -> AnyElement {
+    fn render_notice(id: &'static str, label: String, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        div()
+        crate::views::a11y::live_alert(id, label)
             .w_full()
             .px_3()
             .py_2()
@@ -1568,7 +1587,6 @@ impl SettingsWindow {
             .border_color(theme.warning)
             .text_xs()
             .text_color(theme.warning)
-            .child(label)
             .into_any_element()
     }
 }
@@ -1592,11 +1610,17 @@ impl Render for SettingsWindow {
         let shows_sources = self.shows_sources;
         let section = |label: &'static str, target: SettingsTarget| {
             let is_shown = shows_sources == (target != SettingsTarget::Shortcuts);
+            let a11y_label = if is_shown {
+                format!("{label}, current")
+            } else {
+                label.to_string()
+            };
             Button::new(label)
                 .small()
                 .ghost()
                 .selected(is_shown)
                 .label(label)
+                .accessibility_label(a11y_label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show(target.clone(), window, cx);
                 }))
@@ -1622,6 +1646,9 @@ impl Render for SettingsWindow {
                     .gap_4()
                     .child(
                         h_flex()
+                            .id("settings-nav-toolbar")
+                            .role(gpui::Role::Toolbar)
+                            .aria_label("Preferences sections")
                             .gap_1()
                             .child(section("Shortcuts", SettingsTarget::Shortcuts))
                             .child(section("Sources", SettingsTarget::Source(None))),
@@ -1629,9 +1656,19 @@ impl Render for SettingsWindow {
                     .child(
                         h_flex().gap_4().items_center().child(
                             h_flex()
+                                .id("settings-theme-group")
+                                .role(gpui::Role::Group)
+                                .aria_label("Theme")
                                 .gap_2()
                                 .items_center()
-                                .child(div().text_xs().text_color(muted).child("Theme"))
+                                .child(
+                                    crate::views::a11y::accessible_label_node(
+                                        "settings-theme-label",
+                                        "Theme",
+                                    )
+                                    .text_xs()
+                                    .text_color(muted),
+                                )
                                 .child(
                                     TabBar::new("cadet-settings-theme")
                                         .segmented()
@@ -1661,10 +1698,11 @@ impl Render for SettingsWindow {
                     .p_4()
                     .gap_3()
                     .when_some(persistence_notice, |el, msg| {
-                        el.child(Self::render_notice(msg, cx))
+                        el.child(Self::render_notice("settings-persistence-notice", msg, cx))
                     })
                     .when_some(global_error, |el, msg| {
                         el.child(Self::render_notice(
+                            "settings-global-error",
                             format!("Global hotkey unavailable: {msg}"),
                             cx,
                         ))

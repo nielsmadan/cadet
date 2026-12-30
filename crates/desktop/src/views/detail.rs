@@ -1874,17 +1874,11 @@ fn render_loading_detail(
                     palette.is_dark,
                     16.,
                 ))
-                .child({
-                    let key_label = crate::task_changes::task_number_label(&task_ref.key);
-                    let key_aria = if task_ref.key.number == 0 {
-                        format!("{key_label}, waiting for a task number")
-                    } else {
-                        key_label
-                    };
+                .child(
                     div()
                         .id("detail-loading-key")
                         .role(Role::Label)
-                        .aria_value(key_aria)
+                        .aria_value(super::sync::task_key_accessible_name(&task_ref.key))
                         .font_family(palette.mono_font)
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
@@ -1892,8 +1886,8 @@ fn render_loading_detail(
                             &task_ref.key,
                             || format!("loading-number-{}", task_ref.uid),
                             palette,
-                        ))
-                }),
+                        )),
+                ),
         )
         .child(
             live_status("detail-loading-status", "Loading task…")
@@ -2069,7 +2063,7 @@ fn render_breadcrumb(
                         .id("detail-copy-key-btn")
                         .debug_selector(|| "detail-copy-key-btn".to_string())
                         .role(Role::Label)
-                        .aria_value(format!("{key_str}, waiting for a task number"))
+                        .aria_value(super::sync::task_key_accessible_name(&task_ref.key))
                         .h(px(24.))
                         .px(px(7.))
                         .gap(px(5.))
@@ -3673,25 +3667,29 @@ fn render_prerequisite_row(
             .map(|s| state_status_category(s, false, Some(&detail.config)))
             .unwrap_or(StatusCategory::Blocked),
     };
-    let raw_key = dep
-        .key
-        .as_deref()
-        .and_then(cadet_core::TaskKey::parse)
-        .map_or_else(
-            || {
-                dep.key.clone().unwrap_or_else(|| {
-                    if dep.uid.len() > 10 {
-                        format!("{}…", &dep.uid[..10])
-                    } else {
-                        dep.uid.clone()
-                    }
-                })
-            },
-            |key| crate::task_changes::task_number_label(&key),
-        );
+    let parsed_key = dep.key.as_deref().and_then(cadet_core::TaskKey::parse);
+    let fallback_key = || {
+        dep.key.clone().unwrap_or_else(|| {
+            if dep.uid.len() > 10 {
+                format!("{}…", &dep.uid[..10])
+            } else {
+                dep.uid.clone()
+            }
+        })
+    };
+    let raw_key = parsed_key
+        .as_ref()
+        .map_or_else(fallback_key, crate::task_changes::task_number_label);
+    let aria_raw_key = parsed_key
+        .as_ref()
+        .map_or_else(fallback_key, super::sync::task_key_accessible_name);
     let key_text = match &dep.project {
         Some(proj) => format!("{proj}/{raw_key}"),
         None => raw_key,
+    };
+    let aria_key_text = match &dep.project {
+        Some(proj) => format!("{proj}/{aria_raw_key}"),
+        None => aria_raw_key,
     };
     let title_text = dep.title.clone().unwrap_or_else(|| match dep.reason {
         Some("not_loaded_yet") => "Not loaded yet".to_string(),
@@ -3720,7 +3718,7 @@ fn render_prerequisite_row(
     let content = if let Some(target_ref) = nav_ref {
         accessible_button(
             base_content,
-            format!("Open prerequisite {key_text}, {title_text}{reason_suffix}"),
+            format!("Open prerequisite {aria_key_text}, {title_text}{reason_suffix}"),
             true,
             palette,
             move |window, cx| {
@@ -3733,7 +3731,7 @@ fn render_prerequisite_row(
     } else {
         base_content
             .role(Role::Label)
-            .aria_value(format!("{key_text}, {title_text}{reason_suffix}"))
+            .aria_value(format!("{aria_key_text}, {title_text}{reason_suffix}"))
     }
     .flex_1()
     .min_w_0()
@@ -3807,7 +3805,7 @@ fn render_prerequisite_row(
                 div()
                     .id(format!("detail-remove-prereq-{idx}-{uid_id}"))
                     .debug_selector(move || rm_selector.clone()),
-                format!("Remove prerequisite {key_text}"),
+                format!("Remove prerequisite {aria_key_text}"),
                 !blocked,
                 palette,
                 move |_, cx| {
@@ -4587,17 +4585,12 @@ impl Render for PrerequisitePickerView {
                                 let target_uid = row.summary.uid.clone();
                                 let key_str =
                                     crate::task_changes::task_number_label(&row.summary.key);
-                                let option_label = if row.summary.key.number == 0 {
-                                    format!(
-                                        "{key_str}, waiting for a task number, {}, {}",
-                                        row.summary.title, row.summary.state
-                                    )
-                                } else {
-                                    format!(
-                                        "{key_str}, {}, {}",
-                                        row.summary.title, row.summary.state
-                                    )
-                                };
+                                let option_label = format!(
+                                    "{}, {}, {}",
+                                    super::sync::task_key_accessible_name(&row.summary.key),
+                                    row.summary.title,
+                                    row.summary.state
+                                );
                                 interactive_control(
                                     h_flex().id(format!("prereq-opt-{idx}-{target_uid}")),
                                     Role::ListBoxOption,
