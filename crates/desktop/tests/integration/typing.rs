@@ -272,7 +272,7 @@ fn body_edit_drops_keyboard_when_palette_leaves_page_or_edit_mode(cx: &mut TestA
 
 #[gpui::test]
 fn body_edit_keeps_keyboard_during_slow_save_and_releases_on_success(cx: &mut TestAppContext) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_direct_remote(cx, false);
     app.open_task(WORK, "remote task");
     app.enter_body_edit();
     app.type_text("edited ");
@@ -302,6 +302,45 @@ fn body_edit_keeps_keyboard_during_slow_save_and_releases_on_success(cx: &mut Te
         !app.body_focused(),
         "focus must leave body editor once save succeeds and exits edit mode"
     );
+}
+
+#[gpui::test]
+fn body_edit_queued_save_exits_and_persists_while_network_is_held(cx: &mut TestAppContext) {
+    let mut app = App::with_remote(cx);
+    let task = app.open_task(WORK, "remote task");
+    app.enter_body_edit();
+    app.type_text("queued ");
+
+    app.machines.set_mode(Mode::Held);
+    app.desk.keys("cmd-enter");
+    app.desk
+        .wait("queued save to finish locally and exit edit mode", |w| {
+            w.active_requests() == 0 && w.detail_editor().is_some_and(|e| !e.body_editing())
+        });
+    assert!(
+        !app.body_focused(),
+        "focus must leave body editor once queued save exits edit mode"
+    );
+    assert_eq!(app.body_value(), "queued initial body");
+    assert!(app.desk.read(|w| {
+        w.model()
+            .project_snapshot(WORK)
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| r.queue.waiting(&task.uid))
+    }));
+
+    app.machines.set_mode(Mode::Serve);
+    app.desk.wait("queued save to reach server", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| !r.queue.waiting(&task.uid))
+    });
+    let stored = CadetService::new(app.machines.studio())
+        .load_task_detail("work", &task.uid)
+        .unwrap()
+        .task;
+    assert_eq!(stored.body.trim(), "queued initial body");
 }
 
 #[gpui::test]
