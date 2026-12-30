@@ -5436,3 +5436,805 @@ fn source_add_reports_malformed_credentials_instead_of_missing_token() {
         moved_url.err
     );
 }
+
+fn add_owner_field(path: &Path) {
+    let mut cfg = std::fs::read_to_string(path).unwrap();
+    if !cfg.contains("name = \"owner\"") {
+        cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+        std::fs::write(path, cfg).unwrap();
+    }
+}
+
+fn set_shipped_terminal(path: &Path) {
+    let orig = std::fs::read_to_string(path).unwrap();
+    let cfg = orig
+        .replace(
+            "states = [\"todo\", \"doing\", \"blocked\", \"done\"]",
+            "states = [\"todo\", \"doing\", \"blocked\", \"done\", \"shipped\"]",
+        )
+        .replace("terminal = [\"done\"]", "terminal = [\"shipped\"]");
+    assert_ne!(cfg, orig);
+    assert!(cfg.contains("terminal = [\"shipped\"]"));
+    std::fs::write(path, cfg).unwrap();
+}
+
+#[test]
+fn local_task_depends_on_server_task_with_aliases_custom_terminal_and_server_to_client_unchanged() {
+    let mut m = Machines::studio_only();
+    let srv_cadet = m.dir.path().join("studio-cadet");
+    ok(
+        &m.studio(),
+        &[
+            "project",
+            "add",
+            "cadet",
+            "--name",
+            "Server Cadet",
+            "--backend",
+            "markdown",
+            "--path",
+            srv_cadet.to_str().unwrap(),
+            "--prefix",
+            "CADET",
+        ],
+    );
+    set_shipped_terminal(&m.dir.path().join("work/project.toml"));
+    add_owner_field(&m.dir.path().join("own/project.toml"));
+
+    ok(
+        &m.studio(),
+        &["--project", "work", "add", "Server work task"],
+    );
+    ok(
+        &m.studio(),
+        &["--project", "base", "add", "Server base task"],
+    );
+    ok(
+        &m.studio(),
+        &["--project", "cadet", "add", "Server cadet task"],
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    let storage = ConfiguredStorage::open(m.studio(), None).unwrap();
+    m.server = Some(Server::start_with(Arc::new(storage), listener));
+    m.add_source("studio", &[]);
+
+    let local_cadet = m.dir.path().join("local-cadet");
+    ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "cadet",
+            "--name",
+            "Local Cadet",
+            "--backend",
+            "markdown",
+            "--path",
+            local_cadet.to_str().unwrap(),
+            "--prefix",
+            "CADET",
+        ],
+    );
+    ok(&m.mac(), &["--project", "cadet", "add", "Local cadet task"]);
+    ok(&m.mac(), &["--project", "own", "add", "Wait on shipped"]);
+    ok(&m.mac(), &["--project", "own", "add", "Wait on alias"]);
+    ok(
+        &m.mac(),
+        &["--project", "own", "add", "Wait on local cadet"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "add", "Wait on standalone remote"],
+    );
+
+    ok(
+        &m.mac(),
+        &[
+            "source",
+            "rename",
+            "studio/work",
+            "--prefix",
+            "SWORK",
+            "--name",
+            "Studio Work",
+        ],
+    );
+    ok(
+        &m.mac(),
+        &[
+            "source",
+            "rename",
+            "studio/cadet",
+            "--prefix",
+            "SCADET",
+            "--name",
+            "Studio Cadet",
+        ],
+    );
+
+    cadet(&m.mac())
+        .args([
+            "project",
+            "add",
+            "rembase",
+            "--backend",
+            "remote",
+            "--url",
+            &m.url(),
+            "--remote-project",
+            "base",
+            "--token-stdin",
+        ])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "add",
+            "OWN-2",
+            "studio/work/WOR-1",
+        ],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-3", "SCADET-1"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-4", "CADET-1"],
+    );
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "add",
+            "OWN-5",
+            "rembase/BAS-1",
+        ],
+    );
+
+    let own2: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own2["task"]["waits"][0]["project"], "studio/work");
+    assert_eq!(own2["task"]["waits"][0]["key"], "SWORK-1");
+    assert_eq!(own2["task"]["waits"][0]["server_key"], "WOR-1");
+    assert_eq!(own2["task"]["waits"][0]["reason"], "unfinished");
+    let own2_text = ok(&m.mac(), &["--project", "own", "show", "OWN-2"]);
+    assert!(
+        own2_text.contains("waiting for studio/work/SWORK-1"),
+        "{own2_text}"
+    );
+
+    let own3: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-3", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own3["task"]["waits"][0]["project"], "studio/cadet");
+    assert_eq!(own3["task"]["waits"][0]["key"], "SCADET-1");
+    assert_eq!(own3["task"]["waits"][0]["server_key"], "CADET-1");
+
+    let own4: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-4", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own4["task"]["waits"][0]["project"], "cadet");
+    assert_eq!(own4["task"]["waits"][0]["key"], "CADET-1");
+    assert!(own4["task"]["waits"][0].get("server_key").is_none());
+
+    let own2_uid = own2["task"]["uid"].as_str().unwrap().to_string();
+    ok(&m.studio(), &["--project", "work", "mv", "WOR-1", "done"]);
+    let elig_before: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "ls", "--eligible", "--json"],
+    ))
+    .unwrap();
+    let elig_keys: Vec<&str> = elig_before["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(elig_keys, vec!["OWN-1"]);
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+        "studio/work/SWORK-1 (unfinished)",
+    );
+
+    ok(
+        &m.studio(),
+        &["--project", "work", "mv", "WOR-1", "shipped"],
+    );
+    let elig_after: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "ls", "--eligible", "--json"],
+    ))
+    .unwrap();
+    let elig_keys_after: Vec<&str> = elig_after["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(elig_keys_after, vec!["OWN-1", "OWN-2"]);
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+
+    ok(&m.studio(), &["--project", "base", "mv", "BAS-1", "done"]);
+    let own5_show: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-5", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own5_show["task"]["depends_on"][0]["project"], "rembase");
+    assert_eq!(own5_show["task"]["depends_on"][0]["reason"], Value::Null);
+
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            "SWORK-1",
+            "OWN-1",
+        ],
+        "does not match any project source `studio` shows",
+    );
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            "SWORK-1",
+            "own/OWN-1",
+        ],
+        "not among the projects source `studio` shows",
+    );
+
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "parent",
+            "set",
+            "OWN-1",
+            "studio/work/WOR-1",
+        ],
+        "local project on this machine",
+    );
+    refused(
+        &m.mac(),
+        &["--project", "own", "parent", "set", "OWN-1", "SWORK-1"],
+        "SWORK-1 does not match any project in this home",
+    );
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "add",
+            "Child of remote",
+            "--parent",
+            "studio/work/WOR-1",
+        ],
+        "local project on this machine",
+    );
+    refused(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-3", "own-1"],
+        "did you mean OWN-1?",
+    );
+
+    let local_dst = m.dir.path().join("local-dst");
+    ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "localdst",
+            "--name",
+            "Local Dest",
+            "--backend",
+            "markdown",
+            "--path",
+            local_dst.to_str().unwrap(),
+            "--prefix",
+            "LDST",
+        ],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "transfer", "OWN-3", "--to", "localdst"],
+    );
+    let moved_local: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "localdst", "show", "LDST-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(moved_local["task"]["waits"][0]["project"], "studio/cadet");
+    assert_eq!(moved_local["task"]["waits"][0]["key"], "SCADET-1");
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "localdst",
+            "transfer",
+            "LDST-1",
+            "--to",
+            "studio/work",
+        ],
+        "depends on remote prerequisite",
+    );
+}
+
+#[test]
+fn local_server_prerequisite_authority_isolation_and_unreachable_blocks_after_cached_success() {
+    let mut m1 = Machines::studio_only();
+    add_owner_field(&m1.dir.path().join("own/project.toml"));
+    ok(
+        &m1.studio(),
+        &["--project", "work", "add", "Studio work task"],
+    );
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    m1.addr = l1.local_addr().unwrap().to_string();
+    let s1 = ConfiguredStorage::open(m1.studio(), None).unwrap();
+    m1.server = Some(Server::start_with(Arc::new(s1), l1));
+    m1.add_source("studio", &[]);
+
+    let studio_task: Value = serde_json::from_str(&ok(
+        &m1.studio(),
+        &["--project", "work", "show", "WOR-1", "--json"],
+    ))
+    .unwrap();
+    let shared_uid = studio_task["task"]["uid"].as_str().unwrap().to_string();
+
+    let m2 = Machines::studio_only();
+    let other_dir = m2.dir.path().join("other-work");
+    ok(
+        &m2.studio(),
+        &[
+            "project",
+            "add",
+            "other",
+            "--name",
+            "Other",
+            "--backend",
+            "markdown",
+            "--path",
+            other_dir.to_str().unwrap(),
+            "--prefix",
+            "OTH",
+        ],
+    );
+    std::fs::write(
+        other_dir.join("cloned.md"),
+        format!(
+            "---\nuid: {shared_uid}\nkey: OTH-1\ntitle: \"Done on other\"\nstate: done\ncreated: 2026-12-01T00:00:00Z\nupdated: 2026-12-01T00:00:00Z\n---\n"
+        ),
+    )
+    .unwrap();
+    ok(&m2.studio(), &["--project", "other", "ls"]);
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url2 = format!("http://{}", l2.local_addr().unwrap());
+    let s2 = ConfiguredStorage::open(m2.studio(), Some(&["other".to_string()])).unwrap();
+    let _srv2 = Server::start_with(Arc::new(s2), l2);
+    cadet(&m1.mac())
+        .args(["source", "add", "other", "--url", &url2, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    let mirror_dir = m1.dir.path().join("mirror");
+    ok(
+        &m1.mac(),
+        &[
+            "project",
+            "add",
+            "mirror",
+            "--name",
+            "Mirror",
+            "--backend",
+            "markdown",
+            "--path",
+            mirror_dir.to_str().unwrap(),
+            "--prefix",
+            "MIR",
+        ],
+    );
+    std::fs::write(
+        mirror_dir.join("cloned.md"),
+        format!(
+            "---\nuid: {shared_uid}\nkey: MIR-1\ntitle: \"Done locally\"\nstate: done\ncreated: 2026-12-01T00:00:00Z\nupdated: 2026-12-01T00:00:00Z\n---\n"
+        ),
+    )
+    .unwrap();
+    ok(&m1.mac(), &["--project", "mirror", "ls"]);
+
+    ok(&m1.mac(), &["--project", "own", "add", "Depends on studio"]);
+    ok(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "add",
+            "OWN-2",
+            "studio/work/WOR-1",
+        ],
+    );
+    let own2: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    let own2_uid = own2["task"]["uid"].as_str().unwrap().to_string();
+
+    assert_eq!(own2["task"]["waits"][0]["project"], "studio/work");
+    assert_eq!(own2["task"]["waits"][0]["reason"], "unfinished");
+    refused(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+        "studio/work/WOR-1 (unfinished)",
+    );
+
+    ok(&m1.studio(), &["--project", "work", "mv", "WOR-1", "done"]);
+    ok(&m1.mac(), &["--project", "studio/work", "ls"]);
+    let elig_online: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "ls", "--eligible", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(elig_online["tasks"].as_array().unwrap().len(), 2);
+
+    let port_listener = m1.stop_keeping_port();
+    drop(port_listener);
+    let elig_offline: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "ls", "--eligible", "--json"],
+    ))
+    .unwrap();
+    let offline_keys: Vec<&str> = elig_offline["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(offline_keys, vec!["OWN-1"]);
+    refused(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+        "unreadable_project",
+    );
+
+    let _ = std::fs::remove_file(m1.mac().join("index.db"));
+    let shown_no_index: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown_no_index["task"]["waits"][0]["project"], "studio");
+    assert_eq!(
+        shown_no_index["task"]["waits"][0]["reason"],
+        "unreadable_project"
+    );
+
+    let relistener = TcpListener::bind(&m1.addr).unwrap();
+    let s1_again = ConfiguredStorage::open(m1.studio(), None).unwrap();
+    m1.server = Some(Server::start_with(Arc::new(s1_again), relistener));
+    let elig_recovered: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "ls", "--eligible", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(elig_recovered["tasks"].as_array().unwrap().len(), 2);
+    ok(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+
+    ok(
+        &m1.mac(),
+        &["--project", "own", "depends", "add", "OWN-2", "MIR-1"],
+    );
+    refused(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "remove",
+            "OWN-2",
+            &shared_uid,
+        ],
+        "matches multiple prerequisites",
+    );
+    let studio_link = format!("source:studio/{shared_uid}");
+    ok(
+        &m1.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "remove",
+            "OWN-2",
+            &studio_link,
+        ],
+    );
+    let after_targeted_rm: Value = serde_json::from_str(&ok(
+        &m1.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    let remaining_deps = after_targeted_rm["task"]["depends_on"].as_array().unwrap();
+    assert_eq!(remaining_deps.len(), 1);
+    assert_eq!(remaining_deps[0]["project"], "mirror");
+    assert_eq!(remaining_deps[0]["uid"], shared_uid);
+}
+
+#[test]
+fn local_server_prerequisite_follows_moves_keeps_deleted_broken_with_reused_key_and_removes_by_uid()
+{
+    let mut m = Machines::studio_only();
+    add_owner_field(&m.dir.path().join("own/project.toml"));
+    ok(
+        &m.studio(),
+        &["--project", "work", "add", "Movable work task"],
+    );
+    ok(
+        &m.studio(),
+        &["--project", "base", "add", "Existing base task"],
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    let storage = ConfiguredStorage::open(m.studio(), None).unwrap();
+    m.server = Some(Server::start_with(Arc::new(storage), listener));
+    m.add_source("studio", &[]);
+
+    ok(&m.mac(), &["--project", "own", "add", "Follow move"]);
+    ok(&m.mac(), &["--project", "own", "add", "Follow old key"]);
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "add",
+            "OWN-2",
+            "studio/work/WOR-1",
+        ],
+    );
+    let prereq_uid = serde_json::from_str::<Value>(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap()["task"]["depends_on"][0]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ok(
+        &m.studio(),
+        &["--project", "work", "transfer", "WOR-1", "--to", "base"],
+    );
+    let after_move: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(after_move["task"]["waits"][0]["project"], "studio/base");
+    assert_eq!(after_move["task"]["waits"][0]["key"], "BAS-2");
+    assert_eq!(after_move["task"]["waits"][0]["uid"], prereq_uid);
+    assert_eq!(after_move["task"]["waits"][0]["reason"], "unfinished");
+
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "add",
+            "OWN-3",
+            "studio/work/WOR-1",
+        ],
+    );
+    let own3_after: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-3", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own3_after["task"]["waits"][0]["project"], "studio/base");
+    assert_eq!(own3_after["task"]["waits"][0]["uid"], prereq_uid);
+
+    ok(&m.studio(), &["--project", "base", "mv", "BAS-2", "done"]);
+    let own2_done: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(own2_done["task"]["depends_on"][0]["project"], "studio/base");
+    assert_eq!(own2_done["task"]["depends_on"][0]["reason"], Value::Null);
+
+    ok(&m.studio(), &["--project", "base", "rm", "BAS-2"]);
+    let reused_uid = cadet_core::TaskUid::generate();
+    std::fs::write(
+        m.dir.path().join("work/reused.md"),
+        format!(
+            "---\nuid: {}\nkey: WOR-1\ntitle: \"Reused key\"\nstate: done\ncreated: 2026-12-02T00:00:00Z\nupdated: 2026-12-02T00:00:00Z\n---\n",
+            reused_uid.as_str()
+        ),
+    )
+    .unwrap();
+    ok(&m.studio(), &["--project", "work", "ls"]);
+
+    let broken: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    let own2_uid = broken["task"]["uid"].as_str().unwrap().to_string();
+    assert_eq!(broken["task"]["waits"][0]["uid"], prereq_uid);
+    assert_eq!(broken["task"]["waits"][0]["reason"], "not_found_in_source");
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+        "not_found_in_source",
+    );
+
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "remove",
+            "OWN-2",
+            "studio/work/WOR-1",
+        ],
+    );
+    let still_broken: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(still_broken["task"]["waits"][0]["uid"], prereq_uid);
+
+    let port_listener = m.stop_keeping_port();
+    drop(port_listener);
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "depends",
+            "remove",
+            "OWN-2",
+            &prereq_uid,
+        ],
+    );
+    let repaired: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    assert!(
+        repaired["task"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "claim",
+            "OWN-2",
+            "--uid",
+            &own2_uid,
+            "--owner",
+            "alice",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+}

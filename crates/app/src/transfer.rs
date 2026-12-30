@@ -4627,7 +4627,20 @@ impl App {
         from_project: &str,
         lookup: RemoteTransferLookup,
     ) -> ResolvedTransfer {
-        let source_name = self.foreign_reader.as_ref().and_then(|r| r.source_name());
+        let authority = match self.foreign_reader.as_ref().and_then(|r| r.source_name()) {
+            Some(src) => DependencyAuthority::Source(src.to_string()),
+            None => DependencyAuthority::Local,
+        };
+        self.resolved_from_remote_lookup_in(from_project, &authority, lookup)
+    }
+
+    pub(crate) fn resolved_from_remote_lookup_in(
+        &self,
+        from_project: &str,
+        authority: &DependencyAuthority,
+        lookup: RemoteTransferLookup,
+    ) -> ResolvedTransfer {
+        let source_name = authority.source_name();
         let from_standalone_remote = source_name.is_none();
         let qualify = |proj: String| -> String {
             match source_name {
@@ -4636,9 +4649,13 @@ impl App {
             }
         };
         let is_allowed = |qualified: &str| -> bool {
-            self.foreign_reader
-                .as_ref()
-                .is_none_or(|r| r.is_allowed_in_source(qualified))
+            self.foreign_reader.as_ref().is_none_or(|r| {
+                if r.source_name().is_some() {
+                    r.is_allowed_in_source(qualified)
+                } else {
+                    r.is_allowed_in_authority(authority, qualified)
+                }
+            })
         };
         let map_hops = |hops: Vec<(String, TaskKey)>| -> Vec<TransferHop> {
             hops.into_iter()
@@ -5256,12 +5273,19 @@ impl App {
 
         for task in moving {
             for raw_dep in &task.depends_on {
-                let Some(dep_uid) = TaskUid::parse(raw_dep) else {
+                let Some(dep_link) = DependencyLink::parse(raw_dep) else {
                     return Err(AppError::Refused(format!(
                         "cannot transfer {} to `{to_project}`: malformed prerequisite `{raw_dep}`",
                         task.key
                     )));
                 };
+                if !dep_link.authority.is_local() {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {} to `{to_project}`: {} depends on remote prerequisite `{raw_dep}` — remove the prerequisite first",
+                        task.key, task.key
+                    )));
+                }
+                let dep_uid = dep_link.uid;
                 if dep_uid == task.uid {
                     return Err(AppError::Refused(format!(
                         "cannot transfer {} to `{to_project}`: {} cannot depend on itself",

@@ -641,20 +641,30 @@ impl App {
             .filter(|link| !has_link(before, link))
         {
             let target_uid = TaskUid::parse(target);
-            let is_unserved_target = snapshot.foreign.tasks.iter().any(|(proj, task, _)| {
-                (task.uid.as_str() == target || target_uid.as_ref() == Some(&task.uid))
-                    && snapshot.foreign.unserved_projects.contains(proj)
-            });
+            let is_unserved_target =
+                snapshot
+                    .foreign
+                    .tasks
+                    .iter()
+                    .any(|(proj, authority, task, _)| {
+                        authority.is_local()
+                            && (task.uid.as_str() == target
+                                || target_uid.as_ref() == Some(&task.uid))
+                            && snapshot.foreign.unserved_projects.contains(proj)
+                    });
             if is_unserved_target {
                 return Err(AppError::Dependency(format!(
                     "prerequisite {target} does not identify a unique task in this project"
                 )));
             }
-            let uid = snapshot.resolve_prerequisite(&linked, target, terminal)?;
-            if has_link(&linked.depends_on, target) || uid.as_str() != target {
+            let link = snapshot.resolve_prerequisite(&linked, target, terminal)?;
+            if !link.authority.is_local()
+                || has_link(&linked.depends_on, target)
+                || link.uid.as_str() != target
+            {
                 return refused(format!("{} lists a prerequisite incorrectly", next.key));
             }
-            snapshot.link_prerequisite(&mut linked, &uid, terminal)?;
+            snapshot.link_prerequisite(&mut linked, &link, terminal)?;
         }
         Ok(())
     }

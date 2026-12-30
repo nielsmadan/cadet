@@ -722,6 +722,9 @@ impl App {
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         let mut warnings = std::mem::take(&mut *w);
         warnings.extend(self.backend.drain_warnings());
+        if let Some(reader) = &self.foreign_reader {
+            warnings.extend(reader.drain_warnings());
+        }
         warnings
     }
 

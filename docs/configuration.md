@@ -237,7 +237,13 @@ even when `studio/work` is the current project. Both `studio/work/WORK-4` and `s
 work. So does `cadet --project studio/work show WORK-4`. Use `cadet depends add SWORK-5 4` for
 a prerequisite in the same project. The same rules apply to `add --parent` and `parent set`.
 For a parent or prerequisite in another project on the same server, use that project's prefix
-on this client. Each task in a tree uses the prefix of its own project.
+on this client. A local task on this machine can also depend on a server task (using its client
+prefix, `<source>/<project>/<key>`, or `<remote-project>/<key>`), in that direction only; server
+prerequisites are verified live against their configured source or remote project and follow moves
+across projects on the same source by stable UID. If the server is unreachable or the prerequisite
+was deleted, the local task stays ineligible and `claim` is refused until verified or explicitly
+removed (including offline with `cadet depends remove <KEY> <UID>`). Each task in a tree uses the
+prefix of its own project.
 
 `show` also gives the server's key. Where JSON has a changed key, including a parent or child,
 it gives the client's key in the usual field and the server's in `server_key`. For `renumbered_from` the extra field is

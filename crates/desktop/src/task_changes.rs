@@ -2,10 +2,12 @@ use crate::service::{
     CloseQuestion, ProjectSnapshot, ServiceError, TaskDetailData, WorkerCommand, WorkerEvent,
     build_task_row, checked_changes, parse_qualified_target, prepare_task_draft, task_summary,
 };
-use crate::state::AppModel;
+use crate::state::{AppModel, SourceState};
 use cadet_app::outbox::{EditOptions, TaskChange};
 use cadet_app::resolve_default_terminal_state;
-use cadet_core::{Task, TaskKey, TaskUid, check_transition, merge::apply_task_edit, validate_task};
+use cadet_core::{
+    DependencyLink, Task, TaskKey, TaskUid, check_transition, merge::apply_task_edit, validate_task,
+};
 use jiff::{Timestamp, civil::Date};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -67,15 +69,28 @@ impl PendingChanges {
         true
     }
 
-    pub fn refresh(&mut self, bases: &[ProjectSnapshot], changed_project: Option<&str>) {
+    pub fn refresh(
+        &mut self,
+        bases: &[ProjectSnapshot],
+        sources: &[SourceState],
+        changed_project: Option<&str>,
+    ) {
         let changed_origin = if let Some(id) = changed_project {
             let Some(project) = bases.iter().find(|base| base.project.id == id) else {
                 return;
             };
             let origin = relationships::origin(project);
-            self.shown
-                .retain(|_, shown| relationships::origin(&shown.snapshot) != origin);
-            Some(origin)
+            let refresh_local = origin != relationships::Origin::Local
+                && bases.iter().any(|base| {
+                    relationships::origin(base) == relationships::Origin::Local
+                        && self.staged.contains_key(&base.project.id)
+                });
+            self.shown.retain(|_, shown| {
+                let shown_origin = relationships::origin(&shown.snapshot);
+                shown_origin != origin
+                    && (!refresh_local || shown_origin != relationships::Origin::Local)
+            });
+            Some((origin, refresh_local))
         } else {
             self.shown.clear();
             None
@@ -83,9 +98,13 @@ impl PendingChanges {
         let changed_origins: std::collections::BTreeSet<_> = bases
             .iter()
             .filter(|base| {
+                let base_origin = relationships::origin(base);
                 changed_origin
                     .as_ref()
-                    .is_none_or(|origin| *origin == relationships::origin(base))
+                    .is_none_or(|(origin, refresh_local)| {
+                        *origin == base_origin
+                            || (*refresh_local && base_origin == relationships::Origin::Local)
+                    })
             })
             .filter(|base| {
                 self.staged.contains_key(&base.project.id)
@@ -110,7 +129,7 @@ impl PendingChanges {
                     }
                 }
             }
-            let mut links = relationships::refresh(&mut shown);
+            let mut links = relationships::refresh(&mut shown, bases, sources);
             self.shown.extend(shown.into_iter().map(|project| {
                 let id = project.project.id.clone();
                 let links = links.remove(&id).unwrap_or_default();
@@ -337,20 +356,85 @@ pub(crate) fn prepare(
                 .transpose()?;
         }
         WorkerCommand::AddDependency { target, .. } => {
-            let linked = resolve_link(model, project, target)?;
-            if !after
-                .depends_on
-                .iter()
-                .any(|value| value == linked.as_str())
-            {
-                after.depends_on.push(linked.as_str().to_owned());
+            if relationships::origin(project) == relationships::Origin::Local {
+                let Some(linked) = resolve_local_dependency_link(model, target, true) else {
+                    return Ok(None);
+                };
+                let canonical = linked.canonical();
+                if !after
+                    .depends_on
+                    .iter()
+                    .any(|value| DependencyLink::matches_stored(value, &canonical))
+                {
+                    after.depends_on.push(canonical);
+                }
+            } else {
+                let linked = resolve_link(model, project, target)?;
+                if !after
+                    .depends_on
+                    .iter()
+                    .any(|value| value == linked.as_str())
+                {
+                    after.depends_on.push(linked.as_str().to_owned());
+                }
             }
         }
-        WorkerCommand::RemoveDependency { target, .. } => {
-            let linked = resolve_link(model, project, target).ok();
-            after.depends_on.retain(|value| {
-                value != target && linked.as_ref().is_none_or(|id| id.as_str() != value)
-            });
+        WorkerCommand::RemoveDependency {
+            target,
+            exact_stored,
+            ..
+        } => {
+            if relationships::origin(project) == relationships::Origin::Local {
+                let raw = target.trim();
+                if *exact_stored {
+                    after.depends_on.retain(|value| {
+                        value != target
+                            && value != raw
+                            && !DependencyLink::matches_stored(value, raw)
+                    });
+                } else if let Some(parsed) = DependencyLink::parse(raw)
+                    && !parsed.authority.is_local()
+                {
+                    let canonical = parsed.canonical();
+                    after
+                        .depends_on
+                        .retain(|value| !DependencyLink::matches_stored(value, &canonical));
+                } else if let Some(uid) = TaskUid::parse(raw) {
+                    let matching: Vec<String> = after
+                        .depends_on
+                        .iter()
+                        .filter(|existing| {
+                            existing.as_str() == raw
+                                || DependencyLink::parse(existing)
+                                    .is_some_and(|parsed| parsed.uid == uid)
+                        })
+                        .cloned()
+                        .collect();
+                    if matching.len() > 1 {
+                        return Err(ServiceError::Message(format!(
+                            "{raw} matches multiple prerequisites ({}) — pass the full reference to remove one",
+                            matching.join(", ")
+                        )));
+                    }
+                    after.depends_on.retain(|existing| {
+                        existing.as_str() != raw
+                            && !DependencyLink::parse(existing)
+                                .is_some_and(|parsed| parsed.uid == uid)
+                    });
+                } else if let Some(linked) = resolve_local_dependency_link(model, raw, false) {
+                    let canonical = linked.canonical();
+                    after.depends_on.retain(|value| {
+                        value != raw && !DependencyLink::matches_stored(value, &canonical)
+                    });
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                let linked = resolve_link(model, project, target).ok();
+                after.depends_on.retain(|value| {
+                    value != target && linked.as_ref().is_none_or(|id| id.as_str() != value)
+                });
+            }
         }
         _ => return Ok(None),
     }
@@ -364,6 +448,119 @@ pub(crate) fn prepare(
         }
     }
     Ok(Some(TaskChange::edit(base, after, options)))
+}
+
+fn link_for_candidate(candidate: &ProjectSnapshot, uid: TaskUid) -> DependencyLink {
+    match relationships::origin(candidate) {
+        relationships::Origin::Local => DependencyLink::local(uid),
+        relationships::Origin::Source(src) => DependencyLink::source(src, uid),
+        relationships::Origin::Standalone(id) => DependencyLink::remote_project(id, uid),
+    }
+}
+
+fn resolve_local_dependency_link(
+    model: &AppModel,
+    raw: &str,
+    require_verified_remote: bool,
+) -> Option<DependencyLink> {
+    let raw = raw.trim();
+    if let Some(link) = DependencyLink::parse(raw)
+        && !link.authority.is_local()
+    {
+        let matching = model.projects().any(|candidate| {
+            let matches_auth = match (&link.authority, relationships::origin(candidate)) {
+                (
+                    cadet_core::DependencyAuthority::Source(src),
+                    relationships::Origin::Source(c_src),
+                ) => src == c_src,
+                (
+                    cadet_core::DependencyAuthority::RemoteProject(id),
+                    relationships::Origin::Standalone(c_id),
+                ) => id == c_id,
+                _ => false,
+            };
+            matches_auth
+                && (!require_verified_remote
+                    || relationships::is_remote_project_verified(candidate, &model.sources))
+                && candidate
+                    .tasks
+                    .iter()
+                    .any(|row| row.summary.uid == link.uid.as_str())
+        });
+        return matching.then_some(link);
+    }
+    if let Some(uid) = TaskUid::parse(raw) {
+        let matches: Vec<_> = model
+            .projects()
+            .filter(|candidate| relationships::origin(candidate) == relationships::Origin::Local)
+            .flat_map(|candidate| &candidate.tasks)
+            .filter(|row| row.summary.uid == uid.as_str())
+            .collect();
+        return (matches.len() == 1).then(|| DependencyLink::local(uid));
+    }
+    if let Some((target_project, key)) = parse_qualified_target(raw) {
+        if key.number == 0 {
+            return None;
+        }
+        let candidate = model
+            .projects()
+            .find(|candidate| candidate.project.id == target_project)?;
+        if require_verified_remote
+            && relationships::origin(candidate) != relationships::Origin::Local
+            && !relationships::is_remote_project_verified(candidate, &model.sources)
+        {
+            return None;
+        }
+        let matches: Vec<_> = candidate
+            .tasks
+            .iter()
+            .filter(|row| {
+                key == row.summary.key
+                    || TaskUid::parse(&row.summary.uid)
+                        .and_then(|uid| candidate.remote.as_ref()?.queue.task(&uid))
+                        .is_some_and(|task| key == task.key)
+            })
+            .collect();
+        if let [row] = matches.as_slice() {
+            let uid = TaskUid::parse(&row.summary.uid)?;
+            return Some(link_for_candidate(candidate, uid));
+        }
+        return None;
+    }
+    let key = TaskKey::parse(raw)?;
+    if key.number == 0 {
+        return None;
+    }
+    let prefix_owners: Vec<_> = model
+        .projects()
+        .filter(|candidate| {
+            let effective_prefix = candidate
+                .remote
+                .as_ref()
+                .and_then(|r| r.names.prefix())
+                .or_else(|| candidate.config.as_ref().map(|c| c.prefix.as_str()));
+            effective_prefix.is_some_and(|p| p.eq_ignore_ascii_case(&key.prefix))
+        })
+        .collect();
+    if prefix_owners.len() > 1 {
+        return None;
+    }
+    let matches: Vec<_> = model
+        .projects()
+        .flat_map(|candidate| candidate.tasks.iter().map(move |row| (candidate, row)))
+        .filter(|(_, row)| row.summary.key == key)
+        .collect();
+    let [(candidate, row)] = matches.as_slice() else {
+        return None;
+    };
+    if require_verified_remote
+        && relationships::origin(candidate) != relationships::Origin::Local
+        && !relationships::is_remote_project_verified(candidate, &model.sources)
+    {
+        return None;
+    }
+    let uid = TaskUid::parse(&row.summary.uid)?;
+    Some(link_for_candidate(candidate, uid))
 }
 
 fn resolve_link(
@@ -560,12 +757,23 @@ pub(crate) fn detail_links(
         })
     };
     let mut dependencies = projected.map_or_else(Vec::new, |links| links.dependencies.clone());
-    for link in &mut dependencies {
+    for (idx, link) in dependencies.iter_mut().enumerate() {
         if link.key.is_none()
+            && !matches!(
+                link.reason,
+                Some("unreadable_project" | "not_found_in_source")
+            )
+            && let Some(raw_link) = task.depends_on.get(idx)
             && let Some(cached) = detail
-                .dependencies
+                .task
+                .depends_on
                 .iter()
-                .find(|dep| dep.uid == link.uid && unavailable(dep.project.as_deref()))
+                .zip(detail.dependencies.iter())
+                .find(|(stored, dep)| {
+                    DependencyLink::matches_stored(stored, raw_link)
+                        && unavailable(dep.project.as_deref())
+                })
+                .map(|(_, dep)| dep)
         {
             *link = cached.clone();
         }

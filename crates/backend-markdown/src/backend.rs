@@ -1703,7 +1703,8 @@ impl Backend for MarkdownBackend {
                         let valid_deps =
                             is_readable_list_entry(&entry.header_value, continuation, true)
                                 && deps.iter().all(|d| {
-                                    d != "<malformed depends_on>" && TaskUid::parse(d).is_some()
+                                    d != "<malformed depends_on>"
+                                        && cadet_core::DependencyLink::parse(d).is_some()
                                 });
                         if !valid_deps {
                             extras.push(TransferExtra {

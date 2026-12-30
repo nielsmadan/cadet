@@ -240,7 +240,13 @@ reported as soon as the queue can see them.
      at most once per command), while `cadet-desktop` and offline cached reads resolve
      same-source prerequisites from `index.db` without extra network requests; on `claim` and
      `rm`, the client lets unknown or unreadable neighbours pass to the server so the server
-     decides against all projects there. A dependency edit and
+     decides against all projects there. A local task may also depend on a task in a configured
+     source (`source:<source>/<uid>`) or standalone remote project (`remote:<project>/<uid>`), in
+     that direction only; both CLI and `cadet-desktop` verify remote prerequisites live against
+     their named authority (following moves across projects on the same source by stable UID),
+     keep the local task ineligible and refuse `claim` whenever the server is unreachable or
+     unverifiable even after a cached success, and keep a deleted prerequisite broken until
+     explicitly removed (including offline by UID). A dependency edit and
      deletion check use complete snapshots before writing, and `done` / `mv` report newly
      unblocked tasks of their own project only.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys

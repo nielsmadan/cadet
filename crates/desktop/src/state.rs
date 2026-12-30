@@ -318,19 +318,8 @@ impl AppModel {
                 .collect();
         }
         let previous = std::mem::take(&mut self.snapshot.projects);
-        // What it serves is unknown while its settings cannot be read, so what was known stays.
-        incoming.extend(
-            previous
-                .iter()
-                .filter(|project| {
-                    sources.iter().any(|source| {
-                        source.config.is_err()
-                            && Some(&source.name) == project.project.source.as_ref()
-                    })
-                })
-                .cloned(),
-        );
         let mut states = std::mem::take(&mut self.sources);
+        let mut fresher_sources = HashSet::new();
         self.sources = sources
             .into_iter()
             .map(|source| {
@@ -338,11 +327,55 @@ impl AppModel {
                     .iter()
                     .position(|state| state.source.name == source.name)
                 {
-                    Some(at) => states.swap_remove(at).updated(source),
+                    Some(at) => {
+                        let prev = states.swap_remove(at);
+                        if prev.source.config == source.config
+                            && prev.source.synced_ms > source.synced_ms
+                        {
+                            fresher_sources.insert(source.name.clone());
+                            prev
+                        } else {
+                            prev.updated(source)
+                        }
+                    }
                     None => SourceState::new(source),
                 }
             })
             .collect();
+        if !fresher_sources.is_empty() {
+            incoming.retain(|project| {
+                project
+                    .project
+                    .source
+                    .as_ref()
+                    .is_none_or(|name| !fresher_sources.contains(name))
+            });
+            incoming.extend(
+                previous
+                    .iter()
+                    .filter(|project| {
+                        project
+                            .project
+                            .source
+                            .as_ref()
+                            .is_some_and(|name| fresher_sources.contains(name))
+                    })
+                    .cloned(),
+            );
+        }
+        // What it serves is unknown while its settings cannot be read, so what was known stays.
+        incoming.extend(
+            previous
+                .iter()
+                .filter(|project| {
+                    self.sources.iter().any(|state| {
+                        state.source.config.is_err()
+                            && !fresher_sources.contains(&state.source.name)
+                            && Some(&state.source.name) == project.project.source.as_ref()
+                    })
+                })
+                .cloned(),
+        );
         self.snapshot = snap;
         self.set_projects(previous, incoming);
         true
@@ -547,7 +580,8 @@ impl AppModel {
             })
         });
         self.snapshot.projects = projects;
-        self.pending_changes.refresh(&self.snapshot.projects, None);
+        self.pending_changes
+            .refresh(&self.snapshot.projects, &self.sources, None);
         self.drop_missing_projects();
         self.follow_selection();
         self.own_changes
@@ -624,7 +658,7 @@ impl AppModel {
         cached.listed = shown.listed;
         *previous = merge_cached(previous, snap);
         self.pending_changes
-            .refresh(&self.snapshot.projects, Some(&id));
+            .refresh(&self.snapshot.projects, &self.sources, Some(&id));
         self.follow_selection();
         true
     }
@@ -679,7 +713,7 @@ impl AppModel {
             self.snapshot.projects[pos] = snap;
         }
         self.pending_changes
-            .refresh(&self.snapshot.projects, Some(&id));
+            .refresh(&self.snapshot.projects, &self.sources, Some(&id));
         self.follow_selection();
         if has_tasks {
             self.own_changes.retain(|change| change.project_id != id);
@@ -1116,7 +1150,13 @@ impl AppModel {
 
     pub(crate) fn refresh_pending_changes(&mut self, project_id: &str) {
         self.pending_changes
-            .refresh(&self.snapshot.projects, Some(project_id));
+            .refresh(&self.snapshot.projects, &self.sources, Some(project_id));
+        self.follow_selection();
+    }
+
+    pub(crate) fn refresh_all_pending_changes(&mut self) {
+        self.pending_changes
+            .refresh(&self.snapshot.projects, &self.sources, None);
         self.follow_selection();
     }
 
