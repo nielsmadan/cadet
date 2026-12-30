@@ -2,7 +2,11 @@ use crate::service::ProjectSnapshot;
 use crate::state::AppModel;
 use crate::task_changes::task_number_label;
 use crate::theme::CadetPalette;
-use crate::views::glyphs::svg_icon;
+use crate::views::conflict::{
+    ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
+    ordered_task_fields, render_comparison, task_field_content, task_field_label,
+};
+use crate::views::glyphs::{clickable, svg_icon};
 use crate::window::CadetWindow;
 use cadet_app::outbox::{
     OutboxProblem, OutboxProject, ProblemResolution, TaskChange, WaitingChange,
@@ -179,6 +183,7 @@ pub(crate) fn status_button(
 
 pub(crate) fn page(
     model: &AppModel,
+    pane_size: gpui::Size<gpui::Pixels>,
     palette: &CadetPalette,
     weak: WeakEntity<CadetWindow>,
 ) -> AnyElement {
@@ -286,7 +291,9 @@ pub(crate) fn page(
                             )
                         })
                         .children(
-                            problems.map(|problem| problem_card(model, problem, palette, &weak)),
+                            problems.map(|problem| {
+                                problem_card(model, problem, pane_size, palette, &weak)
+                            }),
                         )
                         .children(waiting.map(|change| waiting_card(model, change, palette, &weak)))
                 })),
@@ -411,28 +418,47 @@ fn waiting_card(
 fn problem_card(
     model: &AppModel,
     problem: &OutboxProblem,
+    pane_size: gpui::Size<gpui::Pixels>,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
     let discard = problem.clone();
     let retry = problem.clone();
+    let retry_load_project = problem.project.clone();
     let weak_discard = weak.clone();
     let weak_retry = weak.clone();
+    let weak_retry_load = weak.clone();
     let use_mine = problem.retry_action == Some(ProblemResolution::UseMine);
     let comparison_value = model.sync_status.server_values.get(&problem.id);
     let server = comparison_value.and_then(|value| value.as_ref().ok()?.as_ref());
-    let error = comparison_value.and_then(|value| value.as_ref().err());
-    let saved_text = problem.change.after().and_then(|task| {
-        if problem.change.before().is_none() {
-            return Some(("Copy saved draft", draft_text(task)));
+    let server_missing = matches!(comparison_value, Some(Ok(None)));
+    let server_error = matches!(comparison_value, Some(Err(_)));
+    let can_retry_load = use_mine && (server_error || server_missing);
+    let can_drop = !use_mine || server.is_some() || server_missing;
+    let drop_label = if use_mine && !server_missing {
+        "Keep the server’s"
+    } else {
+        "Drop"
+    };
+    let other_version = if !use_mine {
+        OtherVersion::NotApplicable
+    } else {
+        match comparison_value {
+            Some(Ok(Some(_))) => OtherVersion::Available,
+            None => OtherVersion::Loading("Loading the server’s version…".into()),
+            Some(Ok(None)) => {
+                OtherVersion::Missing("The server’s version is no longer available.".into())
+            }
+            Some(Err(err)) => {
+                OtherVersion::Error(format!("Could not read the server’s version. {err}"))
+            }
         }
-        (!task.body.is_empty() && problem.change.fields().contains(&TaskField::Description))
-            .then(|| ("Copy description", task.body.clone()))
-    });
+    };
     let resolution = problem
         .retry_action
         .filter(|action| *action != ProblemResolution::UseMine || server.is_some());
     let shown = server.cloned().map(Box::new);
+    let shown_for_drop = shown.clone();
     let reason = problem
         .reason
         .split_once(" — run `cadet ")
@@ -448,6 +474,11 @@ fn problem_card(
             || reason.to_owned(),
             |remote| remote.names.display_hierarchy_refusal(reason),
         );
+    let available_width = (f32::from(pane_size.width) - 68.0).max(0.0);
+    let max_body_height = (f32::from(pane_size.height) - 360.0).clamp(96.0, 320.0);
+    let fields = sync_comparison_fields(problem, server);
+    let scope = format!("sync-conflict-{}", problem.id.as_str());
+
     card(
         palette,
         task_label(model, &problem.project, &problem.change),
@@ -463,23 +494,39 @@ fn problem_card(
         div()
             .debug_selector(|| format!("sync-reason-{reason}"))
             .text_size(px(12.))
+            .whitespace_normal()
             .text_color(palette.text_secondary)
             .child(reason.clone()),
     )
     .when(use_mine || problem.change.after().is_some(), |item| {
-        item.child(comparison(problem, server, palette))
-    })
-    .when_some(error, |item, error| {
-        item.child(
-            div()
-                .text_size(px(12.))
-                .text_color(palette.warning)
-                .child(format!("Could not read the server value. {error}")),
-        )
+        item.child(render_comparison(ConflictComparisonProps {
+            scope,
+            mine_label: "Yours",
+            other_source: OtherSource::Server,
+            fields,
+            other_version,
+            available_width,
+            max_body_height,
+            palette,
+            weak: weak.clone(),
+        }))
     })
     .child(
         h_flex()
+            .flex_wrap()
             .gap(px(6.))
+            .when(can_retry_load, |row| {
+                row.child(action(
+                    format!("sync-conflict-{}-retry-load", problem.id.as_str()),
+                    "Retry load",
+                    palette,
+                    move |_, cx| {
+                        let _ = weak_retry_load.update(cx, |view, cx| {
+                            view.retry_sync_comparison(retry_load_project.clone(), cx);
+                        });
+                    },
+                ))
+            })
             .when_some(resolution, |row, resolution| {
                 let label = match resolution {
                     ProblemResolution::UseMine if retry.change.after().is_none() => "Delete anyway",
@@ -504,29 +551,17 @@ fn problem_card(
                     },
                 ))
             })
-            .when_some(saved_text, |row, (label, text)| {
-                row.child(action(
-                    format!("sync-copy-{}", problem.id.as_str()),
-                    label,
-                    palette,
-                    move |_, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
-                    },
-                ))
-            })
-            .child(action(
+            .child(action_button(
                 format!("sync-drop-{}", discard.id.as_str()),
-                if use_mine {
-                    "Keep the server’s"
-                } else {
-                    "Drop"
-                },
+                drop_label,
+                can_drop,
                 palette,
                 move |window, cx| {
                     let _ = weak_discard.update(cx, |view, cx| {
                         view.confirm_sync_drop(
                             discard.project.clone(),
                             discard.id.clone(),
+                            shown_for_drop.clone(),
                             window,
                             cx,
                         );
@@ -537,89 +572,86 @@ fn problem_card(
     .into_any_element()
 }
 
-fn draft_text(task: &Task) -> String {
-    [task.title.clone(), task.body.clone()]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .chain(
-            task.fields
-                .iter()
-                .map(|(name, value)| format!("{name} · {}", cadet_app::render_field_value(value))),
-        )
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn comparison(issue: &OutboxProblem, server: Option<&Task>, palette: &CadetPalette) -> AnyElement {
-    let mine = issue.change.after();
-    let fields = match (issue.change.before(), mine, server) {
-        (Some(base), None, Some(current)) => {
-            cadet_core::merge::merge_task(base, current, base).changed
-        }
-        _ => issue.change.fields(),
-    };
-    let value = |task: Option<&Task>| {
-        task.map_or_else(
-            || "Delete task".into(),
-            |task| {
-                if fields.is_empty() {
-                    return draft_text(task);
+fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<ComparisonField> {
+    match (issue.change.before(), issue.change.after()) {
+        (Some(_), Some(mine)) => {
+            let changed = issue.change.fields();
+            let mut ordered = ordered_task_fields(&changed);
+            if ordered.is_empty() {
+                ordered.push(TaskField::Title);
+                if !mine.body.is_empty() || server.is_some_and(|task| !task.body.is_empty()) {
+                    ordered.push(TaskField::Description);
                 }
-                fields
-                    .iter()
-                    .map(|field| match field {
-                        TaskField::Title => task.title.clone(),
-                        TaskField::State => task.state.clone(),
-                        TaskField::Due => task.due.clone().unwrap_or_else(|| "No due date".into()),
-                        TaskField::Priority => task.priority.to_string(),
-                        TaskField::Tags => task.tags.join(", "),
-                        TaskField::Prerequisites => task.depends_on.join(", "),
-                        TaskField::Parent => task
-                            .parent
-                            .as_ref()
-                            .map_or_else(|| "No parent".into(), |uid| uid.as_str().to_owned()),
-                        TaskField::Description => task.body.clone(),
-                        TaskField::Custom(name) => task
-                            .fields
-                            .get(name)
-                            .map_or_else(|| "Empty".into(), cadet_app::render_field_value),
+            }
+            ordered
+                .into_iter()
+                .map(|field| ComparisonField {
+                    label: task_field_label(&field),
+                    mine: task_field_content(mine, &field),
+                    other: server.map(|task| task_field_content(task, &field)),
+                })
+                .collect()
+        }
+        (Some(base), None) => {
+            if let Some(current) = server {
+                let changed = cadet_core::merge::merge_task(base, current, base).changed;
+                let mut ordered = ordered_task_fields(&changed);
+                if ordered.is_empty() {
+                    ordered.push(TaskField::Title);
+                    if !current.body.is_empty() {
+                        ordered.push(TaskField::Description);
+                    }
+                }
+                ordered
+                    .into_iter()
+                    .map(|field| ComparisonField {
+                        label: task_field_label(&field),
+                        mine: FieldContent::Deleted,
+                        other: Some(task_field_content(current, &field)),
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            },
-        )
-    };
-    let column = |label: &str, value: String| {
-        v_flex()
-            .min_w_0()
-            .flex_1()
-            .gap(px(3.))
-            .p(px(8.))
-            .rounded(px(5.))
-            .bg(palette.surface_elevated)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(palette.text_muted)
-                    .child(label.to_owned()),
-            )
-            .child(div().text_size(px(12.)).whitespace_normal().child(value))
-    };
-    let compare = issue.retry_action == Some(ProblemResolution::UseMine);
-    h_flex()
-        .items_start()
-        .gap(px(7.))
-        .when(compare, |row| {
-            row.child(column(
-                "Server",
-                server.map_or_else(
-                    || "Waiting for the server’s value".into(),
-                    |task| value(Some(task)),
-                ),
-            ))
-        })
-        .child(column("Yours", value(mine)))
-        .into_any_element()
+                    .collect()
+            } else {
+                vec![ComparisonField {
+                    label: "Action".into(),
+                    mine: FieldContent::Deleted,
+                    other: None,
+                }]
+            }
+        }
+        (None, Some(mine)) => {
+            let mut fields = Vec::new();
+            for field in [
+                TaskField::Title,
+                TaskField::Description,
+                TaskField::Due,
+                TaskField::Tags,
+                TaskField::Prerequisites,
+                TaskField::Parent,
+            ] {
+                let content = task_field_content(mine, &field);
+                if content != FieldContent::Empty {
+                    fields.push(ComparisonField {
+                        label: task_field_label(&field),
+                        mine: content,
+                        other: None,
+                    });
+                }
+            }
+            for name in mine.fields.keys() {
+                let field = TaskField::Custom(name.clone());
+                let content = task_field_content(mine, &field);
+                if content != FieldContent::Empty {
+                    fields.push(ComparisonField {
+                        label: name.clone(),
+                        mine: content,
+                        other: None,
+                    });
+                }
+            }
+            fields
+        }
+        (None, None) => Vec::new(),
+    }
 }
 
 pub(crate) fn action(
@@ -628,26 +660,129 @@ pub(crate) fn action(
     palette: &CadetPalette,
     click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    action_button(id, label, true, palette, click)
+}
+
+fn action_button(
+    id: impl Into<String>,
+    label: &'static str,
+    enabled: bool,
+    palette: &CadetPalette,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
     let id = id.into();
     let accent = palette.accent;
-    div()
+    let button = div()
         .id(id.clone())
         .debug_selector(move || id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |style| style.border_color(accent))
+        .when(enabled, |el| {
+            el.focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.border_color(accent))
+        })
         .px(px(8.))
         .py(px(4.))
         .rounded(px(5.))
         .border_1()
         .border_color(palette.border)
         .bg(palette.surface_elevated)
-        .text_size(px(12.))
-        .cursor_pointer()
-        .hover(|item| item.bg(palette.surface_hover))
-        .on_click(move |_, window, cx| click(window, cx))
+        .text_size(px(12.));
+    clickable(button, enabled, palette.surface_hover, click)
         .child(label)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::conflict::{ComparisonSide, version_copy_text};
+    use cadet_app::outbox::{EditOptions, Outbox};
+    use cadet_core::{Priority, TaskUid};
+    use jiff::Timestamp;
+    use std::collections::BTreeMap;
+
+    fn sample_task(title: &str, body: &str) -> Task {
+        Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WRK", 1),
+            title: title.into(),
+            state: "todo".into(),
+            created: Timestamp::UNIX_EPOCH,
+            updated: Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            parent: None,
+            fields: BTreeMap::new(),
+            body: body.into(),
+        }
+    }
+
+    fn problem_for(change: TaskChange, retry_action: Option<ProblemResolution>) -> OutboxProblem {
+        let dir = tempfile::tempdir().unwrap();
+        let project = OutboxProject::new("studio", "https://example.test", "work").unwrap();
+        let queue = Outbox::open(dir.path()).unwrap();
+        let id = queue.enqueue(&project, change.clone()).unwrap();
+        OutboxProblem {
+            id,
+            project,
+            change,
+            reason: "conflict".into(),
+            retry_action,
+        }
+    }
+
+    #[test]
+    fn sync_comparison_fields_handles_edit_delete_and_create_cases() {
+        let base = sample_task("Base title", "Base line");
+        let mut mine = base.clone();
+        mine.body = "Mine line 1\n  Mine line 2".into();
+        let mut server = base.clone();
+        server.body = "Server line 1\n  Server line 2".into();
+
+        let edit_issue = problem_for(
+            TaskChange::edit(base.clone(), mine.clone(), EditOptions::default()),
+            Some(ProblemResolution::UseMine),
+        );
+        let fields = sync_comparison_fields(&edit_issue, Some(&server));
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].label, "Description");
+        assert_eq!(
+            version_copy_text(&fields, ComparisonSide::Mine).as_deref(),
+            Some("Mine line 1\n  Mine line 2")
+        );
+        assert_eq!(
+            version_copy_text(&fields, ComparisonSide::Other).as_deref(),
+            Some("Server line 1\n  Server line 2")
+        );
+
+        let delete_issue = problem_for(
+            TaskChange::delete(base.clone()),
+            Some(ProblemResolution::UseMine),
+        );
+        let delete_fields = sync_comparison_fields(&delete_issue, Some(&server));
+        assert_eq!(delete_fields.len(), 1);
+        assert_eq!(delete_fields[0].mine, FieldContent::Deleted);
+        assert_eq!(
+            version_copy_text(&delete_fields, ComparisonSide::Mine),
+            None
+        );
+        assert_eq!(
+            version_copy_text(&delete_fields, ComparisonSide::Other).as_deref(),
+            Some("Server line 1\n  Server line 2")
+        );
+
+        let create_issue = problem_for(TaskChange::create(mine), None);
+        let create_fields = sync_comparison_fields(&create_issue, None);
+        assert_eq!(create_fields.len(), 2);
+        assert_eq!(
+            version_copy_text(&create_fields, ComparisonSide::Mine).as_deref(),
+            Some("Title: Base title\n\nDescription:\nMine line 1\n  Mine line 2")
+        );
+    }
 }

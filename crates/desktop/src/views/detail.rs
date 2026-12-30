@@ -1,17 +1,18 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use cadet_app::{TaskChanges, check_title, render_field_value};
 use cadet_core::{
     Dependency, FieldDef, FieldType, FieldValue, Revision, Task, TaskUid, canonical_due_date,
+    merge::TaskField,
 };
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{
     Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
@@ -24,6 +25,10 @@ use gpui_shortcutkit::GpuiShortcutRegistry;
 
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::theme::CadetPalette;
+use crate::views::conflict::{
+    ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
+    render_comparison, task_field_content, task_field_label,
+};
 use crate::views::glyphs::{
     StatusCategory, clickable, format_due_label, kbd_hint, priority_icon, priority_label,
     project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
@@ -369,6 +374,36 @@ impl CustomFieldEditor {
             },
         }
     }
+
+    pub fn current_content(&self, cx: &App) -> FieldContent {
+        match self {
+            CustomFieldEditor::Input { input, .. } => {
+                FieldContent::from_text(input.read(cx).value().to_string())
+            }
+            CustomFieldEditor::Text { textarea, .. } => {
+                FieldContent::from_text(textarea.read(cx).value().to_string())
+            }
+            CustomFieldEditor::Bool { value, .. } => value
+                .map(|b| b.to_string())
+                .map_or(FieldContent::Empty, FieldContent::from_text),
+            CustomFieldEditor::Enum { value, .. } => value
+                .clone()
+                .map_or(FieldContent::Empty, FieldContent::from_text),
+            CustomFieldEditor::List {
+                items,
+                input,
+                cleared,
+                ..
+            } => {
+                let raw = input.read(cx).value().to_string();
+                if *cleared && items.is_empty() && raw.trim().is_empty() {
+                    FieldContent::Empty
+                } else {
+                    FieldContent::from_text(merge_list_items(items, &raw).join(", "))
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -391,6 +426,12 @@ pub struct DetailInputSnapshot {
     pub custom_fields: BTreeMap<String, CustomFieldSnapshot>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingKeepMine {
+    pub min_gen: u64,
+    pub shown_revision: Option<Revision>,
+}
+
 pub struct DetailEditorState {
     pub show_finished: bool,
     pub detail: TaskDetailData,
@@ -403,7 +444,9 @@ pub struct DetailEditorState {
     pub body_editing: bool,
     pub custom_fields: BTreeMap<String, CustomFieldEditor>,
     pub conflict: Option<ExternalConflict>,
-    pub keep_mine_after_load: Option<u64>,
+    pub conflict_load_error: Option<String>,
+    pub conflict_load_gone: bool,
+    pub pending_keep_mine: Option<PendingKeepMine>,
     pub _core_subscriptions: Vec<Subscription>,
     pub _field_subscriptions: Vec<Subscription>,
 }
@@ -677,7 +720,9 @@ impl DetailEditorState {
             body_editing: false,
             custom_fields,
             conflict: None,
-            keep_mine_after_load: None,
+            conflict_load_error: None,
+            conflict_load_gone: false,
+            pending_keep_mine: None,
             _core_subscriptions: core_subscriptions,
             _field_subscriptions: field_subscriptions,
         }
@@ -780,7 +825,9 @@ impl DetailEditorState {
         self.base_revision = detail.revision.clone();
         self.detail = detail;
         self.conflict = None;
-        self.keep_mine_after_load = None;
+        self.conflict_load_error = None;
+        self.conflict_load_gone = false;
+        self.pending_keep_mine = None;
         self.discard_title(window, cx);
         let body = self.detail.task.body.clone();
         self.body_textarea
@@ -841,7 +888,9 @@ impl DetailEditorState {
             || (body_still_dirty && detail.task.body != prev_task.body)
             || field_overtaken;
         self.detail = detail;
-        self.keep_mine_after_load = None;
+        self.pending_keep_mine = None;
+        self.conflict_load_error = None;
+        self.conflict_load_gone = false;
         if dirty_overtaken {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(self.detail.clone()),
@@ -911,7 +960,9 @@ impl DetailEditorState {
                 // Leaves the inputs alone, with the cursor and selection the user has in them.
                 self.detail = detail;
                 self.conflict = None;
-                self.keep_mine_after_load = None;
+                self.conflict_load_error = None;
+                self.conflict_load_gone = false;
+                self.pending_keep_mine = None;
                 return;
             }
             let was_editing = self.body_editing;
@@ -933,8 +984,12 @@ impl DetailEditorState {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(detail),
             });
+            self.conflict_load_error = None;
+            self.conflict_load_gone = false;
         } else if let Some(conflict) = self.conflict.as_mut() {
             conflict.latest_detail = Some(detail);
+            self.conflict_load_error = None;
+            self.conflict_load_gone = false;
         }
     }
 
@@ -953,11 +1008,13 @@ impl DetailEditorState {
         self.conflict = is_overtaken.then(|| ExternalConflict {
             latest_detail: Some(detail.clone()),
         });
+        self.conflict_load_error = None;
+        self.conflict_load_gone = false;
         if !is_overtaken {
             self.base_revision = detail.revision.clone();
         }
         let before = std::mem::replace(&mut self.detail, detail).task;
-        self.keep_mine_after_load = None;
+        self.pending_keep_mine = None;
         self.refresh_untouched(&before, saved, window, cx);
         if let Some(ref sent_title) = saved.title {
             let cur = self.title_input.read(cx).value().to_string();
@@ -1278,6 +1335,8 @@ impl DetailEditorState {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(detail),
             });
+            self.conflict_load_error = None;
+            self.conflict_load_gone = false;
         }
     }
 
@@ -1677,6 +1736,7 @@ pub struct DetailViewProps<'a> {
     // Why the task cannot be changed right now, as a banner.
     pub blocked: Option<AnyElement>,
     pub palette: &'a CadetPalette,
+    pub pane_size: gpui::Size<gpui::Pixels>,
     pub weak: WeakEntity<CadetWindow>,
     pub cx: &'a App,
 }
@@ -1690,6 +1750,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         today,
         blocked,
         palette,
+        pane_size,
         weak,
         cx,
     } = props;
@@ -1730,10 +1791,9 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         palette,
         &weak,
     );
-    let conflict_banner = editor
-        .conflict
-        .as_ref()
-        .map(|conflict| render_conflict_banner(conflict, is_blocked, palette, &weak));
+    let conflict_banner = editor.conflict.as_ref().map(|conflict| {
+        render_conflict_banner(editor, conflict, is_blocked, pane_size, palette, &weak, cx)
+    });
     let main_col = render_main_column(editor, is_blocked, palette, &weak, cx);
     let right_sidebar = render_properties_sidebar(
         editor,
@@ -2064,28 +2124,254 @@ fn render_breadcrumb(
         .into_any_element()
 }
 
+fn build_detail_comparison_fields(
+    editor: &DetailEditorState,
+    other: Option<&Task>,
+    cx: &App,
+) -> Vec<ComparisonField> {
+    let mine_title = FieldContent::from_text(editor.title_input.read(cx).value().to_string());
+    let mine_body = FieldContent::from_text(editor.body_textarea.read(cx).value().to_string());
+    let mut fields = Vec::new();
+
+    if let Some(other_task) = other {
+        let other_title = task_field_content(other_task, &TaskField::Title);
+        if editor.title_dirty || mine_title != other_title {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Title),
+                mine: mine_title.clone(),
+                other: Some(other_title),
+            });
+        }
+        let other_body = task_field_content(other_task, &TaskField::Description);
+        if editor.body_dirty || mine_body != other_body {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Description),
+                mine: mine_body.clone(),
+                other: Some(other_body),
+            });
+        }
+        for field in [
+            TaskField::State,
+            TaskField::Priority,
+            TaskField::Due,
+            TaskField::Tags,
+            TaskField::Prerequisites,
+            TaskField::Parent,
+        ] {
+            let mine_val = task_field_content(&editor.detail.task, &field);
+            let other_val = task_field_content(other_task, &field);
+            if mine_val != other_val {
+                fields.push(ComparisonField {
+                    label: task_field_label(&field),
+                    mine: mine_val,
+                    other: Some(other_val),
+                });
+            }
+        }
+        let mut custom_names: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for def in &editor.detail.config.fields {
+            if seen.insert(def.name.clone()) {
+                custom_names.push(def.name.clone());
+            }
+        }
+        for name in editor
+            .detail
+            .task
+            .fields
+            .keys()
+            .chain(other_task.fields.keys())
+        {
+            if seen.insert(name.clone()) {
+                custom_names.push(name.clone());
+            }
+        }
+        for name in custom_names {
+            let is_dirty = editor
+                .custom_fields
+                .get(&name)
+                .is_some_and(CustomFieldEditor::is_dirty);
+            let mine_val = editor.custom_fields.get(&name).map_or_else(
+                || task_field_content(&editor.detail.task, &TaskField::Custom(name.clone())),
+                |ed| ed.current_content(cx),
+            );
+            let other_val = task_field_content(other_task, &TaskField::Custom(name.clone()));
+            if is_dirty || mine_val != other_val {
+                fields.push(ComparisonField {
+                    label: name,
+                    mine: mine_val,
+                    other: Some(other_val),
+                });
+            }
+        }
+        if fields.is_empty() {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Title),
+                mine: mine_title,
+                other: Some(task_field_content(other_task, &TaskField::Title)),
+            });
+            let other_body = task_field_content(other_task, &TaskField::Description);
+            if mine_body != FieldContent::Empty || other_body != FieldContent::Empty {
+                fields.push(ComparisonField {
+                    label: task_field_label(&TaskField::Description),
+                    mine: mine_body,
+                    other: Some(other_body),
+                });
+            }
+        }
+    } else {
+        if editor.title_dirty {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Title),
+                mine: mine_title.clone(),
+                other: None,
+            });
+        }
+        if editor.body_dirty {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Description),
+                mine: mine_body.clone(),
+                other: None,
+            });
+        }
+        let mut seen_custom = BTreeSet::new();
+        for def in &editor.detail.config.fields {
+            seen_custom.insert(def.name.as_str());
+            if let Some(ed) = editor.custom_fields.get(&def.name)
+                && ed.is_dirty()
+            {
+                fields.push(ComparisonField {
+                    label: def.name.clone(),
+                    mine: ed.current_content(cx),
+                    other: None,
+                });
+            }
+        }
+        for (name, ed) in &editor.custom_fields {
+            if !seen_custom.contains(name.as_str()) && ed.is_dirty() {
+                fields.push(ComparisonField {
+                    label: name.clone(),
+                    mine: ed.current_content(cx),
+                    other: None,
+                });
+            }
+        }
+        if fields.is_empty() {
+            fields.push(ComparisonField {
+                label: task_field_label(&TaskField::Title),
+                mine: mine_title,
+                other: None,
+            });
+            if mine_body != FieldContent::Empty {
+                fields.push(ComparisonField {
+                    label: task_field_label(&TaskField::Description),
+                    mine: mine_body,
+                    other: None,
+                });
+            }
+        }
+    }
+
+    fields
+}
+
 fn render_conflict_banner(
+    editor: &DetailEditorState,
     conflict: &ExternalConflict,
     blocked: bool,
+    pane_size: gpui::Size<gpui::Pixels>,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
+    cx: &App,
 ) -> AnyElement {
+    let weak_retry = weak.clone();
     let weak_reload = weak.clone();
     let weak_keep = weak.clone();
-    let msg = if conflict.latest_detail.is_some() {
-        "Modified externally — reload disk changes or keep your edits."
+    let is_remote = editor.detail.project.backend == BackendKind::Remote;
+    let other_source = if is_remote {
+        OtherSource::Server
     } else {
-        "Modified externally — fetching latest revision. Reload or keep your edits."
+        OtherSource::Disk
     };
-    h_flex()
+    let shown_revision = conflict
+        .latest_detail
+        .as_ref()
+        .map(|detail| detail.revision.clone());
+    let has_other = shown_revision.is_some();
+    let can_retry_load = !has_other && editor.conflict_load_error.is_some();
+    let reload_revision = shown_revision.clone();
+    let keep_revision = shown_revision;
+
+    let (msg, other_version) = match (
+        &conflict.latest_detail,
+        editor.conflict_load_gone,
+        &editor.conflict_load_error,
+    ) {
+        (Some(_), _, _) => (
+            if is_remote {
+                "Modified on the server — compare versions before reloading or keeping your edits."
+            } else {
+                "Modified externally — compare versions before reloading or keeping your edits."
+            },
+            OtherVersion::Available,
+        ),
+        (None, true, _) => (
+            if is_remote {
+                "This task is no longer available on the server — copy any text you want to keep."
+            } else {
+                "This task is no longer available on disk — copy any text you want to keep."
+            },
+            OtherVersion::Missing(
+                if is_remote {
+                    "This task is no longer available on the server."
+                } else {
+                    "This task is no longer available on disk."
+                }
+                .into(),
+            ),
+        ),
+        (None, false, Some(err)) => (
+            if is_remote {
+                "Modified on the server — could not load the latest version."
+            } else {
+                "Modified externally — could not load the latest version."
+            },
+            OtherVersion::Error(format!("Could not read the latest version. {err}")),
+        ),
+        (None, false, None) => (
+            if is_remote {
+                "Modified on the server — loading the latest version before you choose."
+            } else {
+                "Modified externally — loading the latest version before you choose."
+            },
+            OtherVersion::Loading(
+                if is_remote {
+                    "Loading the server’s version…"
+                } else {
+                    "Loading the version on disk…"
+                }
+                .into(),
+            ),
+        ),
+    };
+    let fields = build_detail_comparison_fields(
+        editor,
+        conflict.latest_detail.as_ref().map(|detail| &detail.task),
+        cx,
+    );
+    let accent = palette.accent;
+    let available_width = (f32::from(pane_size.width) - 32.0).max(0.0);
+    let max_body_height = (f32::from(pane_size.height) - 300.0).clamp(96.0, 260.0);
+    let keep_enabled = !blocked && has_other;
+
+    v_flex()
         .id("detail-conflict-banner")
+        .debug_selector(|| "detail-conflict-banner".into())
         .w_full()
         .flex_shrink_0()
         .px(px(16.))
-        .py(px(8.))
-        .gap(px(10.))
-        .items_center()
-        .justify_between()
+        .py(px(10.))
+        .gap(px(8.))
         .border_b_1()
         .border_color(palette.warning.alpha(0.45))
         .bg(palette
@@ -2093,75 +2379,163 @@ fn render_conflict_banner(
             .alpha(if palette.is_dark { 0.14 } else { 0.1 }))
         .child(
             h_flex()
-                .flex_1()
+                .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .gap(px(8.))
                 .items_center()
-                .child(svg_icon("icons/triangle-alert.svg", 14., palette.warning))
+                .justify_between()
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child(msg),
-                ),
-        )
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("detail-conflict-reload-btn")
-                        .h(px(24.))
-                        .px(px(9.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .bg(palette.surface_elevated)
-                        .flex()
+                        .min_w(px(180.))
+                        .gap(px(8.))
                         .items_center()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_reload.update(cx, |this, cx| {
-                                this.reload_detail_from_disk(window, cx);
-                            });
-                        })
-                        .child("Reload"),
+                        .child(svg_icon("icons/triangle-alert.svg", 14., palette.warning))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(msg),
+                        ),
                 )
                 .child(
-                    clickable(
-                        div().id("detail-conflict-keep-btn"),
-                        !blocked,
-                        palette.warning,
-                        move |window, cx| {
-                            let _ = weak_keep.update(cx, |this, cx| {
-                                this.keep_mine_detail_edits(window, cx);
-                            });
-                        },
-                    )
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(5.))
-                    .bg(palette.warning)
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if palette.is_dark {
-                        palette.canvas
-                    } else {
-                        palette.accent_foreground
-                    })
-                    .child("Keep Mine"),
+                    h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .when(can_retry_load, |row| {
+                            row.child(
+                                clickable(
+                                    div()
+                                        .id("detail-conflict-retry-btn")
+                                        .debug_selector(|| "detail-conflict-retry-btn".into())
+                                        .role(Role::Button)
+                                        .aria_label("Retry loading comparison")
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(move |style| style.border_color(accent)),
+                                    true,
+                                    palette.surface_hover,
+                                    move |_, cx| {
+                                        let _ = weak_retry.update(cx, |this, cx| {
+                                            this.retry_detail_conflict_load(cx);
+                                        });
+                                    },
+                                )
+                                .h(px(24.))
+                                .px(px(9.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .bg(palette.surface_elevated)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child("Retry load"),
+                            )
+                        })
+                        .child(
+                            clickable(
+                                div()
+                                    .id("detail-conflict-reload-btn")
+                                    .debug_selector(|| "detail-conflict-reload-btn".into())
+                                    .role(Role::Button)
+                                    .aria_label("Reload")
+                                    .when(has_other, |el| {
+                                        el.focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |style| style.border_color(accent))
+                                    }),
+                                has_other,
+                                palette.surface_hover,
+                                move |window, cx| {
+                                    if let Some(revision) = reload_revision.as_ref() {
+                                        let _ = weak_reload.update(cx, |this, cx| {
+                                            this.reload_shown_detail_conflict(
+                                                revision.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .bg(palette.surface_elevated)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child("Reload"),
+                        )
+                        .child(
+                            clickable(
+                                div()
+                                    .id("detail-conflict-keep-btn")
+                                    .debug_selector(|| "detail-conflict-keep-btn".into())
+                                    .role(Role::Button)
+                                    .aria_label("Keep Mine")
+                                    .when(keep_enabled, |el| {
+                                        el.focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(move |style| style.border_color(accent))
+                                    }),
+                                keep_enabled,
+                                palette.warning,
+                                move |window, cx| {
+                                    if let Some(revision) = keep_revision.as_ref() {
+                                        let _ = weak_keep.update(cx, |this, cx| {
+                                            this.keep_mine_shown_detail_conflict(
+                                                revision.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.warning)
+                            .bg(palette.warning)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if palette.is_dark {
+                                palette.canvas
+                            } else {
+                                palette.accent_foreground
+                            })
+                            .child("Keep Mine"),
+                        ),
                 ),
         )
+        .child(render_comparison(ConflictComparisonProps {
+            scope: "detail-conflict".into(),
+            mine_label: "Yours",
+            other_source,
+            fields,
+            other_version,
+            available_width,
+            max_body_height,
+            palette,
+            weak: weak.clone(),
+        }))
         .into_any_element()
 }
 

@@ -2,6 +2,7 @@
 mod support;
 
 mod completion;
+mod conflict_comparison;
 mod e2e;
 mod leave;
 mod shared_edits;

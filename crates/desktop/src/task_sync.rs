@@ -42,6 +42,7 @@ pub(crate) enum RetryTargets {
 
 enum Request {
     Wake,
+    RefreshComparisons,
     TryNow(RetryTargets),
     Resolve(
         OutboxProject,
@@ -80,6 +81,10 @@ impl TaskSync {
 
     pub fn wake(&self) {
         let _ = self.tx.send(Request::Wake);
+    }
+
+    pub fn refresh_comparisons(&self) {
+        let _ = self.tx.send(Request::RefreshComparisons);
     }
 
     pub fn try_now(&self, targets: RetryTargets) {
@@ -164,6 +169,11 @@ impl Scheduler {
     fn handle(&mut self, request: Request, changed: &mut BTreeSet<OutboxProject>) {
         let result = match request {
             Request::Stop | Request::Wake => Ok(()),
+            Request::RefreshComparisons => {
+                self.refresh_comparisons();
+                self.next_comparison = Instant::now() + CHECK_INTERVAL;
+                Ok(())
+            }
             Request::TryNow(targets) => self.try_now(targets),
             Request::Resolve(project, id, action, shown) => {
                 let result = Outbox::open(&self.home).and_then(|queue| match (action, shown) {

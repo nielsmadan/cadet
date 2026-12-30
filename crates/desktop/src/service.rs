@@ -2993,7 +2993,13 @@ fn build_detail(
     app: &App,
     task_uid: &TaskUid,
 ) -> Result<TaskDetailData, ServiceError> {
-    let (task, dependencies, file_path) = app.load_detail_by_uid(task_uid)?;
+    let (task, dependencies, file_path) = app.load_detail_by_uid(task_uid).map_err(|err| {
+        if matches!(err, AppError::Backend(BackendError::NotFound)) {
+            ServiceError::TaskGone
+        } else {
+            ServiceError::from(err)
+        }
+    })?;
     Ok(TaskDetailData {
         file_path,
         ..detail_data(

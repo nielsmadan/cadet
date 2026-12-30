@@ -1301,6 +1301,9 @@ impl App {
                 .map(|o| o.path.as_str())
                 .collect();
             if matching_paths.is_empty() {
+                if let Some(detail) = incomplete_scan_detail(&snapshot) {
+                    return Err(AppError::Incomplete(detail));
+                }
                 return Err(BackendError::NotFound.into());
             }
             let chosen_path = if matching_paths.len() > 1 {
@@ -1319,10 +1322,15 @@ impl App {
             } else {
                 matching_paths[0]
             };
-            let task = tasks
-                .get(chosen_path)
-                .cloned()
-                .ok_or(BackendError::NotFound)?;
+            let task = match tasks.get(chosen_path).cloned() {
+                Some(task) => task,
+                None => {
+                    if let Some(detail) = incomplete_scan_detail(&snapshot) {
+                        return Err(AppError::Incomplete(detail));
+                    }
+                    return Err(BackendError::NotFound.into());
+                }
+            };
             let file_path = Some(
                 git.work_tree()
                     .join(chosen_path)
@@ -2300,6 +2308,30 @@ impl App {
     }
 }
 
+fn incomplete_scan_detail(snapshot: &Snapshot) -> Option<String> {
+    if snapshot.complete && snapshot.unreadable.is_empty() && snapshot.unmaterialised.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !snapshot.unreadable.is_empty() {
+        parts.push(format!(
+            "unreadable file(s): {}",
+            snapshot.unreadable.join(", ")
+        ));
+    }
+    if !snapshot.unmaterialised.is_empty() {
+        parts.push(format!(
+            "cloud-only file(s): {}",
+            snapshot.unmaterialised.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        Some("project scan was incomplete".into())
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 #[cfg(test)]
 mod source_tests {
     use super::*;
@@ -3013,5 +3045,55 @@ mod source_tests {
             .unwrap();
         assert!(elig[local_task.uid.as_str()].is_eligible);
         assert_eq!(reader_live.read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn load_detail_by_uid_distinguishes_unreadable_file_from_genuine_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("own");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join("project.toml"),
+            "[project]\nid = \"own\"\nname = \"Own\"\nprefix = \"OWN\"\n\n[tasks]\nmatch = \"frontmatter\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let uid = TaskUid::generate();
+        let task = make_task(&uid, "OWN", 1, "todo", Vec::new());
+        let backend = MarkdownBackend::new(proj_dir.clone());
+        backend.put(task, None, Default::default()).unwrap();
+
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let git = crate::git::GitNet::new(dir.path().join("repos/own"), proj_dir.clone());
+        let app = App::new(Box::new(backend), index, Some(git), "own".into());
+        let task_file = std::fs::read_dir(&proj_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .unwrap();
+        let valid_bytes = std::fs::read(&task_file).unwrap();
+
+        let file_name = task_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap();
+        let mut corrupt = valid_bytes.clone();
+        corrupt.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&task_file, &corrupt).unwrap();
+        let err = app.load_detail_by_uid(&uid).unwrap_err();
+        assert!(
+            matches!(err, AppError::Incomplete(ref detail) if detail.contains(file_name)),
+            "expected AppError::Incomplete naming {file_name}, got: {err:?}"
+        );
+
+        std::fs::write(&task_file, &valid_bytes).unwrap();
+        let (loaded, _, _) = app.load_detail_by_uid(&uid).unwrap();
+        assert_eq!(loaded.uid, uid);
+
+        std::fs::remove_file(&task_file).unwrap();
+        let err = app.load_detail_by_uid(&uid).unwrap_err();
+        assert!(
+            matches!(err, AppError::Backend(BackendError::NotFound)),
+            "expected BackendError::NotFound after removal, got: {err:?}"
+        );
     }
 }
