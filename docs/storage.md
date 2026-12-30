@@ -273,10 +273,18 @@ do not conflict and stay untouched.
 
 - For every project in a shared Cadet home (Markdown, `local-db`, and `remote`), task commands
   take a per-project file lock under `<cadet home>/locks/` before reconciliation and hold it
-  through the write (and Git commit for Markdown). When another command holds the lock (or waiters
-  are already queued), Cadet
+  through the write (and Git commit for Markdown); read commands release the project lock before
+  formatting output. For Markdown projects, `ls`, `show`, and `tree` first take a shared lock
+  (`LOCK_SH`) with a read-only index connection (`PRAGMA query_only = ON`) so clean concurrent
+  reads overlap without waiting; whenever reconciliation needs to write (direct edits, adoption,
+  renumbering, config changes, partial scans, or index recovery), the command drops the shared
+  lock, takes the exclusive lock within the same ten-second total deadline, and re-opens and
+  recomputes from scratch. When another command holds an incompatible lock (or waiters are
+  already queued), Cadet
   reports the wait on stderr, enters a per-lock FIFO queue under `<cadet home>/locks/<name>.queue/`
-  where each waiter holds an OS lock on its own ticket file, and gives up after ten seconds.
+  where each waiter holds an OS lock on its own ticket file (`-r` for shared readers so they
+  stand behind any waiting writer and contiguous queued readers wake together), and gives up after
+  ten seconds.
   A dead waiter's lock is released by the OS and its ticket is removed by the next waiter; a
   stopped or stalled head waiter is passed after the main lock is found free twice at least
   500 ms apart with the same head. Only that ticket is removed, so the waiters behind it keep

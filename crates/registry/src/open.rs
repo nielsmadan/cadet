@@ -173,6 +173,35 @@ impl Registry {
         app.with_foreign_reader(self.local_foreign_reader(None))
     }
 
+    pub fn open_local_markdown_read_only(
+        &self,
+        project: &Project,
+        _lock: &File,
+    ) -> Result<Option<App>, AppError> {
+        if project.backend != BackendKind::Markdown {
+            return Ok(None);
+        }
+        let Some(place) = project.place() else {
+            return Ok(None);
+        };
+        let mut resolved = project.clone();
+        resolved.place = Some(place.clone());
+        let Some(index) = SqliteIndex::open_read_only_if_current(&self.index_path())? else {
+            return Ok(None);
+        };
+        if !index.source_matches(&project.id, &resolved.location(), None)? {
+            return Ok(None);
+        }
+        let app = App::new(
+            Box::new(MarkdownBackend::new(place.store)),
+            index,
+            None,
+            project.id.clone(),
+        )
+        .with_transfers_dir(self.root.join("transfers"));
+        Ok(Some(self.with_local_peers(app)))
+    }
+
     pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {
         self.open_local_app_with_served(project, lock, None)
     }

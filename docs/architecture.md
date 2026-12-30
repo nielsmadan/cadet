@@ -206,9 +206,19 @@ reported as soon as the queue can see them.
 4. `cadet add` turns its title shorthand, flags, defaults and any interactive wizard answers
    into a `TaskDraft` before the backend is opened; the task itself is written after step 6.
 5. `open_app` opens `index.db`, the project's backend, and for Markdown projects a `GitNet`.
+   For Markdown `ls`, `show`, and `tree`, the CLI first takes a shared project lock
+   (`Registry::lock_tasks_shared_for`) with `cadet_sources::open_local_markdown_read_only`
+   (wrapping `Registry::open_local_markdown_read_only`, `PRAGMA query_only = ON`, with the
+   client foreign reader so live server prerequisites are verified) and `App::reconcile_read_only`;
+   if the scan is clean and complete, the command serves from that snapshot without writing and
+   drops the lock before formatting.
+   Otherwise it drops the shared lock, takes the exclusive lock within the same total deadline,
+   and runs `open_app` and `App::reconcile` from scratch.
 6. `App::reconcile` brings the index up to date with the backend
    ([reconcile.md](reconcile.md)). It runs before **every** task command, `ls` and `show`
-   included, so any command can adopt notes, renumber keys or confirm deletions.
+   included, so any command can adopt notes, renumber keys or confirm deletions. Read commands
+   release the project lock before formatting output, and reuse a complete reconciled snapshot
+   within that command for prerequisite checks.
 7. The command runs:
    - `ls` reads the index's display cache. `show` and `edit` read the task from the backend.
      For remote projects:

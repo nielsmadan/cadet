@@ -165,6 +165,22 @@ pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
 
 pub const GRACE_MS: i64 = 60_000;
 
+enum CleanSnapshotStatus {
+    AlreadyCurrent,
+    NeedsMetadataCommit,
+    Dirty,
+}
+
+struct CleanSnapshotInput<'a> {
+    snap: &'a Snapshot,
+    parsed: &'a std::collections::BTreeMap<String, Task>,
+    view: &'a IndexView,
+    cached_by_uid: &'a std::collections::BTreeMap<String, CachedTask>,
+    cfg_toml: &'a str,
+    snap_cursor: Option<&'a Cursor>,
+    hierarchy: Option<&'a cadet_store_sqlite::CachedHierarchy>,
+}
+
 fn snapshot_matches_index(snapshot: &Snapshot, view: &IndexView) -> bool {
     if !snapshot.complete || snapshot.observed.len() != view.entries.len() {
         return false;
@@ -836,6 +852,131 @@ impl App {
         self.reconcile_with_config(now_ms, None)
     }
 
+    pub fn reconcile_read_only(&self) -> Result<bool, AppError> {
+        self.clear_cached_dependency_snapshot();
+        self.cache_complete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.scan_incomplete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
+        if self.backend.has_authoritative_snapshots()
+            || self.backend.snapshots_are_complete_truth()
+            || self.backend.is_remote()
+        {
+            return Ok(false);
+        }
+        let Some(ChangeSet::Snapshot {
+            snapshot: snap,
+            tasks: parsed,
+            cursor: snap_cursor,
+        }) = self.backend.scan_for_reconcile(None)?
+        else {
+            return Ok(false);
+        };
+        if !snap.complete || !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
+            return Ok(false);
+        }
+        let cfg = self.backend.load_project()?;
+        let expected_filter = cfg
+            .task_path_filter()
+            .ok()
+            .and_then(|filter| (!filter.is_unfiltered()).then_some(filter));
+        if expected_filter != snap.path_filter {
+            return Ok(false);
+        }
+        let cfg_toml = cfg.render_toml();
+        let persisted_hw = self.backend.persisted_high_water()?;
+        let live_max = self
+            .max_snapshot_key_number(&cfg.prefix, &snap, &parsed)?
+            .unwrap_or(0);
+        let hierarchy = self.hierarchy_for_cache(snap.complete)?;
+        let is_current = self.index.read_together(|| -> Result<bool, AppError> {
+            let index_hw = self.index.high_water(&self.project)?;
+            let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
+            if effective_hw > index_hw {
+                return Ok(false);
+            }
+            if effective_hw > 0 && !persisted_hw.is_some_and(|p| p >= effective_hw) {
+                return Ok(false);
+            }
+            let view = self.index.view(&self.project)?;
+            let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
+                .index
+                .list_cached_entries(&self.project)?
+                .into_iter()
+                .map(|entry| (entry.task.uid.as_str().to_string(), entry))
+                .collect();
+            Ok(matches!(
+                self.clean_snapshot_status(CleanSnapshotInput {
+                    snap: &snap,
+                    parsed: &parsed,
+                    view: &view,
+                    cached_by_uid: &cached_by_uid,
+                    cfg_toml: &cfg_toml,
+                    snap_cursor: snap_cursor.as_ref(),
+                    hierarchy: hierarchy.as_ref(),
+                })?,
+                CleanSnapshotStatus::AlreadyCurrent
+            ))
+        })?;
+        if is_current {
+            self.store_cached_dependency_snapshot(snap, parsed);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn max_snapshot_key_number(
+        &self,
+        prefix: &str,
+        snap: &Snapshot,
+        parsed: &std::collections::BTreeMap<String, Task>,
+    ) -> Result<Option<u32>, AppError> {
+        let max_transferred = self
+            .max_transferred_key_number(prefix)?
+            .max(self.max_open_transfer_target_key_number(prefix)?);
+        Ok(parsed
+            .values()
+            .map(|t| &t.key)
+            .chain(snap.unreadable_keys.iter())
+            .filter(|k| k.prefix == prefix)
+            .map(|k| k.number)
+            .chain((max_transferred > 0).then_some(max_transferred))
+            .max())
+    }
+
+    fn clean_snapshot_status(
+        &self,
+        input: CleanSnapshotInput<'_>,
+    ) -> Result<CleanSnapshotStatus, AppError> {
+        if !(snapshot_matches_index(input.snap, input.view)
+            && input.view.pending.is_empty()
+            && input.view.pending_deletions.is_empty()
+            && self.index.pending_renumbers(&self.project)?.is_empty()
+            && self.index.shown_keys(&self.project)?.is_empty()
+            && cache_matches(
+                input.parsed.len(),
+                input.parsed.values(),
+                input.cached_by_uid,
+                None,
+            ))
+        {
+            return Ok(CleanSnapshotStatus::Dirty);
+        }
+        let metadata_current = self.index.cached_project_config(&self.project)?.as_deref()
+            == Some(input.cfg_toml)
+            && self.index.cursor(&self.project)?.as_ref() == input.snap_cursor
+            && self.index.cached_hierarchy(&self.project)?.as_ref() == input.hierarchy;
+        if metadata_current {
+            Ok(CleanSnapshotStatus::AlreadyCurrent)
+        } else {
+            Ok(CleanSnapshotStatus::NeedsMetadataCommit)
+        }
+    }
+
     pub fn reconcile_with_config(
         &self,
         now_ms: i64,
@@ -924,7 +1065,7 @@ impl App {
         )
     }
 
-    fn hierarchy_for_cache(
+    pub(crate) fn hierarchy_for_cache(
         &self,
         complete: bool,
     ) -> Result<Option<cadet_store_sqlite::CachedHierarchy>, AppError> {
@@ -1045,17 +1186,8 @@ impl App {
             .map(|entry| (entry.task.uid.as_str().to_string(), entry))
             .collect();
         let persisted_hw = self.backend.persisted_high_water()?;
-        let max_transferred = self
-            .max_transferred_key_number(prefix)?
-            .max(self.max_open_transfer_target_key_number(prefix)?);
-        let live_max = parsed
-            .values()
-            .map(|t| &t.key)
-            .chain(snap.unreadable_keys.iter())
-            .filter(|k| k.prefix == prefix)
-            .map(|k| k.number)
-            .chain((max_transferred > 0).then_some(max_transferred))
-            .max()
+        let live_max = self
+            .max_snapshot_key_number(prefix, &snap, &parsed)?
             .unwrap_or(0);
         let index_hw = self.index.high_water(&self.project)?;
         let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
@@ -1071,33 +1203,41 @@ impl App {
                 .unwrap_or_else(|e| e.into_inner()) =
                 (snap.unreadable.clone(), snap.unmaterialised.clone());
         }
-        if snapshot_matches_index(&snap, &view)
-            && view.pending.is_empty()
-            && view.pending_deletions.is_empty()
-            && self.index.pending_renumbers(&self.project)?.is_empty()
-            && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
-        {
-            self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
-            self.index.commit_snapshot(
-                &self.project,
-                SnapshotCommit {
-                    clear_pending: false,
-                    high_water: None,
-                    entries: None,
-                    tasks: None,
-                    observed_tasks: None,
-                    reap_live_paths: None,
-                    config_toml: &cfg_toml,
-                    cursor: snap_cursor.as_ref(),
-                    hierarchy: self.hierarchy_for_cache(snap.complete)?,
-                },
-            )?;
-            if snap.observed.iter().any(|o| o.unsafe_dependency_target)
-                || parsed.values().any(|task| !task.depends_on.is_empty())
-            {
+        let hierarchy = self.hierarchy_for_cache(snap.complete)?;
+        match self.clean_snapshot_status(CleanSnapshotInput {
+            snap: &snap,
+            parsed: &parsed,
+            view: &view,
+            cached_by_uid: &cached_by_uid,
+            cfg_toml: &cfg_toml,
+            snap_cursor: snap_cursor.as_ref(),
+            hierarchy: hierarchy.as_ref(),
+        })? {
+            CleanSnapshotStatus::AlreadyCurrent => {
+                self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
                 self.store_cached_dependency_snapshot(snap, parsed);
+                return Ok(ReconcileReport::default());
             }
-            return Ok(ReconcileReport::default());
+            CleanSnapshotStatus::NeedsMetadataCommit => {
+                self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
+                self.index.commit_snapshot(
+                    &self.project,
+                    SnapshotCommit {
+                        clear_pending: false,
+                        high_water: None,
+                        entries: None,
+                        tasks: None,
+                        observed_tasks: None,
+                        reap_live_paths: None,
+                        config_toml: &cfg_toml,
+                        cursor: snap_cursor.as_ref(),
+                        hierarchy,
+                    },
+                )?;
+                self.store_cached_dependency_snapshot(snap, parsed);
+                return Ok(ReconcileReport::default());
+            }
+            CleanSnapshotStatus::Dirty => {}
         }
         let has_duplicate_uid = {
             let mut seen = std::collections::BTreeSet::new();
@@ -1806,6 +1946,61 @@ impl App {
         let floor_hw = max_transferred.max(persisted_hw.unwrap_or(0));
         if floor_hw > 0 {
             self.index.bump_high_water(&self.project, floor_hw)?;
+        }
+        if upserts.is_empty() && deletes.is_empty() {
+            let final_hw = self.index.high_water(&self.project)?.max(floor_hw);
+            if !self.backend.is_remote()
+                && final_hw > 0
+                && !persisted_hw.is_some_and(|p| p >= final_hw)
+            {
+                let cached_max = self
+                    .index
+                    .list_cached_entries(&self.project)?
+                    .into_iter()
+                    .map(|entry| entry.task.key)
+                    .filter(|k| k.prefix == prefix)
+                    .map(|k| k.number)
+                    .chain((max_transferred > 0).then_some(max_transferred))
+                    .max()
+                    .unwrap_or(0);
+                let effective_hw = final_hw.max(cached_max);
+                if effective_hw > final_hw {
+                    self.index.bump_high_water(&self.project, effective_hw)?;
+                }
+                self.sync_persisted_high_water_in_reconcile(
+                    effective_hw,
+                    cached_max,
+                    persisted_hw,
+                )?;
+            }
+            let hierarchy = self.hierarchy_for_cache(true)?;
+            let needs_commit = self.index.cached_project_config(&self.project)?.as_deref()
+                != Some(cfg_toml.as_str())
+                || self.index.cursor(&self.project)?.as_ref() != Some(&cursor)
+                || self.index.cached_hierarchy(&self.project)? != hierarchy
+                || !self.index.view(&self.project)?.pending_deletions.is_empty();
+            if needs_commit {
+                self.index.commit_delta(
+                    &self.project,
+                    DeltaCommit {
+                        deletes: &[],
+                        settled_renumbers: &[],
+                        high_water: None,
+                        clear_pending_deletions: &[],
+                        entries: &[],
+                        forget_tasks: &[],
+                        upsert_tasks: &[],
+                        config_toml: &cfg_toml,
+                        cursor: Some(&cursor),
+                        hierarchy,
+                    },
+                )?;
+            }
+            self.cache_complete.store(
+                self.backend.has_authoritative_snapshots(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(ReconcileReport::default());
         }
         let mut high_water_warned = false;
         let mut report = ReconcileReport {
@@ -2837,6 +3032,10 @@ pub(crate) struct DuplicateResolution {
 impl DuplicateResolution {
     fn refused(&self) -> bool {
         !self.unresolved.is_empty()
+    }
+
+    pub(crate) fn is_clean(&self) -> bool {
+        self.changes.is_empty() && self.copies.is_empty() && self.unresolved.is_empty()
     }
 }
 

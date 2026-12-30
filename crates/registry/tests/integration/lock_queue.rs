@@ -1,4 +1,4 @@
-use cadet_registry::lock_project_for;
+use cadet_registry::{lock_project_for, lock_project_shared_for};
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::Path;
@@ -596,4 +596,197 @@ fn live_waiters_behind_a_stopped_head_keep_their_order() {
     stopped.wait().unwrap();
     assert!(first_done && second_done);
     assert_eq!(read_lines(&out), vec!["first", "second"]);
+}
+
+#[test]
+fn shared_readers_overlap_without_waiting() {
+    let home = tempfile::tempdir().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let waited = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let h = home.path().to_path_buf();
+        let b = Arc::clone(&barrier);
+        let w = Arc::clone(&waited);
+        handles.push(std::thread::spawn(move || {
+            let _lock = lock_project_shared_for(&h, "p", Duration::from_secs(5), |_| {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+            b.wait();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(waited.load(Ordering::SeqCst), 0);
+    assert!(!queue_dir(home.path(), "p").exists());
+}
+
+#[test]
+fn queued_legacy_writer_blocks_later_shared_readers_from_starving_it() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    let reader1 =
+        lock_project_shared_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    // Exclusive writer uses the legacy ticket format (no `-r` suffix).
+    let h_w = home.path().to_path_buf();
+    let o_w = Arc::clone(&order);
+    let writer = std::thread::spawn(move || {
+        let _lock = lock_project_for(&h_w, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_w.lock().unwrap().push("writer");
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let h_r2 = home.path().to_path_buf();
+    let o_r2 = Arc::clone(&order);
+    let reader2 = std::thread::spawn(move || {
+        let _lock = lock_project_shared_for(&h_r2, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_r2.lock().unwrap().push("reader2");
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    drop(reader1);
+    writer.join().unwrap();
+    reader2.join().unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["writer", "reader2"]);
+    assert_locks_dir_clean(home.path(), "p");
+}
+
+#[test]
+fn contiguous_queued_readers_wake_together_ahead_of_next_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let writer1 = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut readers = Vec::new();
+    for i in 0..3 {
+        let h = home.path().to_path_buf();
+        let b = Arc::clone(&barrier);
+        let e = Arc::clone(&events);
+        readers.push(std::thread::spawn(move || {
+            let _lock = lock_project_shared_for(&h, "p", Duration::from_secs(5), |_| {}).unwrap();
+            b.wait();
+            e.lock().unwrap().push("reader");
+        }));
+        wait_until(Duration::from_secs(5), || {
+            live_ticket_count(&queue) == i + 1
+        });
+    }
+
+    let h_w2 = home.path().to_path_buf();
+    let e_w2 = Arc::clone(&events);
+    let writer2 = std::thread::spawn(move || {
+        let _lock = lock_project_for(&h_w2, "p", Duration::from_secs(5), |_| {}).unwrap();
+        e_w2.lock().unwrap().push("writer2");
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 4);
+
+    drop(writer1);
+    for r in readers {
+        r.join().unwrap();
+    }
+    writer2.join().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["reader", "reader", "reader", "writer2"]
+    );
+    assert_locks_dir_clean(home.path(), "p");
+}
+
+#[test]
+fn shared_to_exclusive_fallback_honors_one_total_deadline() {
+    let zero_home = tempfile::tempdir().unwrap();
+    let shared_holder =
+        lock_project_shared_for(zero_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let first =
+        lock_project_shared_for(zero_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    drop(first);
+
+    let mut zero_waited = false;
+    let zero_err = lock_project_for(zero_home.path(), "p", Duration::ZERO, |_| {
+        zero_waited = true;
+    })
+    .unwrap_err();
+    assert_eq!(zero_err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!zero_waited);
+    assert!(!queue_dir(zero_home.path(), "p").exists());
+    drop(shared_holder);
+
+    let pos_home = tempfile::tempdir().unwrap();
+    let shared_holder =
+        lock_project_shared_for(pos_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let first =
+        lock_project_shared_for(pos_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    drop(first);
+
+    let remaining = Duration::from_millis(80);
+    let mut observed_limit = None;
+    let start = Instant::now();
+    let pos_err = lock_project_for(pos_home.path(), "p", remaining, |limit| {
+        observed_limit = Some(limit);
+    })
+    .unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert_eq!(pos_err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(observed_limit, Some(remaining));
+    assert!(
+        elapsed >= remaining,
+        "fallback timed out before remaining budget: {elapsed:?}"
+    );
+    drop(shared_holder);
+    assert_locks_dir_clean(pos_home.path(), "p");
+}
+
+#[test]
+fn stalled_shared_head_is_passed_without_evicting_live_writer_behind_it() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    std::fs::create_dir_all(&queue).unwrap();
+    let stalled_path = queue.join("00000000000000000000-0000000000-00000000-r");
+    let stalled_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&stalled_path)
+        .unwrap();
+    stalled_file.try_lock().unwrap();
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let h_w = home.path().to_path_buf();
+    let o_w = Arc::clone(&order);
+    let writer = std::thread::spawn(move || {
+        let _lock = lock_project_for(&h_w, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_w.lock().unwrap().push("writer");
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    let h_r = home.path().to_path_buf();
+    let o_r = Arc::clone(&order);
+    let reader = std::thread::spawn(move || {
+        let _lock = lock_project_shared_for(&h_r, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_r.lock().unwrap().push("reader");
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 3);
+
+    drop(main_lock);
+    writer.join().unwrap();
+    reader.join().unwrap();
+
+    assert!(!stalled_path.exists());
+    assert_eq!(*order.lock().unwrap(), vec!["writer", "reader"]);
+    drop(stalled_file);
+    assert_locks_dir_clean(home.path(), "p");
 }

@@ -476,25 +476,81 @@ impl App {
                 .iter()
                 .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
                 .collect();
+            let view = self.index.view(&self.project)?;
             let excluded_uids: BTreeSet<TaskUid> = snapshot
                 .path_filter
                 .as_ref()
-                .map(|filter| -> Result<BTreeSet<TaskUid>, AppError> {
-                    Ok(self
-                        .index
-                        .view(&self.project)?
-                        .entries
-                        .into_iter()
+                .map(|filter| {
+                    view.entries
+                        .iter()
                         .filter(|e| !observed.contains(e.uid.as_str()) && !filter.matches(&e.path))
-                        .map(|e| e.uid)
-                        .collect())
+                        .map(|e| e.uid.clone())
+                        .collect()
                 })
-                .transpose()?
                 .unwrap_or_default();
             let shown = self.free_shown_keys(&tasks, &cfg.prefix)?;
             let resolved = self.resolve_duplicates(&mut tasks, &cfg.prefix, &shown)?;
             self.keep_shown_keys(&resolved, &[], snapshot.complete, &excluded_uids)?;
             let previously_cached = self.index.list_cached_entries(&self.project)?;
+            let filter_matches = cfg
+                .task_path_filter()
+                .ok()
+                .and_then(|filter| (!filter.is_unfiltered()).then_some(filter))
+                == snapshot.path_filter;
+            let persisted_hw = self.backend.persisted_high_water()?;
+            let live_max = self
+                .max_snapshot_key_number(&cfg.prefix, &snapshot, &tasks)?
+                .unwrap_or(0);
+            let index_hw = self.index.high_water(&self.project)?;
+            let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
+            let durable_hw_current =
+                effective_hw == 0 || persisted_hw.is_some_and(|p| p >= effective_hw);
+            let clean_entries = if snapshot.complete
+                && snapshot.unreadable.is_empty()
+                && snapshot.unmaterialised.is_empty()
+                && filter_matches
+                && durable_hw_current
+                && excluded_uids.is_empty()
+                && shown.is_empty()
+                && resolved.is_clean()
+                && view.pending.is_empty()
+                && view.pending_deletions.is_empty()
+                && self.index.pending_renumbers(&self.project)?.is_empty()
+                && view
+                    .entries
+                    .iter()
+                    .all(|e| observed.contains(e.uid.as_str()))
+            {
+                let now_ms = Self::now().as_millisecond();
+                let first_seen: BTreeMap<&str, i64> = view
+                    .entries
+                    .iter()
+                    .map(|e| (e.uid.as_str(), e.first_seen_ms))
+                    .collect();
+                let mut seen_uids = BTreeSet::new();
+                let mut entries = Vec::with_capacity(snapshot.observed.len());
+                let mut all_unique = true;
+                for o in &snapshot.observed {
+                    let Some(uid) = o.uid.as_ref() else {
+                        all_unique = false;
+                        break;
+                    };
+                    if !seen_uids.insert(uid.as_str()) {
+                        all_unique = false;
+                        break;
+                    }
+                    entries.push(IndexEntry {
+                        uid: uid.clone(),
+                        path: o.path.clone(),
+                        revision: o.revision.clone(),
+                        first_seen_ms: first_seen.get(uid.as_str()).copied().unwrap_or(now_ms),
+                    });
+                }
+                all_unique.then_some(entries)
+            } else {
+                None
+            };
+            let high_water = (effective_hw > index_hw).then_some(effective_hw);
             // Queued, not dropped: a rejected pre-command reconcile returns
             // before it assembles anything, so this is the only pass that
             // sees these rows. Text the pre-command reconcile already warned
@@ -508,6 +564,13 @@ impl App {
                 &excluded_uids,
                 previously_cached.iter().map(|entry| &entry.task),
             )?;
+            let clean_entries =
+                clean_entries.filter(|e| hidden.is_empty() && e.len() == cached.len());
+            let hierarchy = if clean_entries.is_some() {
+                self.hierarchy_for_cache(snapshot.complete)?
+            } else {
+                None
+            };
             for notice in hidden {
                 self.warn(notice);
             }
@@ -515,14 +578,14 @@ impl App {
                 &self.project,
                 SnapshotCommit {
                     clear_pending: false,
-                    high_water: None,
-                    entries: None,
+                    high_water: clean_entries.as_ref().and(high_water),
+                    entries: clean_entries.as_deref(),
                     tasks: Some(&cached),
                     observed_tasks: Some(&observed_tasks),
                     reap_live_paths: None,
                     config_toml: &cfg.render_toml(),
                     cursor: None,
-                    hierarchy: None,
+                    hierarchy,
                 },
             )?;
         }

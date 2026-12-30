@@ -86,6 +86,16 @@ pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, Ope
     Ok(Some(app))
 }
 
+pub fn open_local_markdown_read_only(
+    reg: &Registry,
+    project: &Project,
+    lock: &File,
+) -> Result<Option<App>, OpenError> {
+    Ok(reg
+        .open_local_markdown_read_only(project, lock)?
+        .map(|app| app.with_foreign_reader(Arc::new(ClientLocalForeignReader::new(reg, true)))))
+}
+
 pub fn open_project(
     reg: &Registry,
     project: &Project,

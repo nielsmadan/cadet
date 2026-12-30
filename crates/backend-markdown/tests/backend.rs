@@ -3227,3 +3227,81 @@ fn adopt_reserving_key_refuses_when_prefix_changes_while_waiting_on_dir_lock() {
         "high_water = 4\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn get_at_enforces_filters_and_symlink_protection() {
+    let base_cfg = "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n";
+    let d = setup_with_config(base_cfg);
+    let ext = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("visible")).unwrap();
+    std::fs::create_dir_all(d.path().join("hidden")).unwrap();
+
+    let u_keep = TaskUid::generate();
+    let u_theirs = TaskUid::generate();
+    let u_ext = TaskUid::generate();
+    write_task_file(d.path(), "visible/keep.md", &u_keep, "Keep");
+    write_task_file(d.path(), "hidden/theirs.md", &u_theirs, "Theirs");
+    write_task_file(ext.path(), "outside.md", &u_ext, "Outside");
+    std::os::unix::fs::symlink(
+        d.path().join("hidden/theirs.md"),
+        d.path().join("visible/alias.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ext.path().join("outside.md"),
+        d.path().join("visible/ext-alias.md"),
+    )
+    .unwrap();
+
+    let b = backend_at(d.path());
+    assert_eq!(
+        b.get_at("visible/alias.md".into(), u_theirs.clone())
+            .unwrap()
+            .unwrap()
+            .title,
+        "Theirs"
+    );
+
+    std::fs::write(
+        d.path().join("project.toml"),
+        format!("{base_cfg}\n[tasks]\nexclude = [\"hidden/**\"]\n"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        b.get_at("visible/keep.md".into(), u_keep.clone())
+            .unwrap()
+            .unwrap()
+            .title,
+        "Keep"
+    );
+    assert!(
+        b.get_at("hidden/theirs.md".into(), u_theirs.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        b.get_at("visible/alias.md".into(), u_theirs.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        b.get_at("visible/ext-alias.md".into(), u_ext.clone())
+            .unwrap()
+            .unwrap()
+            .title,
+        "Outside"
+    );
+    assert!(b.get_at("../outside.md".into(), u_ext).unwrap().is_none());
+
+    std::fs::write(d.path().join("project.toml"), base_cfg).unwrap();
+    assert_eq!(
+        b.get_at("visible/alias.md".into(), u_theirs)
+            .unwrap()
+            .unwrap()
+            .title,
+        "Theirs"
+    );
+}

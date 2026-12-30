@@ -6,6 +6,7 @@ mod batch;
 mod body_file;
 mod claim;
 mod cli;
+mod concurrent_reads;
 mod concurrent_startup;
 mod configured;
 mod cross_project_depends;

@@ -2,6 +2,7 @@ mod cached;
 mod local_db_restore;
 mod properties;
 mod purity;
+mod read_contention;
 mod reconcile;
 mod remote_undo;
 mod task_filters;

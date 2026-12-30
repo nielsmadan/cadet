@@ -19,4 +19,7 @@ pub use edit::{
 };
 pub use error::{OpenError, SourceError};
 pub use names::{ProjectNames, ServerKeys};
-pub use open::{OpenedProject, OpenedRemote, open_cached, open_project, open_remote};
+pub use open::{
+    OpenedProject, OpenedRemote, open_cached, open_local_markdown_read_only, open_project,
+    open_remote,
+};
