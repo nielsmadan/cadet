@@ -11841,7 +11841,7 @@ type = "list<string>"
             vcx.executor()
                 .advance_clock(TOAST_DURATION + Duration::from_secs(5));
             vcx.run_until_parked();
-            vcx.update(|_, cx| {
+            let create_gen = vcx.update(|_, cx| {
                 view.update(cx, |w, cx| {
                     w.set_crash_plan(None);
                     w.request_create_task(
@@ -11851,14 +11851,18 @@ type = "list<string>"
                             ..Default::default()
                         },
                         cx,
-                    );
-                });
+                    )
+                })
             });
             wait_until(&mut vcx, Duration::from_secs(5), |cx| {
                 view.read_with(cx, |w, _| {
-                    w.model
-                        .project_snapshot("aa")
-                        .is_some_and(|p| p.tasks.iter().any(|r| r.summary.title == "After crash"))
+                    !w.pending_create_titles
+                        .contains_key(&("aa".to_string(), create_gen))
+                        && w.model.project_snapshot("aa").is_some_and(|p| {
+                            p.tasks.iter().any(|r| {
+                                r.summary.title == "After crash" && r.summary.key.number != 0
+                            })
+                        })
                 })
             });
             assert_eq!(
