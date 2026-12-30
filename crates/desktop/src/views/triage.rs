@@ -7,7 +7,7 @@ use cadet_core::{Priority, ProjectConfig, resolve_due};
 use cadet_registry::BackendKind;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -16,10 +16,10 @@ use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_component::{Icon, IconName, WindowExt as _, h_flex, v_flex};
 use gpui_shortcutkit::{GpuiShortcutRegistry, WindowKeyboardOwnership};
 
-use crate::service::{TagChange, TaskRow};
+use crate::service::{ChooseTerminalQuestion, TagChange, TaskRow};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
-    priority_icon, priority_label, state_status_category, status_glyph, svg_icon,
+    StatusCategory, priority_icon, priority_label, state_status_category, status_glyph, svg_icon,
 };
 
 pub(crate) type CloseDialogFn = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -349,6 +349,316 @@ impl Render for StatePickerView {
                                 .child("Current"),
                         )
                     })
+            }))
+    }
+}
+
+fn terminal_picker_labels(key: &cadet_core::TaskKey) -> (String, String) {
+    if key.number == 0 {
+        ("Complete task".into(), "this task".into())
+    } else {
+        let label = key.to_string();
+        (format!("Complete · {label}"), label)
+    }
+}
+
+pub fn open_terminal_state_picker(
+    ctx: TriageContext,
+    question: ChooseTerminalQuestion,
+    on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let (title, key_label) = terminal_picker_labels(&question.task.key);
+    let view = cx.new(|cx| {
+        TerminalStatePickerView::new(
+            key_label,
+            question.current_state,
+            question.states,
+            ctx.palette,
+            Rc::clone(&close_slot),
+            Rc::new(on_pick),
+            cx,
+        )
+    });
+    let focus_view = view.clone();
+    let render_view = view.clone();
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 360.,
+            initial_focus: Rc::new(move |window, cx| {
+                focus_view.read(cx).initial_focus_handle().focus(window, cx);
+            }),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct TerminalStatePickerView {
+    key_label: String,
+    current_state: String,
+    options: Vec<String>,
+    option_handles: Vec<FocusHandle>,
+    cancel_handle: FocusHandle,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_pick: PickerCallback<String>,
+    focus_handle: FocusHandle,
+}
+
+impl TerminalStatePickerView {
+    fn new(
+        key_label: String,
+        current_state: String,
+        options: Vec<String>,
+        palette: CadetPalette,
+        close: CloseSlot,
+        on_pick: PickerCallback<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let option_handles = (0..options.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        Self {
+            key_label,
+            current_state,
+            options,
+            option_handles,
+            cancel_handle: cx.focus_handle().tab_stop(true),
+            palette,
+            close,
+            on_pick,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn initial_focus_handle(&self) -> FocusHandle {
+        self.option_handles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.focus_handle.clone())
+    }
+
+    fn focused_option(&self, window: &Window) -> Option<usize> {
+        self.option_handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+    }
+
+    fn focus_option(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.option_handles.get(idx) {
+            handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.options.get(idx).cloned() else {
+            return;
+        };
+        let Some(close) = self.close.borrow_mut().take() else {
+            return;
+        };
+        close(window, cx);
+        (self.on_pick)(target, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow_mut().take() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Focusable for TerminalStatePickerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalStatePickerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let focused_idx = self.focused_option(window);
+        v_flex()
+            .id("terminal-state-picker")
+            .debug_selector(|| "terminal-state-picker".into())
+            .role(Role::Group)
+            .aria_label(format!("Complete {}", self.key_label))
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .p(px(12.))
+            .gap(px(6.))
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let _ = weak.update(cx, |this, cx| match key {
+                    "j" | "down" => {
+                        if !this.options.is_empty() {
+                            let next = match this.focused_option(window) {
+                                Some(idx) => (idx + 1).min(this.options.len() - 1),
+                                None => 0,
+                            };
+                            this.focus_option(next, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "k" | "up" => {
+                        if !this.options.is_empty() {
+                            let prev = match this.focused_option(window) {
+                                Some(idx) => idx.saturating_sub(1),
+                                None => this.options.len() - 1,
+                            };
+                            this.focus_option(prev, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .child(
+                div()
+                    .debug_selector({
+                        let key_label = self.key_label.clone();
+                        move || format!("terminal-picker-prompt-{key_label}")
+                    })
+                    .text_size(px(12.))
+                    .text_color(palette.text_secondary)
+                    .pb(px(2.))
+                    .child(format!("Choose a terminal state for {}.", self.key_label)),
+            )
+            .children(self.options.iter().enumerate().map(|(idx, state)| {
+                let is_focused = focused_idx == Some(idx);
+                let is_current = state == &self.current_state;
+                let handle = self.option_handles[idx].clone();
+                let weak_click = cx.weak_entity();
+                let weak_key = cx.weak_entity();
+                let aria = format!("Complete {} as {state}", self.key_label);
+                h_flex()
+                    .id(format!("terminal-opt-{state}"))
+                    .debug_selector({
+                        let state = state.clone();
+                        move || format!("terminal-opt-{state}")
+                    })
+                    .role(Role::Button)
+                    .aria_label(aria)
+                    .track_focus(&handle)
+                    .focus_visible(move |s| s.border_color(palette.accent))
+                    .h(px(32.))
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if is_focused {
+                        palette.accent
+                    } else {
+                        palette.border_subtle
+                    })
+                    .cursor_pointer()
+                    .bg(if is_focused {
+                        palette.surface_selected
+                    } else {
+                        palette.surface_elevated
+                    })
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .on_key_down(move |event, window, cx| {
+                        if !event.keystroke.modifiers.modified()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            let _ = weak_key.update(cx, |this, cx| {
+                                this.confirm(idx, window, cx);
+                            });
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_click.update(cx, |this, cx| {
+                            this.confirm(idx, window, cx);
+                        });
+                    })
+                    .child(status_glyph(StatusCategory::Terminal, &palette, 14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(if is_focused {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary)
+                            .child(state.clone()),
+                    )
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child("Current"),
+                        )
+                    })
+            }))
+            .child(h_flex().pt(px(6.)).justify_end().child({
+                let weak_cancel_key = weak_cancel.clone();
+                let cancel_focused = self.cancel_handle.is_focused(window);
+                h_flex()
+                    .id("terminal-picker-cancel")
+                    .debug_selector(|| "terminal-picker-cancel".into())
+                    .role(Role::Button)
+                    .aria_label("Cancel completion")
+                    .track_focus(&self.cancel_handle)
+                    .focus_visible(move |s| s.border_color(palette.accent))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if cancel_focused {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .bg(palette.surface_elevated)
+                    .px(px(10.))
+                    .h(px(26.))
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(palette.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .on_key_down(move |event, window, cx| {
+                        if !event.keystroke.modifiers.modified()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space" | "escape")
+                        {
+                            let _ = weak_cancel_key.update(cx, |this, cx| {
+                                this.cancel(window, cx);
+                            });
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_cancel.update(cx, |this, cx| {
+                            this.cancel(window, cx);
+                        });
+                    })
+                    .child("Cancel")
             }))
     }
 }
@@ -1589,5 +1899,17 @@ mod tests {
             view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
         assert!(uses_preset);
         assert_eq!(summary, ("Enter clears due date".to_string(), false, true));
+    }
+
+    #[test]
+    fn terminal_picker_labels_avoids_fictitious_zero_key_and_keeps_real_keys() {
+        assert_eq!(
+            terminal_picker_labels(&cadet_core::TaskKey::new("WRK", 0)),
+            ("Complete task".to_string(), "this task".to_string())
+        );
+        assert_eq!(
+            terminal_picker_labels(&cadet_core::TaskKey::new("TRAIL", 2)),
+            ("Complete · TRAIL-2".to_string(), "TRAIL-2".to_string())
+        );
     }
 }

@@ -10,6 +10,7 @@ mod concurrent_startup;
 mod configured;
 mod cross_project_depends;
 mod dependencies;
+mod done_terminal;
 mod edit;
 mod files;
 mod key_project_lookup;

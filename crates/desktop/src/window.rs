@@ -62,7 +62,7 @@ use crate::views::sidebar::render_sidebar;
 use crate::views::sources::{SourceActions, SourceList, SourceProjectInfo, SourcesView};
 use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
-    open_priority_picker, open_state_picker, open_tag_picker,
+    open_priority_picker, open_state_picker, open_tag_picker, open_terminal_state_picker,
 };
 use crate::views::undo::{UndoDialog, open_undo_dialog, undone_message};
 use crate::watcher::ProjectWatcher;
@@ -3463,7 +3463,7 @@ impl CadetWindow {
         target_state: String,
         cx: &mut Context<Self>,
     ) {
-        self.move_to_state(task_ref, target_state, false, cx);
+        self.move_to_state(task_ref, target_state, false, false, cx);
     }
 
     pub(crate) fn move_to_state(
@@ -3471,6 +3471,7 @@ impl CadetWindow {
         task_ref: TaskRef,
         target_state: String,
         force: bool,
+        require_terminal: bool,
         cx: &mut Context<Self>,
     ) {
         if self.refuse_change(&task_ref.project_id, cx) {
@@ -3484,6 +3485,7 @@ impl CadetWindow {
         self.send_task_change(
             WorkerCommand::MoveTask {
                 force,
+                require_terminal,
                 project_id: task_ref.project_id,
                 uid: task_ref.uid,
                 target_state,
@@ -4866,6 +4868,29 @@ impl CadetWindow {
                         },
                         *question,
                         cx.weak_entity(),
+                        window,
+                        cx,
+                    );
+                }
+                Err(ServiceError::ChooseTerminal(question)) => {
+                    self.close_leave_dialog(window, cx);
+                    self.leaving = None;
+                    if !self.queue_enabled(&project_id) {
+                        self.request_refresh_project(&project_id, cx);
+                    }
+                    let task = question.task.clone();
+                    let weak = cx.weak_entity();
+                    open_terminal_state_picker(
+                        TriageContext {
+                            registry: self.shortcuts.registry.clone(),
+                            palette: self.palette,
+                        },
+                        *question,
+                        move |target, _, app| {
+                            let _ = weak.update(app, |this, cx| {
+                                this.move_to_state(task.clone(), target, false, true, cx);
+                            });
+                        },
                         window,
                         cx,
                     );

@@ -1,6 +1,7 @@
 use cadet_app::{
-    App, AppError, CachedList, Draft, GitError, LastWrite, ReconcileReport, TaskChanges, TaskDraft,
-    TaskEligibility, UndoneChange, check_title, parse_message, resolve_default_terminal_state,
+    App, AppError, CachedList, CompletionTarget, Draft, GitError, LastWrite, ReconcileReport,
+    TaskChanges, TaskDraft, TaskEligibility, UndoneChange, check_title, parse_message,
+    resolve_completion_target,
 };
 use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
@@ -277,6 +278,7 @@ pub struct TaskDetailData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     ConfirmClose(Box<CloseQuestion>),
+    ChooseTerminal(Box<ChooseTerminalQuestion>),
     RevisionConflict {
         project_id: String,
         uid: String,
@@ -301,6 +303,14 @@ pub struct CloseQuestion {
     pub task: TaskRef,
     pub state: String,
     pub reason: String,
+    pub require_terminal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChooseTerminalQuestion {
+    pub task: TaskRef,
+    pub current_state: String,
+    pub states: Vec<String>,
 }
 
 impl CloseQuestion {
@@ -309,6 +319,7 @@ impl CloseQuestion {
         uid: &str,
         key: &TaskKey,
         state: &str,
+        require_terminal: bool,
         err: &AppError,
     ) -> Option<Self> {
         let message = match err {
@@ -340,6 +351,7 @@ impl CloseQuestion {
             },
             state: state.into(),
             reason,
+            require_terminal,
         })
     }
 }
@@ -418,6 +430,18 @@ impl fmt::Display for ServiceError {
                 ..
             } => write!(f, "Internal error: {detail}"),
             ServiceError::ConfirmClose(question) => f.write_str(&question.reason),
+            ServiceError::ChooseTerminal(question) => {
+                let target = if question.task.key.number == 0 {
+                    "this task".to_string()
+                } else {
+                    question.task.key.to_string()
+                };
+                write!(
+                    f,
+                    "choose a terminal state for {target}: {}",
+                    question.states.join(", ")
+                )
+            }
             ServiceError::TaskGone => f.write_str("this task no longer exists"),
             ServiceError::Message(msg) => f.write_str(msg),
         }
@@ -1470,21 +1494,29 @@ impl CadetService {
         target_state: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
-        self.move_task_with_wait(project_id, uid, target_state, false, today, &|_| {})
+        self.move_task_with_wait(project_id, uid, target_state, false, false, today, &|_| {})
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn move_task_with_wait(
         &self,
         project_id: &str,
         uid: &str,
         target_state: &str,
         force: bool,
+        require_terminal: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, force, today, on_lock_wait, |_| {
-            Ok(target_state.to_string())
-        })
+        self.change_state(
+            project_id,
+            uid,
+            force,
+            require_terminal,
+            today,
+            on_lock_wait,
+            |_, _, _| Ok(target_state.to_string()),
+        )
     }
 
     pub fn complete_task(
@@ -1503,50 +1535,103 @@ impl CadetService {
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, false, today, on_lock_wait, |cfg| {
-            resolve_default_terminal_state(cfg)
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    ServiceError::Message(format!(
-                        "project `{project_id}` has no terminal state configured"
-                    ))
-                })
-        })
+        self.change_state(
+            project_id,
+            uid,
+            false,
+            true,
+            today,
+            on_lock_wait,
+            |cfg, opened, key| match resolve_completion_target(cfg) {
+                CompletionTarget::Resolved(state) => Ok(state.to_string()),
+                CompletionTarget::NoneConfigured => Err(ServiceError::Message(format!(
+                    "project `{project_id}` has no terminal state configured, so completion is unavailable"
+                ))),
+                CompletionTarget::Choose(states) => {
+                    let current = opened.app().get_by_key(key).map_err(|err| {
+                        service_error(&opened.project, Step::Read, opened.display_error(err))
+                    })?;
+                    let shown = opened.names.client_key(key).into_owned();
+                    Err(ServiceError::ChooseTerminal(Box::new(
+                        ChooseTerminalQuestion {
+                            task: TaskRef {
+                                project_id: project_id.to_string(),
+                                uid: uid.to_string(),
+                                key: shown,
+                            },
+                            current_state: current.state,
+                            states: states.into_iter().map(str::to_string).collect(),
+                        },
+                    )))
+                }
+            },
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn change_state(
         &self,
         project_id: &str,
         uid: &str,
         force: bool,
+        require_terminal: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
-        target_state: impl FnOnce(&ProjectConfig) -> Result<String, ServiceError>,
+        target_state: impl FnOnce(&ProjectConfig, &Opened, &TaskKey) -> Result<String, ServiceError>,
     ) -> Result<MoveOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
-        let cfg = opened.config()?;
-        let target_state = target_state(&cfg)?;
+        let cfg = if require_terminal {
+            opened
+                .app()
+                .load_project()
+                .map_err(|err| opened.error(Step::Project, err))?
+        } else {
+            opened.config()?
+        };
         let key = opened.canonical_key(&task_uid)?;
+        let target_state = target_state(&cfg, &opened, &key)?;
+        if require_terminal {
+            if !cfg.workflow.states.iter().any(|s| s == &target_state) {
+                return Err(cadet_core::CoreError::UnknownState(target_state).into());
+            }
+            if !cfg.workflow.terminal.iter().any(|s| s == &target_state) {
+                return Err(ServiceError::Message(format!(
+                    "state `{target_state}` is not a terminal state in project `{project_id}`"
+                )));
+            }
+        }
         let pre_revision = opened.revision_of(&key)?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
         mark_write_started();
-        let changed = opened
-            .app()
-            .move_task_with_force(&key, &target_state, is_clean(&report), force)
-            .map_err(|err| {
-                let err = opened.display_error(err);
-                let shown = opened.names.client_key(&key);
-                if !force
-                    && let Some(question) =
-                        CloseQuestion::from_refusal(project_id, uid, &shown, &target_state, &err)
-                {
-                    return ServiceError::ConfirmClose(Box::new(question));
-                }
-                service_error(&opened.project, Step::Write, err)
-            })?;
+        let write_result = if require_terminal {
+            opened
+                .app()
+                .complete_task_to_with_force(&key, &target_state, is_clean(&report), force)
+        } else {
+            opened
+                .app()
+                .move_task_with_force(&key, &target_state, is_clean(&report), force)
+        };
+        let changed = write_result.map_err(|err| {
+            let err = opened.display_error(err);
+            let shown = opened.names.client_key(&key);
+            if !force
+                && let Some(question) = CloseQuestion::from_refusal(
+                    project_id,
+                    uid,
+                    &shown,
+                    &target_state,
+                    require_terminal,
+                    &err,
+                )
+            {
+                return ServiceError::ConfirmClose(Box::new(question));
+            }
+            service_error(&opened.project, Step::Write, err)
+        })?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
@@ -3079,6 +3164,7 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         force: bool,
+        require_terminal: bool,
         target_state: String,
         generation: u64,
         today: jiff::civil::Date,
@@ -3424,6 +3510,7 @@ pub(crate) fn execute_command_with_wait(
             project_id,
             uid,
             force,
+            require_terminal,
             target_state,
             generation,
             today,
@@ -3433,6 +3520,7 @@ pub(crate) fn execute_command_with_wait(
                 &uid,
                 &target_state,
                 force,
+                require_terminal,
                 today,
                 on_lock_wait,
             ),
@@ -4012,6 +4100,136 @@ mod tests {
             .complete_task("md", &t3.created.uid, today())
             .unwrap();
         assert_eq!(finished.snapshot.tasks[0].summary.state, "done");
+
+        let (_dir4, home_pref, _, _) = seed_workspace(
+            "states = [\"open\", \"shipped\", \"done\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"done\"]",
+            "",
+            None,
+        );
+        let svc_pref = CadetService::new(home_pref);
+        let t4 = svc_pref
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Prefer done".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let pref_done = svc_pref
+            .complete_task("md", &t4.created.uid, today())
+            .unwrap();
+        assert_eq!(pref_done.snapshot.tasks[0].summary.state, "done");
+
+        let (_dir5, home_multi, _, _) = seed_workspace(
+            "states = [\"open\", \"done\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]",
+            "",
+            None,
+        );
+        let svc_multi = CadetService::new(home_multi);
+        let t5 = svc_multi
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Multiple terminals".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let err = svc_multi
+            .complete_task("md", &t5.created.uid, today())
+            .unwrap_err();
+        match err {
+            ServiceError::ChooseTerminal(question) => {
+                assert_eq!(question.task.uid, t5.created.uid);
+                assert_eq!(question.current_state, "open");
+                assert_eq!(question.states, vec!["shipped", "wontfix"]);
+            }
+            other => panic!("expected ChooseTerminal, got {other:?}"),
+        }
+        let reloaded = svc_multi.load_task_detail("md", &t5.created.uid).unwrap();
+        assert_eq!(reloaded.task.state, "open");
+    }
+
+    #[test]
+    fn completion_rechecks_terminal_membership_after_workflow_change() {
+        let (_dir, home, md_dir, _) = seed_workspace(
+            "states = [\"open\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]",
+            "",
+            None,
+        );
+        let svc = CadetService::new(home);
+        let parent = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Parent".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap()
+            .created;
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "Open child".into(),
+                parent: Some(TaskUid::parse(&parent.uid).unwrap()),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+
+        let confirm = svc
+            .move_task_with_wait("md", &parent.uid, "shipped", false, true, today(), &|_| {})
+            .unwrap_err();
+        let question = match confirm {
+            ServiceError::ConfirmClose(q) => q,
+            other => panic!("expected ConfirmClose, got {other:?}"),
+        };
+        assert!(question.require_terminal);
+
+        let project_toml = md_dir.join("project.toml");
+        let updated = std::fs::read_to_string(&project_toml).unwrap().replace(
+            "terminal = [\"shipped\", \"wontfix\"]",
+            "terminal = [\"wontfix\"]",
+        );
+        std::fs::write(&project_toml, updated).unwrap();
+
+        let err = svc
+            .move_task_with_wait(
+                "md",
+                &parent.uid,
+                &question.state,
+                true,
+                question.require_terminal,
+                today(),
+                &|_| {},
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not a terminal state"), "{err}");
+        assert_eq!(
+            svc.load_task_detail("md", &parent.uid).unwrap().task.state,
+            "open"
+        );
+
+        let moved = svc
+            .move_task("md", &parent.uid, "shipped", today())
+            .unwrap();
+        assert_eq!(
+            moved
+                .snapshot
+                .tasks
+                .iter()
+                .find(|r| r.summary.uid == parent.uid)
+                .unwrap()
+                .summary
+                .state,
+            "shipped"
+        );
     }
 
     #[test]

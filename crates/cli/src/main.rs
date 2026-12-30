@@ -236,7 +236,7 @@ enum Cmd {
         )]
         if_revision: Option<String>,
     },
-    /// Mark one or more tasks done
+    /// Mark one or more tasks done using the workflow's terminal state
     Done {
         /// Task keys (e.g. DEMO-1 or project/DEMO-1), their numbers, or the starts of titles
         #[arg(required = true)]
@@ -3010,6 +3010,12 @@ enum LockedOutcome {
         next: cadet_app::UndoneChange,
         force: bool,
     },
+    DonePrompt {
+        targets: Vec<(TaskKey, TaskUid)>,
+        states: Vec<String>,
+        force: bool,
+        json: bool,
+    },
 }
 
 enum LockedResult<T> {
@@ -3294,7 +3300,7 @@ fn format_state_change(
     } else {
         for task in &report.tasks {
             let key = format_write_key(names, &task.key, foreign_write);
-            if done {
+            if done && task.state == "done" {
                 output::push_line(&mut out, format_args!("{key} done"));
             } else {
                 output::push_line(
@@ -3338,6 +3344,115 @@ fn format_state_change(
         saved_notice: (!report.tasks.is_empty()).then_some("the change was saved"),
         error: report.error.map(Into::into),
     })
+}
+
+fn emit_command_output(
+    out: CommandOutput,
+    trailing_warnings: &[String],
+    unchecked_warning: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(err) = output::write_stdout(&out.stdout) {
+        output::write_stderr_lines(&out.post_stderr);
+        output::write_stderr_lines(trailing_warnings);
+        let stdout_err = output::stdout_write_error(err, out.saved_notice);
+        if let Some(cmd_err) = out.error {
+            output::write_stderr_line(&format!(
+                "error: {}",
+                escaped(&stdout_err.to_string(), "\n\t")
+            ));
+            return Err(cmd_err);
+        }
+        return Err(stdout_err);
+    }
+    output::write_stderr_lines(&out.post_stderr);
+    output::write_stderr_lines(trailing_warnings);
+    if out.error.is_none()
+        && let Some(warning) = unchecked_warning
+    {
+        output::write_stderr_line(warning);
+    }
+    if let Some(err) = out.error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn multiple_terminal_script_error(
+    project_id: &str,
+    names: &ProjectNames,
+    keys: &[TaskKey],
+    states: &[String],
+    force: bool,
+    foreign_write: bool,
+) -> String {
+    let list = states
+        .iter()
+        .map(|s| terminal_safe(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let force_flag = if force { " --force" } else { "" };
+    match keys {
+        [only] => {
+            let key = format_write_key(names, only, foreign_write);
+            format!(
+                "project `{}` has multiple terminal states ({list}) — run `cadet mv {key} <state>{force_flag}`",
+                terminal_safe(project_id),
+            )
+        }
+        _ => format!(
+            "project `{}` has multiple terminal states ({list}) — run `cadet mv <key> <state>{force_flag}` for each task",
+            terminal_safe(project_id),
+        ),
+    }
+}
+
+fn prompt_terminal_state(states: &[String]) -> std::io::Result<Option<String>> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut writer = std::io::stderr();
+    prompt_terminal_state_with(&mut reader, &mut writer, states)
+}
+
+fn prompt_terminal_state_with<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    states: &[String],
+) -> std::io::Result<Option<String>> {
+    writeln!(writer, "Choose a terminal state:")?;
+    for (idx, state) in states.iter().enumerate() {
+        writeln!(writer, "  {}) {}", idx + 1, terminal_safe(state))?;
+    }
+    let choices = states
+        .iter()
+        .map(|s| terminal_safe(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    loop {
+        match prompt::ask_cancelable_with(reader, writer, "state", None)? {
+            prompt::PromptInput::Eof => {
+                writeln!(writer)?;
+                return Ok(None);
+            }
+            prompt::PromptInput::DefaultAccepted => {
+                writeln!(writer, "  error: choose one of: {choices}")?;
+            }
+            prompt::PromptInput::Value(raw) => {
+                if let Some(exact) = states.iter().find(|s| s.as_str() == raw) {
+                    return Ok(Some(exact.clone()));
+                }
+                if let Ok(index) = raw.parse::<usize>()
+                    && (1..=states.len()).contains(&index)
+                {
+                    return Ok(Some(states[index - 1].clone()));
+                }
+                writeln!(
+                    writer,
+                    "  error: unknown terminal state `{}` — choose one of: {choices}",
+                    terminal_safe(&raw)
+                )?;
+            }
+        }
+    }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -4541,19 +4656,32 @@ fn run_in_project(
                 Cmd::Edit { .. } => unreachable!("prepared before locking"),
                 Cmd::Show { .. } => unreachable!("handled above"),
                 Cmd::Done { keys, force, json } => {
-                    let report = app.complete_tasks_with_force(
-                        &resolve_keys(reg, app, names, &keys, Titles::Match)?,
-                        reconciled,
-                        force,
-                    )?;
-                    Ok(LockedOutcome::Done(format_state_change(
-                        names,
-                        app,
-                        report,
-                        json,
-                        true,
-                        foreign_write,
-                    )?))
+                    let resolved = resolve_keys(reg, app, names, &keys, Titles::Match)?;
+                    match app.complete_tasks_with_force(&resolved, reconciled, force) {
+                        Ok(report) => Ok(LockedOutcome::Done(format_state_change(
+                            names,
+                            app,
+                            report,
+                            json,
+                            true,
+                            foreign_write,
+                        )?)),
+                        Err(AppError::NoTerminalState { project }) => Err(format!(
+                            "project `{}` has no terminal states configured, so `cadet done` cannot complete tasks — configure `workflow.terminal` or use `cadet mv <key> <state>`",
+                            terminal_safe(&project)
+                        )
+                        .into()),
+                        Err(AppError::MultipleTerminalStates { states, .. }) => {
+                            let targets = app.resolve_task_uids(&resolved)?;
+                            Ok(LockedOutcome::DonePrompt {
+                                targets,
+                                states,
+                                force,
+                                json,
+                            })
+                        }
+                        Err(err) => Err(err.into()),
+                    }
                 }
                 Cmd::Mv {
                     key,
@@ -5029,29 +5157,7 @@ fn run_in_project(
 
     match outcome {
         LockedOutcome::Done(out) => {
-            if let Err(err) = output::write_stdout(&out.stdout) {
-                output::write_stderr_lines(&out.post_stderr);
-                output::write_stderr_lines(&trailing_warnings);
-                let stdout_err = output::stdout_write_error(err, out.saved_notice);
-                if let Some(cmd_err) = out.error {
-                    output::write_stderr_line(&format!(
-                        "error: {}",
-                        escaped(&stdout_err.to_string(), "\n\t")
-                    ));
-                    return Err(cmd_err);
-                }
-                return Err(stdout_err);
-            }
-            output::write_stderr_lines(&out.post_stderr);
-            output::write_stderr_lines(&trailing_warnings);
-            if out.error.is_none()
-                && let Some(warning) = unchecked_warning
-            {
-                output::write_stderr_line(&warning);
-            }
-            if let Some(err) = out.error {
-                return Err(err);
-            }
+            emit_command_output(out, &trailing_warnings, unchecked_warning.as_deref())?;
         }
         LockedOutcome::ShowTransferred { resolved, json } => {
             output::write_stderr_lines(&trailing_warnings);
@@ -5158,6 +5264,59 @@ fn run_in_project(
                     }
                     output::write_stderr_lines(&out.post_stderr);
                     output::write_stderr_lines(&trailing_warnings);
+                }
+                LockedResult::Err { error, stderr } => {
+                    output::write_stderr_lines(&stderr);
+                    return Err(error);
+                }
+            }
+        }
+        LockedOutcome::DonePrompt {
+            targets,
+            states,
+            force,
+            json,
+        } => {
+            output::write_stderr_lines(&trailing_warnings);
+            if !prompt::is_interactive() {
+                let keys: Vec<TaskKey> = targets.iter().map(|(key, _)| key.clone()).collect();
+                return Err(multiple_terminal_script_error(
+                    &project.id,
+                    names,
+                    &keys,
+                    &states,
+                    force,
+                    foreign_write || explicit_flag,
+                )
+                .into());
+            }
+            let Some(chosen) = prompt_terminal_state(&states)? else {
+                return Err("nothing was changed".into());
+            };
+            let lock = lock_project(reg, &project)?;
+            let done_now = jiff_now_ms();
+            match with_locked_app(reg, &project, lock, false, None, |app, stderr| {
+                let report = app.reconcile(done_now).map_err(|err| {
+                    if project.backend == BackendKind::Remote && err.is_unavailable() {
+                        format!("{}; nothing was changed", reconcile_error(&project, err)).into()
+                    } else {
+                        reconcile_error(&project, err)
+                    }
+                })?;
+                collect_reconcile_warnings(&report, stderr);
+                collect_warnings(app, stderr);
+                let reconciled = report.scan_rejected.is_none() && report.held_from_list == 0;
+                let report = app
+                    .complete_tasks_to_expected_with_force(&targets, &chosen, reconciled, force)?;
+                format_state_change(names, app, report, json, true, foreign_write)
+            }) {
+                LockedResult::Ok {
+                    value: out,
+                    pre_stderr,
+                    trailing_warnings,
+                } => {
+                    output::write_stderr_lines(&pre_stderr);
+                    emit_command_output(out, &trailing_warnings, unchecked_warning.as_deref())?;
                 }
                 LockedResult::Err { error, stderr } => {
                     output::write_stderr_lines(&stderr);
@@ -5381,5 +5540,46 @@ mod tests {
         );
         assert_eq!(trim_blank_lines(""), "");
         assert_eq!(trim_blank_lines("   \n\t\n "), "");
+    }
+
+    #[test]
+    fn prompt_terminal_state_accepts_name_number_retry_and_eof() {
+        use super::prompt_terminal_state_with;
+        use std::io::Cursor;
+
+        let states = vec!["shipped".to_string(), "wontfix".to_string()];
+
+        let mut out = Vec::new();
+        let got =
+            prompt_terminal_state_with(&mut Cursor::new("wontfix\n"), &mut out, &states).unwrap();
+        assert_eq!(got.as_deref(), Some("wontfix"));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("1) shipped") && shown.contains("2) wontfix"));
+
+        let mut out = Vec::new();
+        let got = prompt_terminal_state_with(&mut Cursor::new("2\n"), &mut out, &states).unwrap();
+        assert_eq!(got.as_deref(), Some("wontfix"));
+
+        let mut out = Vec::new();
+        let got = prompt_terminal_state_with(
+            &mut Cursor::new("\nnope\n0\n3\nshipped\n"),
+            &mut out,
+            &states,
+        )
+        .unwrap();
+        assert_eq!(got.as_deref(), Some("shipped"));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("unknown terminal state `nope`"));
+        assert!(shown.contains("choose one of: shipped, wontfix"));
+
+        let mut out = Vec::new();
+        let got = prompt_terminal_state_with(&mut Cursor::new(""), &mut out, &states).unwrap();
+        assert_eq!(got, None);
+
+        let numeric_states = vec!["2".to_string(), "1".to_string()];
+        let mut out = Vec::new();
+        let got =
+            prompt_terminal_state_with(&mut Cursor::new("1\n"), &mut out, &numeric_states).unwrap();
+        assert_eq!(got.as_deref(), Some("1"));
     }
 }

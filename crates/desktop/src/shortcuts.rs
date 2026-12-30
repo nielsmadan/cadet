@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use cadet_app::{render_field_value, resolve_default_terminal_state};
+use cadet_app::{CompletionTarget, render_field_value, resolve_completion_target};
 use cadet_core::{Priorities, Priority, ProjectConfig};
 use cadet_registry::BackendKind;
 use gpui::{
@@ -372,11 +372,18 @@ pub struct CommandTaskInfo {
     pub has_markdown_file: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusCompletionTarget {
+    Resolved(String),
+    Choose(Vec<String>),
+    NoneConfigured,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandFocusTask {
     pub info: CommandTaskInfo,
     pub allowed_transitions: Vec<String>,
-    pub default_terminal_state: Option<String>,
+    pub completion_target: FocusCompletionTarget,
     pub priorities: Priorities,
 }
 
@@ -554,18 +561,30 @@ fn focus_task_from_detail(detail: &TaskDetailData) -> CommandFocusTask {
 }
 
 fn focus_task(info: CommandTaskInfo, cfg: Option<&ProjectConfig>) -> CommandFocusTask {
-    let (allowed, default_terminal_state, priorities) = match cfg {
+    let (allowed, completion_target, priorities) = match cfg {
         Some(cfg) => (
             allowed_transitions(cfg, &info.state),
-            resolve_default_terminal_state(cfg).map(String::from),
+            match resolve_completion_target(cfg) {
+                CompletionTarget::Resolved(state) => {
+                    FocusCompletionTarget::Resolved(state.to_string())
+                }
+                CompletionTarget::Choose(states) => {
+                    FocusCompletionTarget::Choose(states.into_iter().map(str::to_string).collect())
+                }
+                CompletionTarget::NoneConfigured => FocusCompletionTarget::NoneConfigured,
+            },
             cfg.priorities.clone(),
         ),
-        None => (Vec::new(), None, Priorities::default()),
+        None => (
+            Vec::new(),
+            FocusCompletionTarget::NoneConfigured,
+            Priorities::default(),
+        ),
     };
     CommandFocusTask {
         info,
         allowed_transitions: allowed,
-        default_terminal_state,
+        completion_target,
         priorities,
     }
 }
@@ -769,18 +788,32 @@ impl CommandProvider for CadetCommandProvider {
                 ));
             }
 
-            if !task.is_terminal
-                && let Some(term) = &focused.default_terminal_state
-                && focused.allowed_transitions.iter().any(|s| s == term)
-            {
-                commands.push(make_command(
-                    format!("done:{base_id}"),
-                    format!("Mark {key} Done ({term})"),
-                    Some(task.title.clone()),
-                    vec!["done".into(), "complete".into(), key.clone()],
-                    handler.clone(),
-                    WindowCommand::MarkTaskDone(task.task_ref.clone()),
-                ));
+            if !task.is_terminal {
+                let mark_done_label = match &focused.completion_target {
+                    FocusCompletionTarget::Resolved(term)
+                        if focused.allowed_transitions.iter().any(|s| s == term) =>
+                    {
+                        Some(format!("Mark {key} Done ({term})"))
+                    }
+                    FocusCompletionTarget::Choose(states)
+                        if states
+                            .iter()
+                            .any(|term| focused.allowed_transitions.iter().any(|s| s == term)) =>
+                    {
+                        Some(format!("Mark {key} Done…"))
+                    }
+                    _ => None,
+                };
+                if let Some(display_name) = mark_done_label {
+                    commands.push(make_command(
+                        format!("done:{base_id}"),
+                        display_name,
+                        Some(task.title.clone()),
+                        vec!["done".into(), "complete".into(), key.clone()],
+                        handler.clone(),
+                        WindowCommand::MarkTaskDone(task.task_ref.clone()),
+                    ));
+                }
             }
 
             if task.has_markdown_file {
@@ -2651,5 +2684,86 @@ mod tests {
         let blocked =
             vcx.update(|window, cx| block_delete_in_text_input(&weak_first, Some(window), cx));
         assert!(blocked);
+    }
+
+    #[gpui::test]
+    fn command_provider_shows_terminal_completion_labels_for_single_multi_and_empty_workflows(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = cx.update(|cx| build_shortcut_registry(dir.path(), false, cx));
+
+        let palette_done_label = |workflow: &str, state: &str| {
+            let cfg = ProjectConfig::parse(&format!(
+                "[project]\nid = \"p\"\nname = \"Proj\"\nprefix = \"PRJ\"\n[workflow]\n{workflow}\n"
+            ))
+            .unwrap();
+            let mut model = AppModel::new(dir.path().to_path_buf(), ThemeMode::Dark);
+            let mut row = sample_row("p", "u-1", 1, "Task 1", state);
+            row.is_terminal = cfg.workflow.terminal.iter().any(|s| s == state);
+            model
+                .snapshot
+                .projects
+                .push(sample_project("p", vec![row], cfg));
+            model.select(TaskRef {
+                project_id: "p".into(),
+                uid: "u-1".into(),
+                key: TaskKey::new("PRJ", 1),
+            });
+            runtime.set_command_source(move |query, _| CommandContext::from_model(&model, query));
+            cx.read(|cx| {
+                runtime
+                    .command_provider
+                    .commands("", cx)
+                    .into_iter()
+                    .find(|cmd| {
+                        matches!(
+                            &cmd.id,
+                            CommandId::Custom { command_id, .. } if command_id == "done:p/u-1"
+                        )
+                    })
+                    .map(|cmd| cmd.display_name)
+            })
+        };
+
+        assert_eq!(
+            palette_done_label(
+                "states = [\"open\", \"shipped\", \"done\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"done\"]",
+                "open",
+            )
+            .as_deref(),
+            Some("Mark PRJ-1 Done (done)")
+        );
+        assert_eq!(
+            palette_done_label(
+                "states = [\"open\", \"closed\"]\ninitial = \"open\"\nterminal = [\"closed\"]",
+                "open",
+            )
+            .as_deref(),
+            Some("Mark PRJ-1 Done (closed)")
+        );
+        assert_eq!(
+            palette_done_label(
+                "states = [\"open\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]",
+                "open",
+            )
+            .as_deref(),
+            Some("Mark PRJ-1 Done…")
+        );
+        assert_eq!(
+            palette_done_label(
+                "states = [\"todo\", \"doing\", \"shipped\", \"wontfix\"]\ninitial = \"todo\"\nterminal = [\"shipped\", \"wontfix\"]\n[workflow.transitions]\ntodo = [\"doing\"]\ndoing = [\"shipped\", \"wontfix\"]",
+                "todo",
+            ),
+            None
+        );
+        assert_eq!(
+            palette_done_label(
+                "states = [\"open\", \"active\"]\ninitial = \"open\"\nterminal = []",
+                "open",
+            ),
+            None
+        );
     }
 }

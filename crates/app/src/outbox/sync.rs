@@ -505,6 +505,13 @@ fn prepare(
             ProblemKind::UnsafeRetry,
         )))),
         (Some(base), Some(mine), Some(current)) => {
+            if let Some(reason) = terminal_refusal(&config, entry.project.project(), change, mine) {
+                return Ok(Plan::Refresh(Some(Box::new(problem(
+                    change,
+                    reason,
+                    ProblemKind::Refusal,
+                )))));
+            }
             let merged = if force {
                 apply_task_edit(base, mine, &current)
             } else {
@@ -532,6 +539,27 @@ fn prepare(
         ))))),
         (None, None, _) => unreachable!("validated task change"),
     }
+}
+
+fn terminal_refusal(
+    config: &ProjectConfig,
+    project: &str,
+    change: &TaskChange,
+    target: &Task,
+) -> Option<String> {
+    if !change.options.require_terminal {
+        return None;
+    }
+    if !config.workflow.states.iter().any(|s| s == &target.state) {
+        return Some(cadet_core::CoreError::UnknownState(target.state.clone()).to_string());
+    }
+    if !config.workflow.terminal.iter().any(|s| s == &target.state) {
+        return Some(format!(
+            "state `{}` is not a terminal state in project `{project}`",
+            target.state
+        ));
+    }
+    None
 }
 
 fn writable_project(backend: &impl Backend) -> Result<ProjectConfig, BackendError> {
@@ -590,8 +618,12 @@ fn prepare_edit(
         return Plan::Refresh(conflict);
     }
     merged.task.updated = now;
+    let mut options = change.options;
+    if !merged.changed.contains(&TaskField::State) {
+        options.require_terminal = false;
+    }
     Plan::Send(Attempt::new(
-        TaskChange::edit(current, merged.task, change.options),
+        TaskChange::edit(current, merged.task, options),
         conflict,
     ))
 }
@@ -633,7 +665,7 @@ fn recover(
     {
         return prepare(entry, backend, now, force);
     }
-    writable_project(backend)?;
+    let config = writable_project(backend)?;
     let current = read_task(backend, &entry.change.task().uid)?;
     Ok(
         match (attempt.sent.before(), attempt.sent.after(), current) {
@@ -649,7 +681,7 @@ fn recover(
                 ProblemKind::UnsafeRetry,
             )))),
             (Some(base), Some(sent), Some(current)) => {
-                recover_edit(entry, attempt, base, sent, current, now)
+                recover_edit(entry, attempt, &config, base, sent, current, now)
             }
             (Some(_), Some(_), None) => Plan::Refresh(Some(Box::new(problem(
                 &entry.change,
@@ -673,6 +705,7 @@ fn recover(
 fn recover_edit(
     entry: &Entry,
     attempt: &Attempt,
+    config: &ProjectConfig,
     base: &Task,
     sent: &Task,
     current: Task,
@@ -693,6 +726,13 @@ fn recover_edit(
         && revision(sent) == revision(&current)
     {
         return Plan::Refresh(conflict);
+    }
+    if let Some(reason) = terminal_refusal(config, entry.project.project(), &attempt.sent, sent) {
+        return Plan::Refresh(Some(Box::new(problem(
+            &entry.change,
+            reason,
+            ProblemKind::Refusal,
+        ))));
     }
     let merged = merge_task(base, sent, &current);
     if current.updated != base.updated

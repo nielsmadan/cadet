@@ -108,6 +108,8 @@ impl From<EditOperation> for WriteOperation {
 pub struct EditOptions {
     pub operation: EditOperation,
     pub allow_open_sub_tasks: bool,
+    #[serde(default)]
+    pub require_terminal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,22 +190,31 @@ impl TaskChange {
 
     fn restrict(&self, fields: &BTreeSet<TaskField>) -> Self {
         match (self.before(), self.after()) {
-            (Some(before), Some(after)) => Self::edit(
-                before.clone(),
-                select_task_fields(before, after, fields),
-                self.options,
-            ),
+            (Some(before), Some(after)) => {
+                let mut options = self.options;
+                if !fields.contains(&TaskField::State) {
+                    options.require_terminal = false;
+                }
+                Self::edit(
+                    before.clone(),
+                    select_task_fields(before, after, fields),
+                    options,
+                )
+            }
             _ => self.clone(),
         }
     }
 
     fn after_superseding_edit(&self, later: &Self) -> Self {
         match (self.before(), self.after(), later.before(), later.after()) {
-            (Some(before), Some(after), Some(later_before), Some(later_after)) => Self::edit(
-                before.clone(),
-                remaining_task_edit(before, after, later_before, later_after),
-                self.options,
-            ),
+            (Some(before), Some(after), Some(later_before), Some(later_after)) => {
+                let remaining = remaining_task_edit(before, after, later_before, later_after);
+                let mut options = self.options;
+                if remaining.state == before.state {
+                    options.require_terminal = false;
+                }
+                Self::edit(before.clone(), remaining, options)
+            }
             _ => self.clone(),
         }
     }

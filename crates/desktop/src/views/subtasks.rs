@@ -552,6 +552,7 @@ pub(crate) fn confirm_close(
                                                 question.task.clone(),
                                                 question.state.clone(),
                                                 true,
+                                                question.require_terminal,
                                                 cx,
                                             )
                                         });

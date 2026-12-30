@@ -1,10 +1,11 @@
 use crate::service::{
-    CloseQuestion, ProjectSnapshot, ServiceError, TaskDetailData, WorkerCommand, WorkerEvent,
-    build_task_row, checked_changes, parse_qualified_target, prepare_task_draft, task_summary,
+    ChooseTerminalQuestion, CloseQuestion, ProjectSnapshot, ServiceError, TaskDetailData,
+    WorkerCommand, WorkerEvent, build_task_row, checked_changes, parse_qualified_target,
+    prepare_task_draft, task_summary,
 };
 use crate::state::{AppModel, SourceState};
 use cadet_app::outbox::{EditOptions, TaskChange};
-use cadet_app::resolve_default_terminal_state;
+use cadet_app::{CompletionTarget, resolve_completion_target};
 use cadet_core::{
     DependencyLink, Task, TaskKey, TaskUid, check_transition, merge::apply_task_edit, validate_task,
 };
@@ -315,6 +316,10 @@ pub(crate) fn prepare(
     let Some(base) = model.pending_changes.task(&project_id, &uid, base) else {
         return Ok(None);
     };
+    let queued = project
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.queue.enabled());
     let mut after = base.clone();
     let mut options = EditOptions::default();
     match cmd {
@@ -329,16 +334,63 @@ pub(crate) fn prepare(
         WorkerCommand::MoveTask {
             target_state,
             force,
+            require_terminal,
             ..
         } => {
+            if *require_terminal {
+                if !config.workflow.states.iter().any(|s| s == target_state) {
+                    if !queued {
+                        return Ok(None);
+                    }
+                    return Err(cadet_core::CoreError::UnknownState(target_state.clone()).into());
+                }
+                if !config.workflow.terminal.iter().any(|s| s == target_state) {
+                    if !queued {
+                        return Ok(None);
+                    }
+                    return Err(ServiceError::Message(format!(
+                        "state `{target_state}` is not a terminal state in project `{project_id}`"
+                    )));
+                }
+            }
             after.state = target_state.clone();
             options.allow_open_sub_tasks = *force;
+            options.require_terminal = *require_terminal;
         }
-        WorkerCommand::CompleteTask { .. } => {
-            after.state = resolve_default_terminal_state(config)
-                .ok_or_else(|| ServiceError::Message("This project has no terminal state.".into()))?
-                .to_owned();
-        }
+        WorkerCommand::CompleteTask { .. } => match resolve_completion_target(config) {
+            CompletionTarget::Resolved(state) => {
+                after.state = state.to_owned();
+                options.require_terminal = true;
+            }
+            CompletionTarget::NoneConfigured => {
+                if !queued {
+                    return Ok(None);
+                }
+                return Err(ServiceError::Message(format!(
+                    "project `{project_id}` has no terminal state configured, so completion is unavailable"
+                )));
+            }
+            CompletionTarget::Choose(states) => {
+                if !queued {
+                    return Ok(None);
+                }
+                let key = project.remote.as_ref().map_or_else(
+                    || base.key.clone(),
+                    |remote| remote.names.client_key(&base.key).into_owned(),
+                );
+                return Err(ServiceError::ChooseTerminal(Box::new(
+                    ChooseTerminalQuestion {
+                        task: crate::service::TaskRef {
+                            project_id: project.project.id.clone(),
+                            uid: base.uid.as_str().into(),
+                            key,
+                        },
+                        current_state: base.state.clone(),
+                        states: states.into_iter().map(str::to_string).collect(),
+                    },
+                )));
+            }
+        },
         WorkerCommand::DeleteTask { .. } => return Ok(Some(TaskChange::delete(base))),
         WorkerCommand::SetParent {
             expected_parent,
@@ -444,7 +496,13 @@ pub(crate) fn prepare(
             && !config.workflow.terminal.contains(&base.state)
             && config.workflow.terminal.contains(&after.state)
         {
-            ask_before_closing(model, project, &base, &after.state)?;
+            ask_before_closing(
+                model,
+                project,
+                &base,
+                &after.state,
+                options.require_terminal,
+            )?;
         }
     }
     Ok(Some(TaskChange::edit(base, after, options)))
@@ -610,6 +668,7 @@ fn ask_before_closing(
     project: &ProjectSnapshot,
     task: &Task,
     state: &str,
+    require_terminal: bool,
 ) -> Result<(), ServiceError> {
     let open: Vec<_> = model
         .projects()
@@ -640,6 +699,7 @@ fn ask_before_closing(
         },
         state: state.into(),
         reason: format!("Open sub-tasks: {}", open.join(", ")),
+        require_terminal,
     })))
 }
 

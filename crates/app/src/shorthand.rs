@@ -1,10 +1,27 @@
 use cadet_core::{FieldValue, Priorities, Priority, ProjectConfig};
 
-pub fn resolve_default_terminal_state(cfg: &ProjectConfig) -> Option<&str> {
-    if cfg.workflow.terminal.iter().any(|state| state == "done") {
-        Some("done")
-    } else {
-        cfg.workflow.terminal.first().map(String::as_str)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionTarget<'a> {
+    Resolved(&'a str),
+    Choose(Vec<&'a str>),
+    NoneConfigured,
+}
+
+pub fn resolve_completion_target(cfg: &ProjectConfig) -> CompletionTarget<'_> {
+    let mut unique: Vec<&str> = Vec::new();
+    for state in &cfg.workflow.terminal {
+        let state = state.as_str();
+        if state == "done" {
+            return CompletionTarget::Resolved("done");
+        }
+        if !unique.contains(&state) {
+            unique.push(state);
+        }
+    }
+    match unique.as_slice() {
+        [] => CompletionTarget::NoneConfigured,
+        [only] => CompletionTarget::Resolved(only),
+        _ => CompletionTarget::Choose(unique),
     }
 }
 
@@ -468,6 +485,59 @@ mod tests {
         assert_eq!(
             render_field_value(&FieldValue::List(vec!["x".into(), "y".into()])),
             "x, y"
+        );
+    }
+
+    #[test]
+    fn resolve_completion_target_follows_terminal_precedence() {
+        let cfg = |states: &[&str], terminal: &[&str]| {
+            let states = states
+                .iter()
+                .map(|s| format!("{s:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let terminal = terminal
+                .iter()
+                .map(|s| format!("{s:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            ProjectConfig::parse(&format!(
+                "[project]\nid = \"p\"\nprefix = \"P\"\n[workflow]\nstates = [{states}]\ninitial = \"open\"\nterminal = [{terminal}]\n"
+            ))
+            .unwrap()
+        };
+
+        let prefer_done = cfg(&["open", "shipped", "done"], &["shipped", "done"]);
+        assert_eq!(
+            resolve_completion_target(&prefer_done),
+            CompletionTarget::Resolved("done")
+        );
+
+        let non_terminal_done = cfg(&["open", "done", "closed"], &["closed"]);
+        assert_eq!(
+            resolve_completion_target(&non_terminal_done),
+            CompletionTarget::Resolved("closed")
+        );
+
+        let duplicate_sole = cfg(&["open", "closed"], &["closed", "closed"]);
+        assert_eq!(
+            resolve_completion_target(&duplicate_sole),
+            CompletionTarget::Resolved("closed")
+        );
+
+        let multiple = cfg(
+            &["open", "done", "shipped", "wontfix"],
+            &["shipped", "wontfix", "shipped"],
+        );
+        assert_eq!(
+            resolve_completion_target(&multiple),
+            CompletionTarget::Choose(vec!["shipped", "wontfix"])
+        );
+
+        let empty = cfg(&["open", "active"], &[]);
+        assert_eq!(
+            resolve_completion_target(&empty),
+            CompletionTarget::NoneConfigured
         );
     }
 }
