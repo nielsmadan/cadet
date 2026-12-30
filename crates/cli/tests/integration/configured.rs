@@ -231,7 +231,9 @@ fn listed(remote: &RemoteBackend) -> Vec<Task> {
             assert!(snapshot.complete);
             tasks.into_values().collect()
         }
-        ChangeSet::Delta { .. } => panic!("a configured project is served as full snapshots"),
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
+            panic!("a configured project is served as full snapshots")
+        }
     }
 }
 

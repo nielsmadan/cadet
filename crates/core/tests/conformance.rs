@@ -21,6 +21,10 @@ struct BrokenBackend {
 }
 
 impl Backend for BrokenBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        cadet_core::SourceCapabilities::full()
+    }
+
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         Err(BackendError::NotFound)
     }

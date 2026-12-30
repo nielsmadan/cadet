@@ -7,11 +7,11 @@ use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
     PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UNRECORDED_HEADER,
-    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER, WriteOperationDto, is_loopback,
+    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER, WriteOperationDto,
     validate_project_id,
 };
 pub use cadet_remote_protocol::{
-    StorageKind, is_non_loopback_http, is_same_address, normalize_base_url,
+    StorageKind, is_loopback, is_non_loopback_http, is_same_address, normalize_base_url,
     normalize_server_version,
 };
 use std::collections::BTreeMap;
@@ -967,6 +967,10 @@ impl RemoteBackend {
 }
 
 impl Backend for RemoteBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        cadet_core::SourceCapabilities::full()
+    }
+
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         Ok(self.fetch_project_config()?.config)
     }

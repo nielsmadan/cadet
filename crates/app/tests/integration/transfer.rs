@@ -393,7 +393,9 @@ impl ForeignProjectReader for RigForeignReader {
                     transfers,
                 })
             }
-            cadet_core::ChangeSet::Delta { .. } => unreachable!(),
+            cadet_core::ChangeSet::Delta { .. } | cadet_core::ChangeSet::Partial { .. } => {
+                unreachable!()
+            }
         }
     }
 }
@@ -446,6 +448,9 @@ struct CountingBackend {
 }
 
 impl Backend for CountingBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.inner.capabilities()
+    }
     fn load_project(&self) -> Result<ProjectConfig, cadet_core::BackendError> {
         self.inner.load_project()
     }
@@ -3144,6 +3149,10 @@ impl MockRemoteState {
 }
 
 impl Backend for MockRemoteBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.state.backend.capabilities()
+    }
+
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         self.state.counts.lock().unwrap().load_project += 1;
         self.state.backend.load_project()
@@ -5183,4 +5192,406 @@ fn local_db_transfer_persists_high_water_across_index_rebuild() {
     assert_eq!(next_dst.key, TaskKey::new("DST", 2));
     let next_src = rig.open_app("src").add("Source after rebuild").unwrap();
     assert_eq!(next_src.key, TaskKey::new("SRC", 2));
+}
+
+struct ScopedBackend {
+    inner: Box<dyn cadet_core::Backend>,
+    caps: cadet_core::SourceCapabilities,
+}
+
+impl cadet_core::Backend for ScopedBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.caps
+    }
+    fn load_project(&self) -> Result<ProjectConfig, cadet_core::BackendError> {
+        self.inner.load_project()
+    }
+    fn save_project(&self, cfg: ProjectConfig) -> Result<(), cadet_core::BackendError> {
+        self.inner.save_project(cfg)
+    }
+    fn get(&self, uid: TaskUid) -> Result<Option<Task>, cadet_core::BackendError> {
+        self.inner.get(uid)
+    }
+    fn put(
+        &self,
+        task: Task,
+        expected: Option<cadet_core::Revision>,
+        options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        self.inner.put(task, expected, options)
+    }
+    fn delete(
+        &self,
+        uid: TaskUid,
+        expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.inner.delete(uid, expected)
+    }
+    fn adopt(
+        &self,
+        path: String,
+        uid: TaskUid,
+        key: TaskKey,
+        now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Task, cadet_core::BackendError> {
+        self.inner.adopt(path, uid, key, now, possible_duplicate_of)
+    }
+    fn scan(
+        &self,
+        since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        self.inner.scan(since)
+    }
+    fn has_authoritative_snapshots(&self) -> bool {
+        self.inner.has_authoritative_snapshots()
+    }
+    fn snapshots_are_complete_truth(&self) -> bool {
+        self.inner.snapshots_are_complete_truth()
+    }
+}
+
+struct CappedRunner<'a> {
+    rig: &'a TestRig,
+    src_db: PathBuf,
+    dst_db: PathBuf,
+    src_caps: cadet_core::SourceCapabilities,
+    dst_caps: cadet_core::SourceCapabilities,
+}
+
+impl TransferRunner for CappedRunner<'_> {
+    fn transfers_dir(&self) -> &Path {
+        &self.rig.transfers_dir
+    }
+    fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
+        let backend = cadet_backend_local_db::LocalDbBackend::open(&self.src_db).unwrap();
+        let app = App::new(
+            Box::new(ScopedBackend {
+                inner: Box::new(backend),
+                caps: self.src_caps,
+            }),
+            SqliteIndex::open(&self.rig.index_path).unwrap(),
+            None,
+            "src".into(),
+        )
+        .with_transfers_dir(self.rig.transfers_dir.clone());
+        f(&app)
+    }
+    fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
+        let backend = cadet_backend_local_db::LocalDbBackend::open(&self.dst_db).unwrap();
+        let app = App::new(
+            Box::new(ScopedBackend {
+                inner: Box::new(backend),
+                caps: self.dst_caps,
+            }),
+            SqliteIndex::open(&self.rig.index_path).unwrap(),
+            None,
+            "dst".into(),
+        )
+        .with_transfers_dir(self.rig.transfers_dir.clone());
+        f(&app)
+    }
+}
+
+struct CappedTransferFixture {
+    rig: TestRig,
+    src_db: PathBuf,
+    dst_db: PathBuf,
+}
+
+impl CappedTransferFixture {
+    fn new() -> Self {
+        let mut rig = TestRig::new();
+        let src_db = rig.add_local_db("src", "SRC", "");
+        let dst_db = rig.add_local_db("dst", "DST", "");
+        Self {
+            rig,
+            src_db,
+            dst_db,
+        }
+    }
+
+    fn runner(
+        &self,
+        src_caps: cadet_core::SourceCapabilities,
+        dst_caps: cadet_core::SourceCapabilities,
+    ) -> CappedRunner<'_> {
+        CappedRunner {
+            rig: &self.rig,
+            src_db: self.src_db.clone(),
+            dst_db: self.dst_db.clone(),
+            src_caps,
+            dst_caps,
+        }
+    }
+
+    fn no_transfer_out(&self) -> CappedRunner<'_> {
+        self.runner(
+            cadet_core::SourceCapabilities {
+                transfer_out: false,
+                ..cadet_core::SourceCapabilities::full()
+            },
+            cadet_core::SourceCapabilities::full(),
+        )
+    }
+
+    fn no_transfer_in(&self) -> CappedRunner<'_> {
+        self.runner(
+            cadet_core::SourceCapabilities::full(),
+            cadet_core::SourceCapabilities {
+                transfer_in: false,
+                ..cadet_core::SourceCapabilities::full()
+            },
+        )
+    }
+
+    fn assert_source_unchanged(&self, expected: &[&Task]) {
+        let src = self.rig.open_app("src");
+        for task in expected {
+            let current = src.get_by_key(&task.key).unwrap();
+            assert_eq!(current.uid, task.uid);
+            assert_eq!(current.title, task.title);
+            assert_eq!(current.state, task.state);
+        }
+    }
+
+    fn assert_no_open_transfer_records(&self, uids: &[&TaskUid]) {
+        for uid in uids {
+            assert!(
+                load_open_transfer(&self.rig.transfers_dir, uid)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (open, malformed) = load_all_open_transfers(&self.rig.transfers_dir).unwrap();
+        assert!(open.is_empty() && malformed.is_empty());
+        if self.rig.transfers_dir.exists() {
+            let entries: Vec<String> = std::fs::read_dir(&self.rig.transfers_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                entries.iter().all(|name| name == ".lock"),
+                "unexpected entries in transfers_dir: {entries:?}"
+            );
+        }
+    }
+
+    fn assert_plan_refused(
+        &self,
+        runner: &CappedRunner<'_>,
+        plan: &TransferPlan,
+        opts: &TransferOptions,
+        expected: cadet_core::Capability,
+        source_tasks: &[&Task],
+    ) {
+        let report = execute_transfer_plan(runner, plan, opts, |_| {});
+        assert!(report.moved.is_empty());
+        let failed = report.failed.as_ref().unwrap();
+        assert!(
+            failed.error.contains(expected.label()),
+            "expected `{}` in `{}`",
+            expected.label(),
+            failed.error
+        );
+        self.assert_source_unchanged(source_tasks);
+        assert!(self.rig.open_app("dst").list(true).unwrap().is_empty());
+        let uids: Vec<&TaskUid> = source_tasks.iter().map(|t| &t.uid).collect();
+        self.assert_no_open_transfer_records(&uids);
+    }
+
+    fn seed_written_transfer(&self, task: &Task) -> cadet_app::OpenTransfer {
+        let plan = self
+            .rig
+            .plan_for("src", "dst", std::slice::from_ref(&task.key));
+        let full_runner = self.rig.runner("src", "dst");
+        let stop_written = options("dst", Some(TransferStopPoint::AfterWritten));
+        let stopped = execute_transfer_plan(&full_runner, &plan, &stop_written, |_| {});
+        assert!(stopped.failed.is_some());
+        let written = load_open_transfer(&self.rig.transfers_dir, &task.uid)
+            .unwrap()
+            .expect("open Written intent should exist");
+        assert_eq!(written.stage, TransferStage::Written);
+        assert!(!written.drop_fields);
+        assert!(written.target_committed);
+        assert_eq!(self.rig.open_app("dst").list(true).unwrap().len(), 1);
+        written
+    }
+}
+
+#[test]
+fn fresh_single_transfer_fails_closed_without_transfer_out() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let plan = f.rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+    f.assert_plan_refused(
+        &f.no_transfer_out(),
+        &plan,
+        &options("dst", None),
+        cadet_core::Capability::TransferOut,
+        &[&s1],
+    );
+}
+
+#[test]
+fn fresh_single_transfer_fails_closed_without_transfer_in() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let plan = f.rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+    f.assert_plan_refused(
+        &f.no_transfer_in(),
+        &plan,
+        &options("dst", None),
+        cadet_core::Capability::TransferIn,
+        &[&s1],
+    );
+}
+
+#[test]
+fn chunked_local_transfer_fails_closed_without_transfer_out() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let s2 = f.rig.open_app("src").add("Stay put too").unwrap();
+    let plan = f
+        .rig
+        .plan_for("src", "dst", &[s1.key.clone(), s2.key.clone()]);
+    f.assert_plan_refused(
+        &f.no_transfer_out(),
+        &plan,
+        &options("dst", None),
+        cadet_core::Capability::TransferOut,
+        &[&s1, &s2],
+    );
+}
+
+#[test]
+fn chunked_local_transfer_fails_closed_without_transfer_in() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let s2 = f.rig.open_app("src").add("Stay put too").unwrap();
+    let plan = f
+        .rig
+        .plan_for("src", "dst", &[s1.key.clone(), s2.key.clone()]);
+    f.assert_plan_refused(
+        &f.no_transfer_in(),
+        &plan,
+        &options("dst", None),
+        cadet_core::Capability::TransferIn,
+        &[&s1, &s2],
+    );
+}
+
+#[test]
+fn sub_tasks_batch_transfer_fails_closed_without_transfer_out() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let s2 = f.rig.open_app("src").add("Stay put too").unwrap();
+    let plan = f
+        .rig
+        .plan_for("src", "dst", &[s1.key.clone(), s2.key.clone()]);
+    let mut sub_opts = options("dst", None);
+    sub_opts.with_sub_tasks = true;
+    f.assert_plan_refused(
+        &f.no_transfer_out(),
+        &plan,
+        &sub_opts,
+        cadet_core::Capability::TransferOut,
+        &[&s1, &s2],
+    );
+}
+
+#[test]
+fn sub_tasks_batch_transfer_fails_closed_without_transfer_in() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let s2 = f.rig.open_app("src").add("Stay put too").unwrap();
+    let plan = f
+        .rig
+        .plan_for("src", "dst", &[s1.key.clone(), s2.key.clone()]);
+    let mut sub_opts = options("dst", None);
+    sub_opts.with_sub_tasks = true;
+    f.assert_plan_refused(
+        &f.no_transfer_in(),
+        &plan,
+        &sub_opts,
+        cadet_core::Capability::TransferIn,
+        &[&s1, &s2],
+    );
+}
+
+#[test]
+fn ensure_transfer_target_committed_fails_closed_without_transfer_in() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let commit_err = f
+        .no_transfer_in()
+        .with_target(|app| {
+            app.ensure_transfer_target_committed(&s1, "src", &s1.key, None, "cancel", "notice")
+        })
+        .unwrap_err();
+    assert!(matches!(
+        commit_err,
+        AppError::Backend(BackendError::Unsupported { ref capability })
+            if capability == cadet_core::Capability::TransferIn.label()
+    ));
+    f.assert_source_unchanged(&[&s1]);
+    assert!(f.rig.open_app("dst").list(true).unwrap().is_empty());
+}
+
+#[test]
+fn written_transfer_resume_fails_closed_without_transfer_out() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let mut written = f.seed_written_transfer(&s1);
+    written.target_committed = false;
+    cadet_app::save_open_transfer(&f.rig.transfers_dir, &written).unwrap();
+
+    let mut resume_drop = options("dst", None);
+    resume_drop.drop_fields = true;
+    let resume_plan = f.rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+    let resume_err =
+        execute_transfer_plan(&f.no_transfer_out(), &resume_plan, &resume_drop, |_| {});
+    assert!(resume_err.moved.is_empty());
+    assert!(
+        resume_err
+            .failed
+            .as_ref()
+            .unwrap()
+            .error
+            .contains(cadet_core::Capability::TransferOut.label())
+    );
+    f.assert_source_unchanged(&[&s1]);
+    let dst_tasks = f.rig.open_app("dst").list(true).unwrap();
+    assert_eq!(dst_tasks.len(), 1);
+    assert_eq!(dst_tasks[0].title, "Stay put");
+    let written_after = load_open_transfer(&f.rig.transfers_dir, &s1.uid)
+        .unwrap()
+        .expect("intent should remain after failed resume");
+    assert_eq!(written_after.stage, TransferStage::Written);
+    assert!(!written_after.drop_fields);
+    assert!(!written_after.target_committed);
+}
+
+#[test]
+fn cancel_open_transfer_fails_closed_without_transfer_out() {
+    let f = CappedTransferFixture::new();
+    let s1 = f.rig.open_app("src").add("Stay put").unwrap();
+    let written = f.seed_written_transfer(&s1);
+
+    let cancel_err =
+        cancel_open_transfer_with_options(&f.no_transfer_out(), &written, false).unwrap_err();
+    assert!(matches!(
+        cancel_err,
+        AppError::Backend(BackendError::Unsupported { ref capability })
+            if capability == cadet_core::Capability::TransferOut.label()
+    ));
+    f.assert_source_unchanged(&[&s1]);
+    let dst_tasks = f.rig.open_app("dst").list(true).unwrap();
+    assert_eq!(dst_tasks.len(), 1);
+    assert_eq!(dst_tasks[0].title, "Stay put");
+    let kept = load_open_transfer(&f.rig.transfers_dir, &s1.uid)
+        .unwrap()
+        .expect("intent should remain after failed cancel");
+    assert_eq!(kept.stage, TransferStage::Written);
+    assert!(kept.target_committed);
 }

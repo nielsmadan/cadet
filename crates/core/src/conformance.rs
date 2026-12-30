@@ -19,7 +19,9 @@ pub fn assert_scan_is_a_complete_snapshot(b: &dyn Backend) {
             snapshot.complete,
             "scan(None) must return a complete snapshot — deletion inference depends on it"
         ),
-        ChangeSet::Delta { .. } => panic!("scan(None) must not return a Delta"),
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
+            panic!("scan(None) must not return a Delta or Partial")
+        }
     }
 }
 
@@ -259,8 +261,13 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
                  cursor it just issued"
             ),
             ChangeSet::Snapshot { .. } => return, // backend does not do deltas
+            ChangeSet::Partial { .. } => {
+                panic!("scan(Some(_)) must not return Partial during conformance")
+            }
         },
-        ChangeSet::Delta { .. } => panic!("scan(None) must not return a Delta"),
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
+            panic!("scan(None) must not return a Delta or Partial")
+        }
     };
 
     let added = {
@@ -356,6 +363,8 @@ fn observe(b: &dyn Backend, uid: &TaskUid) -> Option<Observed> {
             .observed
             .into_iter()
             .find(|o| o.uid.as_ref() == Some(uid)),
-        ChangeSet::Delta { .. } => panic!("scan(None) must not return a Delta"),
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
+            panic!("scan(None) must not return a Delta or Partial")
+        }
     }
 }

@@ -13,6 +13,18 @@ impl TaskUid {
     pub fn parse(s: &str) -> Option<Self> {
         ulid::Ulid::from_string(s).ok().map(|u| Self(u.to_string()))
     }
+    pub fn derived(parts: &[&str]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cadet-source-uid-v1\0");
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let hash = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash.as_bytes()[..16]);
+        Self(ulid::Ulid::from(u128::from_be_bytes(bytes)).to_string())
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -333,5 +345,17 @@ mod tests {
         let a = TaskUid::generate();
         let b = TaskUid::generate();
         assert_ne!(a.as_str(), b.as_str());
+    }
+
+    #[test]
+    fn derived_uid_is_deterministic_valid_ulid_and_domain_separated() {
+        let a1 = TaskUid::derived(&["fixture", "acct-1", "proj-a", "item-1"]);
+        let a2 = TaskUid::derived(&["fixture", "acct-1", "proj-a", "item-1"]);
+        let diff_account = TaskUid::derived(&["fixture", "acct-2", "proj-a", "item-1"]);
+        let boundary = TaskUid::derived(&["fixture", "acct-1proj-a", "item-1"]);
+        assert_eq!(a1, a2);
+        assert_eq!(TaskUid::parse(a1.as_str()), Some(a1.clone()));
+        assert_ne!(a1, diff_account);
+        assert_ne!(a1, boundary);
     }
 }

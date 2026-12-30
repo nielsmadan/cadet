@@ -144,18 +144,37 @@ CREATE TABLE IF NOT EXISTS source_listings (
     source         TEXT PRIMARY KEY,
     url            TEXT NOT NULL,
     synced_ms      INTEGER NOT NULL,
-    server_version TEXT
+    server_version TEXT,
+    provider       TEXT NOT NULL DEFAULT 'cadet',
+    account_id     TEXT,
+    completeness   TEXT NOT NULL DEFAULT 'complete',
+    partial_reason TEXT,
+    checkpoint     BLOB,
+    capabilities   TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS source_projects (
-    source  TEXT NOT NULL,
-    project TEXT NOT NULL,
-    listed  INTEGER NOT NULL,
-    storage TEXT,
+    source       TEXT NOT NULL,
+    project      TEXT NOT NULL,
+    listed       INTEGER NOT NULL,
+    storage      TEXT,
+    status       TEXT NOT NULL DEFAULT 'listed',
+    provider_id  TEXT,
+    display_name TEXT,
+    capabilities TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, project)
 );
 CREATE TABLE IF NOT EXISTS remote_project_meta (
     project TEXT PRIMARY KEY,
     storage TEXT
+);
+CREATE TABLE IF NOT EXISTS source_task_keys (
+    source_binding TEXT NOT NULL,
+    project        TEXT NOT NULL,
+    provider_id    TEXT NOT NULL,
+    uid            TEXT NOT NULL,
+    key_num        INTEGER NOT NULL,
+    PRIMARY KEY (source_binding, project, provider_id),
+    UNIQUE (source_binding, project, key_num)
 );
 -- When a remote project's rows last matched its server.
 CREATE TABLE IF NOT EXISTS syncs (

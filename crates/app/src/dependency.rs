@@ -2562,6 +2562,9 @@ mod source_tests {
     struct RemoteNoRecheckBackend(MarkdownBackend);
 
     impl Backend for RemoteNoRecheckBackend {
+        fn capabilities(&self) -> cadet_core::SourceCapabilities {
+            self.0.capabilities()
+        }
         fn load_project(&self) -> Result<cadet_core::ProjectConfig, BackendError> {
             self.0.load_project()
         }

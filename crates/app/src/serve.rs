@@ -45,7 +45,7 @@ pub(crate) fn same_transferred_task_ignoring_key(existing: &Task, candidate: &Ta
     revision(&probe) == revision(existing)
 }
 
-fn check_owner_change(
+pub(crate) fn check_owner_change(
     cfg: &ProjectConfig,
     current: &Task,
     next: &Task,
@@ -126,6 +126,13 @@ impl App {
     }
 
     pub fn reserve_key(&self, prefix: &str) -> Result<u32, AppError> {
+        let caps = self.backend.capabilities();
+        if !caps.supports(Capability::Create) && !caps.supports(Capability::TransferIn) {
+            return Err(BackendError::Unsupported {
+                capability: Capability::Create.label().to_string(),
+            }
+            .into());
+        }
         let cfg = self.backend.load_project()?;
         if prefix != cfg.prefix {
             return refused(format!(
@@ -292,6 +299,17 @@ impl App {
         command: Option<&TaskUid>,
         transfer_from: Option<&str>,
     ) -> Result<Revision, AppError> {
+        if transfer_from.is_some() {
+            self.require_capability(Capability::TransferIn)?;
+        } else {
+            self.require_capability(Capability::Create)?;
+        }
+        if task.parent.is_some() {
+            self.require_capability(Capability::ChangeParent)?;
+        }
+        if !task.depends_on.is_empty() {
+            self.require_capability(Capability::ChangeDependencies)?;
+        }
         if !matches!(operation, None | Some(WriteOperation::Edit)) {
             return Err(AppError::ClaimConflict);
         }
@@ -449,7 +467,17 @@ impl App {
             }
             Some(operation) => operation,
         };
+        if write.transfer_from.is_some() && operation != WriteOperation::Edit {
+            return Err(AppError::ClaimConflict);
+        }
         let ownership = matches!(operation, WriteOperation::Claim | WriteOperation::Release);
+        if write.transfer_from.is_some() {
+            self.require_capability(Capability::TransferIn)?;
+        } else if ownership {
+            self.require_capability(Capability::Claim)?;
+        } else if !self.backend.capabilities().any_write() {
+            self.require_capability(Capability::Edit)?;
+        }
         if ownership {
             let listed = self.index.find_by_key(&self.project, &write.task.key)?;
             if write.task.key != current.key
@@ -476,6 +504,35 @@ impl App {
         {
             next.priority = current.priority.clone();
         }
+        let state_changed = next.state != current.state;
+        let parent_changed = next.parent != current.parent;
+        let deps_changed = next.depends_on != current.depends_on;
+        if write.transfer_from.is_none() && (state_changed || ownership) {
+            self.require_capability(Capability::ChangeState)?;
+        }
+        if parent_changed {
+            self.require_capability(Capability::ChangeParent)?;
+        }
+        if deps_changed {
+            self.require_capability(Capability::ChangeDependencies)?;
+        }
+        if write.transfer_from.is_none() {
+            let ownership_with_state = ownership && state_changed;
+            let other_changed = next.title != current.title
+                || next.due != current.due
+                || next.priority != current.priority
+                || next.tags != current.tags
+                || next.body != current.body
+                || next.fields.iter().any(|(k, v)| {
+                    !(ownership_with_state && k == "owner") && current.fields.get(k) != Some(v)
+                })
+                || current.fields.keys().any(|k| {
+                    !(ownership_with_state && k == "owner") && !next.fields.contains_key(k)
+                });
+            if other_changed || (!ownership && !state_changed && !parent_changed && !deps_changed) {
+                self.require_capability(Capability::Edit)?;
+            }
+        }
         if ownership {
             self.backend.check_ownership(current.uid.clone())?;
             check_owner_change(&cfg, &current, &next, operation)?;
@@ -483,13 +540,10 @@ impl App {
         if operation == WriteOperation::Claim {
             self.check_prerequisites_on_server(&current)?;
         }
-        if let Some(from) = write.transfer_from.as_deref() {
-            if operation != WriteOperation::Edit {
-                return Err(AppError::ClaimConflict);
-            }
-            if !is_valid_transfer_from(from) {
-                return refused("invalid transfer source label");
-            }
+        if let Some(from) = write.transfer_from.as_deref()
+            && !is_valid_transfer_from(from)
+        {
+            return refused("invalid transfer source label");
         }
         if next.state != current.state && write.transfer_from.is_none() {
             check_transition(&cfg.workflow, &current.state, &next.state)?;
@@ -710,6 +764,7 @@ impl App {
         parent_aware: bool,
         command: Option<TaskUid>,
     ) -> Result<(), AppError> {
+        self.require_capability(Capability::Delete)?;
         let Some(expected) = expected else {
             return refused("a delete must name the revision it was based on");
         };

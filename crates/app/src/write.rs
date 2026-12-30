@@ -120,6 +120,24 @@ impl TaskChanges {
             && self.body.is_none()
             && self.fields.is_empty()
     }
+
+    fn has_non_state_edits(&self) -> bool {
+        self.title.is_some()
+            || self.due.is_some()
+            || self.priority.is_some()
+            || self.tags.is_some()
+            || self.body.is_some()
+            || !self.fields.is_empty()
+    }
+
+    fn has_non_state_edits_ignoring_owner(&self) -> bool {
+        self.title.is_some()
+            || self.due.is_some()
+            || self.priority.is_some()
+            || self.tags.is_some()
+            || self.body.is_some()
+            || self.fields.keys().any(|k| k != "owner")
+    }
 }
 
 fn changes_are_noop(task: &Task, changes: &TaskChanges) -> bool {
@@ -564,6 +582,7 @@ impl App {
                 &excluded_uids,
                 previously_cached.iter().map(|entry| &entry.task),
             )?;
+            let has_hidden = !hidden.is_empty();
             let clean_entries =
                 clean_entries.filter(|e| hidden.is_empty() && e.len() == cached.len());
             let hierarchy = if clean_entries.is_some() {
@@ -588,8 +607,28 @@ impl App {
                     hierarchy,
                 },
             )?;
+            self.cache_complete.store(
+                snapshot.complete && !resolved.refused() && !has_hidden,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         Ok(())
+    }
+
+    pub fn cache_refreshed(&self) -> bool {
+        self.cache_complete
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn authoritative_written_task(&self, fallback: Task) -> Task {
+        if self.backend.has_authoritative_snapshots()
+            && self.cache_refreshed()
+            && let Ok(Some(authoritative)) =
+                self.index.get_cached_task(&self.project, &fallback.uid)
+        {
+            return authoritative;
+        }
+        fallback
     }
 
     /// The backend write and the index update that precede every call to
@@ -761,6 +800,10 @@ impl App {
         draft: TaskDraft,
         uid: TaskUid,
     ) -> Result<crate::ParentChangeOutcome, AppError> {
+        self.require_capability(Capability::Create)?;
+        if draft.parent.is_some() {
+            self.require_capability(Capability::ChangeParent)?;
+        }
         let cfg = self.backend.load_project()?;
         let preview = draft.preview(&cfg, uid.clone(), Self::now());
         if !preview.priority.is_legacy() && !self.backend.supports_custom_priorities()? {
@@ -813,6 +856,7 @@ impl App {
         drop(_parent_lock);
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
+        let task = self.authoritative_written_task(task);
         Ok(crate::ParentChangeOutcome {
             task,
             parent_terminal,
@@ -875,6 +919,7 @@ impl App {
         add: bool,
         match_bare_uid: bool,
     ) -> Result<Task, AppError> {
+        self.require_capability(Capability::ChangeDependencies)?;
         let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Dependency(format!(
@@ -962,7 +1007,7 @@ impl App {
             .put(task.clone(), Some(expected), PutOptions::default())?;
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        Ok(task)
+        Ok(self.authoritative_written_task(task))
     }
 
     pub fn set_state(&self, key: &TaskKey, state: &str) -> Result<Task, AppError> {
@@ -988,6 +1033,7 @@ impl App {
     }
 
     pub fn edit_body(&self, key: &TaskKey, edit: BodyEdit) -> Result<bool, AppError> {
+        self.require_capability(Capability::Edit)?;
         if let BodyEdit::Replace {
             body,
             expected: None,
@@ -1044,6 +1090,12 @@ impl App {
         expected_revision: &Revision,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
+        if changes.state.is_some() {
+            self.require_capability(Capability::ChangeState)?;
+        }
+        if changes.has_non_state_edits() {
+            self.require_capability(Capability::Edit)?;
+        }
         let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
         if &revision(&task) != expected_revision {
             return Err(BackendError::RevisionMismatch.into());
@@ -1084,6 +1136,27 @@ impl App {
         if expected.is_none() && changes.is_empty() {
             return self.get_by_key(key).map(|task| (task, false));
         }
+        let ownership = expected.is_some();
+        let ownership_with_state = expected.is_some_and(|(_, from_state, _)| {
+            changes
+                .state
+                .as_deref()
+                .is_some_and(|next| next != from_state)
+        });
+        if ownership {
+            self.require_capability(Capability::Claim)?;
+            self.require_capability(Capability::ChangeState)?;
+        } else if changes.state.is_some() {
+            self.require_capability(Capability::ChangeState)?;
+        }
+        let needs_edit = if ownership_with_state {
+            changes.has_non_state_edits_ignoring_owner()
+        } else {
+            changes.has_non_state_edits()
+        };
+        if needs_edit {
+            self.require_capability(Capability::Edit)?;
+        }
 
         let cfg = self.backend.load_project()?;
         let task = self.get_to_change(key)?;
@@ -1107,6 +1180,9 @@ impl App {
             if &task.uid != uid || &task.key != key || task.state != state || !matches_owner {
                 return Err(AppError::ClaimConflict);
             }
+            let mut next = task.clone();
+            changes.clone().apply_to(&mut next);
+            crate::serve::check_owner_change(&cfg, &task, &next, operation)?;
             if owner.is_none() {
                 self.check_prerequisites(&task)?;
             }
@@ -1224,7 +1300,7 @@ impl App {
         }
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        Ok(task)
+        Ok(self.authoritative_written_task(task))
     }
 
     pub fn check_can_move(&self, keys: &[TaskKey], to_state: &str) -> Result<(), AppError> {
@@ -1248,6 +1324,7 @@ impl App {
     /// carry other pre-existing problems, and none of them are this call's to
     /// fix or to block on.
     pub fn move_tasks(&self, keys: &[TaskKey], to_state: &str) -> Result<usize, AppError> {
+        self.require_capability(Capability::ChangeState)?;
         let cfg = self.backend.load_project()?;
         if !cfg.workflow.states.iter().any(|s| s == to_state) {
             return Err(CoreError::UnknownState(to_state.to_string()).into());
@@ -1308,6 +1385,7 @@ impl App {
         from: &Priority,
         to: &Priority,
     ) -> Result<usize, AppError> {
+        self.require_capability(Capability::Edit)?;
         let cfg = self.backend.load_project()?;
         if !cfg.priorities.contains(to) {
             return Err(CoreError::UnknownPriority {
@@ -1452,6 +1530,7 @@ impl App {
         reconciled: bool,
         force: bool,
     ) -> Result<StateChangeReport, AppError> {
+        self.require_capability(Capability::ChangeState)?;
         let cfg = self.backend.load_project()?;
         let tasks = self.order_tasks_children_before_parents(self.resolve_batch(keys)?);
         let target_state = match crate::resolve_completion_target(&cfg) {
@@ -1478,6 +1557,7 @@ impl App {
         reconciled: bool,
         force: bool,
     ) -> Result<StateChangeReport, AppError> {
+        self.require_capability(Capability::ChangeState)?;
         let cfg = self.backend.load_project()?;
         validate_terminal_target(&cfg, &self.project, target_state)?;
         let tasks =
@@ -1515,7 +1595,7 @@ impl App {
         let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
         let mut completed = Vec::new();
-        let mut newly_closed = Vec::new();
+        let mut was_open_uids = BTreeSet::new();
         let mut error = None;
         for task in &tasks {
             let was_open = !cfg.workflow.terminal.contains(&task.state);
@@ -1540,7 +1620,7 @@ impl App {
                 break;
             }
             if was_open {
-                newly_closed.push(next.clone());
+                was_open_uids.insert(next.uid.clone());
             }
             completed.push(next);
         }
@@ -1555,7 +1635,21 @@ impl App {
             write.record(&message, self.locations(&completed), None);
             self.refresh_cache_or_warn();
         }
-        let unblocked = self.newly_unblocked(before, &completed, &cfg.workflow.terminal);
+        let completed: Vec<Task> = completed
+            .into_iter()
+            .map(|task| self.authoritative_written_task(task))
+            .collect();
+        let closed: Vec<Task> = completed
+            .iter()
+            .filter(|task| cfg.workflow.terminal.contains(&task.state))
+            .cloned()
+            .collect();
+        let newly_closed: Vec<Task> = closed
+            .iter()
+            .filter(|task| was_open_uids.contains(&task.uid))
+            .cloned()
+            .collect();
+        let unblocked = self.newly_unblocked(before, &closed, &cfg.workflow.terminal);
         let completed_parents = self.completed_parents_after_close(&newly_closed, cfg);
         let completed = completed.into_iter().zip(keys);
         Ok(StateChangeReport {
@@ -1603,6 +1697,7 @@ impl App {
         force: bool,
         require_terminal: bool,
     ) -> Result<StateChangeReport, AppError> {
+        self.require_capability(Capability::ChangeState)?;
         let cfg = self.backend.load_project()?;
         if require_terminal {
             validate_terminal_target(&cfg, &self.project, state)?;
@@ -1632,13 +1727,14 @@ impl App {
             force,
         )?;
         task.key = key.clone();
+        let became_terminal = terminal && cfg.workflow.terminal.contains(&task.state);
         let tasks = vec![task];
-        let unblocked = if terminal {
+        let unblocked = if became_terminal {
             self.newly_unblocked(before, &tasks, &cfg.workflow.terminal)
         } else {
             Some(Vec::new())
         };
-        let completed_parents = if terminal && was_open {
+        let completed_parents = if became_terminal && was_open {
             self.completed_parents_after_close(&tasks, &cfg)
         } else {
             Vec::new()
@@ -1653,6 +1749,7 @@ impl App {
 
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<DeletionReport, AppError> {
+        self.require_capability(Capability::Delete)?;
         self.delete_tasks(&self.resolve_batch(keys)?, None)
     }
 
@@ -1670,6 +1767,7 @@ impl App {
         command: Option<&TaskUid>,
         on_server: bool,
     ) -> Result<DeletionReport, AppError> {
+        self.require_capability(Capability::Delete)?;
         for task in tasks {
             self.check_no_open_transfer(&task.uid)?;
         }
@@ -1794,6 +1892,7 @@ impl App {
     /// files. Resolved before anything is spawned, so an unsupported backend
     /// never launches an editor on nothing.
     pub fn edit_text(&self, key: &TaskKey) -> Result<TaskText, AppError> {
+        self.require_capability(Capability::EditRawText)?;
         let task = self.get_to_change(key)?;
         self.backend.read_text(task.uid)?.ok_or_else(|| {
             BackendError::Unsupported {
@@ -1809,6 +1908,7 @@ impl App {
         original: TaskText,
         edited: String,
     ) -> Result<(), AppError> {
+        self.require_capability(Capability::EditRawText)?;
         self.check_no_open_transfer(&original.uid)?;
         let cfg = self.backend.load_project()?;
         let live_task = self.backend.get(original.uid.clone())?;
