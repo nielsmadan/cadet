@@ -113,7 +113,9 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   source nor its project lock and runs on the local pool. When a request about a project gets no
   answer, the thread asks the source for its list once, which tells one unavailable project from
   a source that is gone. In that case the commands waiting for it are answered with the
-  error; none is sent again by itself.
+  error; none is sent again by itself. A project with its own `backend = "remote"` entry has no
+  source to show that error, and its address may have changed since, so its waiting refresh still
+  runs and reports for itself.
 - **Desktop watches Markdown projects with a missed-event fallback and compares `local-db` stamps.**
   `ProjectWatcher` (`crates/desktop/src/watcher.rs`) watches Markdown project folders recursively
   for immediate updates. Because macOS FSEvents can silently drop notifications under heavy write
