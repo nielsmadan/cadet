@@ -1,7 +1,7 @@
 use cadet_backend_local_db::{LocalDbBackend, Place};
 use cadet_desktop::DesktopConfig;
 use cadet_desktop::service::{CadetService, CadetWorker, CreateDraft};
-use cadet_desktop::window::CadetWindow;
+use cadet_desktop::window::{CadetWindow, MARKDOWN_FALLBACK_INTERVAL};
 use cadet_registry::{BackendKind, Project, Registry};
 use gpui::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use gpui_component::Root;
@@ -59,6 +59,28 @@ fn open_window(
     let window = cx.add_window(|window, cx| {
         let view = cx.new(|cx| {
             let mut win = CadetWindow::new_with_worker(config, worker, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let handle: AnyWindowHandle = window.into();
+    let vcx = VisualTestContext::from_window(handle, cx);
+    (slot.unwrap(), handle, vcx)
+}
+
+fn open_window_with_silent_watcher(
+    config: DesktopConfig,
+    worker: Option<CadetWorker>,
+    cx: &mut TestAppContext,
+) -> (Entity<CadetWindow>, AnyWindowHandle, VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = CadetWindow::new_with_silent_watcher(config, worker, window, cx);
             win.set_today_override(Some(today()));
             win
         });
@@ -785,5 +807,964 @@ fn local_db_failing_refused_and_locked_projects_do_not_loop_refreshes(cx: &mut T
         }),
         gen_recovered,
         "recovered local-db must remain quiet after unlock"
+    );
+}
+
+#[gpui::test]
+fn markdown_dropped_event_recovers_edit_create_delete_rename_same_length_without_focus(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let md_dir = root.join("md");
+    let db_path = root.join("db.sqlite");
+    add_project(&home, "md", "MD", BackendKind::Markdown, &md_dir);
+    add_project(&home, "db", "DB", BackendKind::LocalDb, &db_path);
+
+    let external = CadetService::new(home.clone());
+    let first = external
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Initial alpha".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    let second = external
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Second task".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    let first_uid = first.created.uid.clone();
+    let second_uid = second.created.uid.clone();
+
+    let config = DesktopConfig {
+        cadet_home: home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: true,
+        watcher_poll_interval: None,
+    };
+    let (view, _handle, mut vcx) = open_window_with_silent_watcher(config, None, cx);
+    wait_until(&mut vcx, Duration::from_secs(5), "initial load", |vcx| {
+        view.read_with(vcx, |w, _| {
+            w.model().workspace_loaded
+                && w.active_requests() == 0
+                && w.model()
+                    .project_snapshot("md")
+                    .is_some_and(|p| p.tasks.len() == 2)
+                && w.model().project_snapshot("db").is_some()
+        })
+    });
+    view.read_with(&vcx, |w, _| w.flush_watcher());
+
+    let find_md_for_uid = |dir: &Path, uid: &str| -> std::path::PathBuf {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("md")
+                    && std::fs::read_to_string(&p)
+                        .map(|s| s.contains(uid))
+                        .unwrap_or(false)
+                {
+                    return p;
+                }
+            }
+        }
+        panic!("task file for {uid} not found");
+    };
+
+    let first_path = find_md_for_uid(&md_dir, &first_uid);
+    let orig_first = std::fs::read_to_string(&first_path).unwrap();
+    std::fs::write(
+        &first_path,
+        orig_first.replace("Initial alpha", "Recovered alpha"),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "dropped-event edit to appear without focus",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| {
+                            t.summary.uid == first_uid && t.summary.title == "Recovered alpha"
+                        })
+                    })
+            })
+        },
+    );
+
+    #[cfg(unix)]
+    {
+        let text = std::fs::read_to_string(&first_path).unwrap();
+        let same_len = text.replace("Recovered alpha", "SameLen01 alpha");
+        assert_eq!(text.len(), same_len.len());
+        let preserved_mtime = std::fs::metadata(&first_path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&first_path)
+                .unwrap();
+            std::io::Write::write_all(&mut &file, same_len.as_bytes()).unwrap();
+            file.set_modified(preserved_mtime).unwrap();
+        }
+        wait_until_with_clock(
+            &mut vcx,
+            Duration::from_secs(5),
+            MARKDOWN_FALLBACK_INTERVAL,
+            "same-length preserved-mtime edit to appear",
+            |vcx| {
+                view.read_with(vcx, |w, _| {
+                    w.active_requests() == 0
+                        && w.model().project_snapshot("md").is_some_and(|p| {
+                            p.tasks.iter().any(|t| {
+                                t.summary.uid == first_uid && t.summary.title == "SameLen01 alpha"
+                            })
+                        })
+                })
+            },
+        );
+    }
+
+    external
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Dropped create".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "dropped-event created task to appear",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| t.summary.title == "Dropped create")
+                    })
+            })
+        },
+    );
+
+    let second_path = find_md_for_uid(&md_dir, &second_uid);
+    std::fs::create_dir_all(md_dir.join("nested")).unwrap();
+    let renamed_path = md_dir.join("nested/moved-second.md");
+    std::fs::rename(&second_path, &renamed_path).unwrap();
+    let renamed_text = std::fs::read_to_string(&renamed_path).unwrap();
+    std::fs::write(
+        &renamed_path,
+        renamed_text.replace("Second task", "Renamed second task"),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "dropped-event rename to refresh",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| {
+                            t.summary.uid == second_uid && t.summary.title == "Renamed second task"
+                        }) && p.known_paths.contains(&renamed_path)
+                    })
+            })
+        },
+    );
+
+    let moved_dir_path = md_dir.join("moved_dir/moved-second.md");
+    std::fs::rename(md_dir.join("nested"), md_dir.join("moved_dir")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "subfolder rename to update known paths",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| t.summary.uid == second_uid)
+                            && p.known_paths.contains(&moved_dir_path)
+                    })
+            })
+        },
+    );
+
+    let gen_before_fs_del = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::fs::remove_file(&moved_dir_path).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "dropped-event file deletion to register pending deletion",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_gens.get("md").copied().unwrap_or(0) > gen_before_fs_del
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.earliest_pending_since_ms.is_some())
+            })
+        },
+    );
+
+    external.delete_task("md", &first_uid, today()).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "dropped-event CLI deletion to remove task",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| !p.tasks.iter().any(|t| t.summary.uid == first_uid))
+            })
+        },
+    );
+
+    let gen_before_note = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::fs::write(md_dir.join("plain-note.md"), "# Just a note\n\nNo state.\n").unwrap();
+    for _ in 0..3 {
+        vcx.executor().advance_clock(MARKDOWN_FALLBACK_INTERVAL);
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_gens.get("md").copied().unwrap_or(0)
+        }),
+        gen_before_note,
+        "plain non-task note edit must not trigger a fallback refresh"
+    );
+
+    let selected_before = view.read_with(&vcx, |w, _| {
+        w.model().selected_task().map(|t| t.uid.clone())
+    });
+    vcx.simulate_keystrokes("j");
+    vcx.run_until_parked();
+    let selected_after = view.read_with(&vcx, |w, _| {
+        w.model().selected_task().map(|t| t.uid.clone())
+    });
+    assert!(selected_before.is_some());
+    assert!(selected_after.is_some());
+    assert_ne!(selected_before, selected_after);
+
+    external
+        .create_task(
+            "db",
+            CreateDraft {
+                title: "Local DB task alongside fallback".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        "local-db polling to remain active alongside markdown fallback",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("db").is_some_and(|p| {
+                        p.tasks
+                            .iter()
+                            .any(|t| t.summary.title == "Local DB task alongside fallback")
+                    })
+            })
+        },
+    );
+}
+
+#[gpui::test]
+fn markdown_fallback_does_not_loop_on_errors_or_locks_and_recovers_silently(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let md_dir = root.join("md");
+    add_project(&home, "md", "MD", BackendKind::Markdown, &md_dir);
+    let cfg_path = md_dir.join("project.toml");
+    let original_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+
+    std::fs::write(&cfg_path, "[project\nbroken = true\n").unwrap();
+
+    let config = DesktopConfig {
+        cadet_home: home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: true,
+        watcher_poll_interval: None,
+    };
+    let worker = CadetWorker::with_lock_wait_limit(home.clone(), Duration::from_millis(80));
+    let (view, _handle, mut vcx) = open_window_with_silent_watcher(config, Some(worker), cx);
+    vcx.update(|_, cx| {
+        view.update(cx, |w, _| w.set_lock_retry_base(Duration::from_millis(80)));
+    });
+    wait_until(
+        &mut vcx,
+        Duration::from_secs(5),
+        "initial error load",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded
+                    && w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.error.is_some() && !p.lock_busy)
+            })
+        },
+    );
+
+    let gen_broken = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    for _ in 0..5 {
+        vcx.executor().advance_clock(MARKDOWN_FALLBACK_INTERVAL);
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_gens.get("md").copied().unwrap_or(0)
+        }),
+        gen_broken,
+        "broken markdown project must not loop fallback refreshes"
+    );
+
+    std::fs::write(&cfg_path, &original_cfg).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "fixed markdown project to recover silently",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.error.is_none() && !p.lock_busy)
+            })
+        },
+    );
+
+    let pending_note = md_dir.join("pending-note.md");
+    std::fs::write(
+        &pending_note,
+        "---\nstate: todo\ntitle: \"Pending adoption\"\n---\nBody\n",
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "pending-adoption note to be noticed",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.pending_adoption == 1)
+            })
+        },
+    );
+    std::fs::write(&pending_note, "# Demoted to plain note\n").unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "demoted pending-adoption note to clear banner",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.pending_adoption == 0)
+            })
+        },
+    );
+
+    let reg = Registry::load_from(home).unwrap();
+    let lock = reg.lock_tasks(reg.find("md").unwrap(), |_| {}).unwrap();
+    std::fs::write(
+        &cfg_path,
+        original_cfg.replace("name = \"Project md\"", "name = \"Unlocked Name\""),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "locked markdown project to enter lock_busy",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.lock_busy)
+            })
+        },
+    );
+    drop(lock);
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        "unlocked markdown project to recover with updated config",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        !p.lock_busy
+                            && p.error.is_none()
+                            && p.config.as_ref().is_some_and(|c| c.name == "Unlocked Name")
+                    })
+            })
+        },
+    );
+
+    let moved_root = root.join("md-moved");
+    std::fs::rename(&md_dir, &moved_root).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "moved project root to surface error via fallback",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.error.is_some() && !p.lock_busy)
+            })
+        },
+    );
+    let gen_missing = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    for _ in 0..4 {
+        vcx.executor().advance_clock(MARKDOWN_FALLBACK_INTERVAL);
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_gens.get("md").copied().unwrap_or(0)
+        }),
+        gen_missing,
+        "missing project root must not loop fallback refreshes"
+    );
+
+    std::fs::rename(&moved_root, &md_dir).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "restored project root to recover via fallback",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.error.is_none()
+                            && !p.lock_busy
+                            && p.config.as_ref().is_some_and(|c| c.name == "Unlocked Name")
+                    })
+            })
+        },
+    );
+
+    vcx.update(|_, cx| {
+        view.update(cx, |w, _| w.set_lock_retry_base(Duration::from_secs(25)));
+    });
+    let lock_quiet = reg.lock_tasks(reg.find("md").unwrap(), |_| {}).unwrap();
+    std::fs::write(
+        &cfg_path,
+        original_cfg.replace("name = \"Project md\"", "name = \"Locked Quiet\""),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "locked markdown project to enter lock_busy for quiet check",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.lock_busy)
+            })
+        },
+    );
+    let gen_locked = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    vcx.executor().advance_clock(MARKDOWN_FALLBACK_INTERVAL);
+    vcx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_gens.get("md").copied().unwrap_or(0)
+        }),
+        gen_locked,
+        "locked markdown project must not trigger fallback refresh before lock retry"
+    );
+    drop(lock_quiet);
+}
+
+#[gpui::test]
+fn markdown_fallback_refresh_preserves_unsaved_detail_edits(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let md_dir = root.join("md");
+    add_project(&home, "md", "MD", BackendKind::Markdown, &md_dir);
+
+    let external = CadetService::new(home.clone());
+    let open_task = external
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Open task".into(),
+                body: "Original body".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    let sibling = external
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Sibling task".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    let open_uid = open_task.created.uid.clone();
+    let sibling_uid = sibling.created.uid.clone();
+
+    let config = DesktopConfig {
+        cadet_home: home,
+        enable_global_hotkeys: false,
+        enable_watcher: true,
+        watcher_poll_interval: None,
+    };
+    let (view, _handle, mut vcx) = open_window_with_silent_watcher(config, None, cx);
+    wait_until(&mut vcx, Duration::from_secs(5), "initial load", |vcx| {
+        view.read_with(vcx, |w, _| {
+            w.model().workspace_loaded
+                && w.active_requests() == 0
+                && w.model()
+                    .project_snapshot("md")
+                    .is_some_and(|p| p.tasks.len() == 2)
+        })
+    });
+    view.read_with(&vcx, |w, _| w.flush_watcher());
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            w.push_detail(open_task.created.clone(), window, cx);
+        });
+    });
+    wait_until(&mut vcx, Duration::from_secs(5), "detail load", |vcx| {
+        view.read_with(vcx, |w, _| {
+            w.active_requests() == 0
+                && w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == open_uid)
+        })
+    });
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            w.set_detail_body_editing(true, window, cx);
+            let body = w
+                .detail_editor()
+                .expect("detail editor")
+                .body_textarea
+                .clone();
+            body.update(cx, |state, cx| state.focus(window, cx));
+        });
+    });
+    vcx.simulate_keystrokes("secondary-a");
+    vcx.simulate_input("Unsaved local draft text");
+    vcx.run_until_parked();
+    assert!(view.read_with(&vcx, |w, _| {
+        w.detail_editor().is_some_and(|e| e.body_dirty)
+    }));
+
+    let find_md = |uid: &str| {
+        std::fs::read_dir(&md_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("md")
+                    && std::fs::read_to_string(p)
+                        .map(|s| s.contains(uid))
+                        .unwrap_or(false)
+            })
+            .unwrap()
+    };
+
+    let sibling_path = find_md(&sibling_uid);
+    let sibling_text = std::fs::read_to_string(&sibling_path).unwrap();
+    std::fs::write(
+        &sibling_path,
+        sibling_text.replace("Sibling task", "Sibling edited externally"),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "sibling dropped-event edit to refresh while detail is dirty",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| {
+                            t.summary.uid == sibling_uid
+                                && t.summary.title == "Sibling edited externally"
+                        })
+                    })
+            })
+        },
+    );
+    let (body_after_sibling, conflict_after_sibling) = view.read_with(&vcx, |w, cx| {
+        let editor = w.detail_editor().expect("detail editor");
+        (
+            editor.body_textarea.read(cx).value().to_string(),
+            editor.conflict.is_some(),
+        )
+    });
+    assert_eq!(body_after_sibling, "Unsaved local draft text");
+    assert!(!conflict_after_sibling);
+
+    let open_path = find_md(&open_uid);
+    let open_text = std::fs::read_to_string(&open_path).unwrap();
+    std::fs::write(
+        &open_path,
+        open_text.replace("Original body", "External body edit"),
+    )
+    .unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "open task dropped-event edit to surface conflict without dropping draft",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0 && w.detail_editor().is_some_and(|e| e.conflict.is_some())
+            })
+        },
+    );
+    let body_after_conflict = view.read_with(&vcx, |w, cx| {
+        w.detail_editor()
+            .expect("detail editor")
+            .body_textarea
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(body_after_conflict, "Unsaved local draft text");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn markdown_fallback_aligns_with_task_path_filter_symlinks_and_tmp_names(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let md_dir = dir.path().join("md");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    add_project(&home, "md", "MD", BackendKind::Markdown, &md_dir);
+
+    let write_cfg = |exclude: &str| {
+        std::fs::write(
+            md_dir.join("project.toml"),
+            format!(
+                "[project]\nid = \"md\"\nname = \"Project md\"\nprefix = \"MD\"\n\n\
+                 [tasks]\nexclude = {exclude}\n\n\
+                 [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    let write_synthetic_task = |path: &Path, key: &str, title: &str| {
+        let uid = cadet_core::TaskUid::generate().as_str().to_string();
+        std::fs::write(
+            path,
+            format!(
+                "---\nuid: {uid}\nkey: {key}\ntitle: {title}\nstate: todo\ncreated: 2026-08-10T00:00:00Z\nupdated: 2026-08-10T00:00:00Z\n---\nBody\n"
+            ),
+        )
+        .unwrap();
+        uid
+    };
+
+    write_cfg("[\"a.md\", \"z.md\", \"archive/**\"]");
+    let shared_external = outside.join("shared.md");
+    let shared_uid = write_synthetic_task(&shared_external, "MD-1", "Shared symlink task");
+    std::os::unix::fs::symlink(&shared_external, md_dir.join("a.md")).unwrap();
+
+    let config = DesktopConfig {
+        cadet_home: home,
+        enable_global_hotkeys: false,
+        enable_watcher: true,
+        watcher_poll_interval: None,
+    };
+    let (view, _handle, mut vcx) = open_window_with_silent_watcher(config, None, cx);
+    wait_until(&mut vcx, Duration::from_secs(5), "initial load", |vcx| {
+        view.read_with(vcx, |w, _| {
+            w.model().workspace_loaded
+                && w.active_requests() == 0
+                && w.model()
+                    .project_snapshot("md")
+                    .is_some_and(|p| p.tasks.is_empty() && p.error.is_none())
+        })
+    });
+    view.read_with(&vcx, |w, _| w.flush_watcher());
+
+    std::os::unix::fs::symlink(&shared_external, md_dir.join("b.md")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "included symlink b.md to appear despite earlier excluded symlink a.md",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.tasks.iter().any(|t| t.summary.uid == shared_uid))
+            })
+        },
+    );
+
+    let gen_before_rm_b = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::fs::remove_file(md_dir.join("b.md")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "removing included symlink b.md while excluded a.md stays to register pending deletion",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_gens.get("md").copied().unwrap_or(0) > gen_before_rm_b
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.earliest_pending_since_ms.is_some())
+            })
+        },
+    );
+
+    std::fs::remove_file(md_dir.join("a.md")).unwrap();
+    std::os::unix::fs::symlink(&shared_external, md_dir.join("b.md")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "re-adding included symlink b.md to clear pending deletion before adding excluded z.md",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.earliest_pending_since_ms.is_none()
+                            && p.tasks.iter().any(|t| t.summary.uid == shared_uid)
+                    })
+            })
+        },
+    );
+
+    let gen_before_excluded = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::os::unix::fs::symlink(&shared_external, md_dir.join("z.md")).unwrap();
+    std::fs::write(md_dir.join(".hidden.md"), "---\nstate: todo\n---\nHidden\n").unwrap();
+    std::fs::write(md_dir.join(".save.md.tmp"), "---\nstate: todo\n---\nTmp\n").unwrap();
+    std::fs::write(md_dir.join("draft.md.tmp"), "---\nstate: todo\n---\nTmp\n").unwrap();
+    std::fs::write(
+        md_dir.join("draft.md.tmp.1"),
+        "---\nstate: todo\n---\nTmp\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(md_dir.join("archive")).unwrap();
+    let archived_path = md_dir.join("archive/hidden.md");
+    let archived_uid = write_synthetic_task(&archived_path, "MD-2", "Archived task");
+    for _ in 0..3 {
+        vcx.executor().advance_clock(MARKDOWN_FALLBACK_INTERVAL);
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view.read_with(&vcx, |w, _| {
+            w.model().project_gens.get("md").copied().unwrap_or(0)
+        }),
+        gen_before_excluded,
+        "excluded symlink, excluded folder, dotfiles, and temp files must not trigger refreshes"
+    );
+
+    let gen_before_rm_b2 = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::fs::remove_file(md_dir.join("b.md")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "removing included symlink b.md while excluded z.md stays to register pending deletion",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_gens.get("md").copied().unwrap_or(0) > gen_before_rm_b2
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.earliest_pending_since_ms.is_some())
+            })
+        },
+    );
+
+    std::os::unix::fs::symlink(&shared_external, md_dir.join("b.md")).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "restoring b.md to clear pending deletion before filter-crossing move test",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.earliest_pending_since_ms.is_none())
+            })
+        },
+    );
+
+    let tmp_file_uid = write_synthetic_task(&md_dir.join("notes.tmp.md"), "MD-3", "Notes tmp task");
+    std::fs::create_dir_all(md_dir.join("folder.tmp")).unwrap();
+    let tmp_dir_uid = write_synthetic_task(
+        &md_dir.join("folder.tmp/task.md"),
+        "MD-4",
+        "Folder tmp task",
+    );
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "notes.tmp.md and folder.tmp/task.md to be recovered",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| t.summary.uid == tmp_file_uid)
+                            && p.tasks.iter().any(|t| t.summary.uid == tmp_dir_uid)
+                    })
+            })
+        },
+    );
+
+    let active_path = md_dir.join("active-moved.md");
+    std::fs::rename(&archived_path, &active_path).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "filter-crossing move into included path to appear",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.tasks.iter().any(|t| t.summary.uid == archived_uid)
+                            && p.known_paths.contains(&active_path)
+                    })
+            })
+        },
+    );
+
+    let gen_before_move_out = view.read_with(&vcx, |w, _| {
+        w.model().project_gens.get("md").copied().unwrap_or(0)
+    });
+    std::fs::rename(&active_path, &archived_path).unwrap();
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "filter-crossing move back into excluded path to register pending deletion",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_gens.get("md").copied().unwrap_or(0) > gen_before_move_out
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| p.earliest_pending_since_ms.is_some())
+            })
+        },
+    );
+
+    write_cfg("[\"a.md\", \"z.md\"]");
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "project.toml filter update to expose archive/hidden.md and clear pending deletion",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_some_and(|p| {
+                        p.earliest_pending_since_ms.is_none()
+                            && p.tasks.iter().any(|t| t.summary.uid == archived_uid)
+                            && p.known_paths.contains(&archived_path)
+                    })
+            })
+        },
+    );
+
+    write_cfg("[\"a.md\", \"z.md\", \"archive/**\"]");
+    wait_until_with_clock(
+        &mut vcx,
+        Duration::from_secs(5),
+        MARKDOWN_FALLBACK_INTERVAL,
+        "project.toml filter update re-excluding archive/** to drop archive/hidden.md immediately",
+        |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model()
+                        .project_snapshot("md")
+                        .is_some_and(|p| !p.tasks.iter().any(|t| t.summary.uid == archived_uid))
+            })
+        },
     );
 }
