@@ -234,17 +234,24 @@ pub fn accessible_disclosure_with_focus(
         .aria_expanded(expanded)
 }
 
+pub fn wrap_tab_traversable_textarea(
+    id: impl Into<ElementId>,
+    textarea: Textarea,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .key_context(TAB_TEXTAREA_CONTEXT)
+        .w_full()
+        .child(textarea)
+}
+
 pub fn tab_traversable_textarea(
     id: impl Into<ElementId>,
     textarea: Textarea,
     cx: &mut App,
 ) -> Stateful<Div> {
     init_tab_textarea_keybindings(cx);
-    div()
-        .id(id)
-        .key_context(TAB_TEXTAREA_CONTEXT)
-        .w_full()
-        .child(textarea)
+    wrap_tab_traversable_textarea(id, textarea)
 }
 
 pub fn live_status(id: impl Into<ElementId>, text: impl Into<SharedString>) -> LiveRegion {

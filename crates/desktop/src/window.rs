@@ -49,8 +49,8 @@ use crate::state::{AppModel, NavTarget, Route, SmartView, allowed_transitions};
 use crate::task_sync::{RetryTargets, TaskSync};
 use crate::theme::{CadetPalette, apply_theme};
 use crate::views::a11y::{
-    CADET_CONTROL_CONTEXT, accessible_button, accessible_disclosure, is_cadet_control_context,
-    live_alert, live_status,
+    CADET_CONTROL_CONTEXT, accessible_button, accessible_disclosure, init_tab_textarea_keybindings,
+    is_cadet_control_context, live_alert, live_status,
 };
 use crate::views::create::{
     CreateContext, CreateProjectOption, QuickCreateView, open_quick_create_modal,
@@ -934,6 +934,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        init_tab_textarea_keybindings(cx);
         let (prefs, prefs_notice) = DesktopPrefs::load_from(&config.cadet_home);
         let palette = apply_theme(prefs.theme_mode, window.appearance(), cx);
         let mut model = AppModel::new(config.cadet_home.clone(), prefs.theme_mode);
@@ -1867,7 +1868,9 @@ impl CadetWindow {
             Some(CustomFieldEditor::Bool { value: Some(cur), .. }) if *cur == value
         );
         if disk_matches && cur_matches {
-            self.focus_handle.focus(window, cx);
+            if !window.last_input_was_keyboard() {
+                self.focus_handle.focus(window, cx);
+            }
             return;
         }
         if let Some(CustomFieldEditor::Bool {
@@ -1882,7 +1885,9 @@ impl CadetWindow {
             *error = None;
         }
         if disk_matches {
-            self.focus_handle.focus(window, cx);
+            if !window.last_input_was_keyboard() {
+                self.focus_handle.focus(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -1894,7 +1899,9 @@ impl CadetWindow {
         let mut pending = PendingDetailSave::default();
         pending.bool_values.insert(name.to_string(), Some(value));
         self.send_detail_update(changes, pending, expected_revision, cx);
-        self.focus_handle.focus(window, cx);
+        if !window.last_input_was_keyboard() {
+            self.focus_handle.focus(window, cx);
+        }
     }
 
     pub fn open_detail_enum_picker(
@@ -2252,7 +2259,12 @@ impl CadetWindow {
         self.focus_handle.focus(window, cx);
     }
 
-    pub(crate) fn retry_detail_conflict_load(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn retry_detail_conflict_load(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_control = is_cadet_control_context(window);
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
@@ -2296,6 +2308,16 @@ impl CadetWindow {
             }
         } else {
             self.refresh_active_detail(false, cx);
+        }
+        if was_control
+            && !window.has_active_dialog(cx)
+            && self
+                .detail_editor
+                .as_ref()
+                .is_some_and(|editor| editor.conflict_load_error.is_none())
+        {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
         }
         cx.notify();
     }
@@ -2352,7 +2374,10 @@ impl CadetWindow {
             self.detail_force_reload = None;
             self.bump_detail_min_gen(generation);
             self.model.apply_detail(generation, detail);
-            self.focus_handle.focus(window, cx);
+            if !window.has_active_dialog(cx) {
+                self.focus_handle.focus(window, cx);
+                self.remember_root_focus();
+            }
             cx.notify();
         } else {
             self.refresh_active_detail(true, cx);
@@ -2419,7 +2444,10 @@ impl CadetWindow {
             return;
         }
         self.send_detail_update(changes, pending, expected_revision, cx);
-        self.focus_handle.focus(window, cx);
+        if !window.has_active_dialog(cx) {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
+        }
     }
 
     fn send_detail_update(
@@ -6996,6 +7024,7 @@ impl CadetWindow {
             blocked: self.render_edit_block(&task_ref.project_id, &weak),
             palette: &self.palette,
             pane_size: self.main_pane_size(window),
+            shortcuts: &self.shortcuts,
             weak,
             cx,
         })

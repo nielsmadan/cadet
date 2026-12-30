@@ -431,15 +431,35 @@ fn tab_reaches_sub_task_creation_on_an_empty_page(cx: &mut TestAppContext) {
     let count = Box::leak(format!("sub-task-count-{}", parent.uid).into_boxed_str());
     assert!(desk.cx.debug_bounds(count).is_none());
     desk.open_task(&parent);
+    desk.cx.simulate_accessibility_activation();
     desk.cx.update(|window, cx| {
         window.refresh();
         let _ = window.draw(cx);
     });
-    desk.keys("shift-tab");
-    desk.cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
+    let mut reached = false;
+    for _ in 0..80 {
+        desk.keys("tab");
+        desk.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let raw = desk
+            .cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("accessibility tree active");
+        let tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let focused_id = tree
+            .get("gpui_focus")
+            .and_then(|k| k.as_str())
+            .and_then(|k| tree.get("nodes").and_then(|n| n.get(k)))
+            .and_then(|n| n.get("element_id"))
+            .and_then(|id| id.as_str());
+        if focused_id == Some("Name(\"detail-add-sub-task\")") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach detail-add-sub-task on empty page");
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
     desk.cx.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),

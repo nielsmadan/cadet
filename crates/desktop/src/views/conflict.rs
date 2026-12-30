@@ -10,7 +10,10 @@ use gpui::{
 use gpui_component::{h_flex, v_flex};
 
 use crate::theme::CadetPalette;
-use crate::views::glyphs::{clickable, svg_icon};
+use crate::views::a11y::{
+    accessible_button, accessible_heading, accessible_label_node, live_alert, live_status,
+};
+use crate::views::glyphs::svg_icon;
 use crate::window::CadetWindow;
 
 const STACK_BREAKPOINT_PX: f32 = 600.0;
@@ -110,6 +113,7 @@ impl OtherSource {
 
 pub struct ConflictComparisonProps<'a> {
     pub scope: String,
+    pub heading_level: usize,
     pub mine_label: &'static str,
     pub other_source: OtherSource,
     pub fields: Vec<ComparisonField>,
@@ -569,6 +573,7 @@ fn coalesce_ranges(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
     let ConflictComparisonProps {
         scope,
+        heading_level,
         mine_label,
         other_source,
         fields,
@@ -620,7 +625,13 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
             .bg(palette.surface_elevated)
             .border_b_1()
             .border_color(palette.border_subtle)
-            .child(side_heading(mine_label, palette.accent, palette))
+            .child(side_heading(
+                format!("{scope}-heading-mine"),
+                heading_level,
+                mine_label,
+                palette.accent,
+                palette,
+            ))
             .child(copy_mine_btn)
             .into_any_element()
     } else if stacked {
@@ -642,8 +653,20 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.))
-                    .child(side_heading(mine_label, palette.accent, palette))
-                    .child(side_heading(other_label, palette.warning, palette)),
+                    .child(side_heading(
+                        format!("{scope}-heading-mine"),
+                        heading_level,
+                        mine_label,
+                        palette.accent,
+                        palette,
+                    ))
+                    .child(side_heading(
+                        format!("{scope}-heading-other"),
+                        heading_level,
+                        other_label,
+                        palette.warning,
+                        palette,
+                    )),
             )
             .child(
                 h_flex()
@@ -672,7 +695,13 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
                     .gap(px(6.))
                     .px(px(10.))
                     .py(px(6.))
-                    .child(side_heading(mine_label, palette.accent, palette))
+                    .child(side_heading(
+                        format!("{scope}-heading-mine"),
+                        heading_level,
+                        mine_label,
+                        palette.accent,
+                        palette,
+                    ))
                     .child(copy_mine_btn),
             )
             .child(
@@ -687,7 +716,13 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
                     .py(px(6.))
                     .border_l_1()
                     .border_color(palette.border_subtle)
-                    .child(side_heading(other_label, palette.warning, palette))
+                    .child(side_heading(
+                        format!("{scope}-heading-other"),
+                        heading_level,
+                        other_label,
+                        palette.warning,
+                        palette,
+                    ))
                     .child(copy_other_btn),
             )
             .into_any_element()
@@ -703,10 +738,11 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
 
     let body = match other_version {
         OtherVersion::Available => {
-            render_available_body(&fields, mine_label, other_label, stacked, palette)
+            render_available_body(&scope, &fields, mine_label, other_label, stacked, palette)
         }
         OtherVersion::Loading(message) | OtherVersion::Missing(message) => {
             render_unavailable_other_body(
+                &scope,
                 &fields,
                 mine_label,
                 other_label,
@@ -717,6 +753,7 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
             )
         }
         OtherVersion::Error(message) => render_unavailable_other_body(
+            &scope,
             &fields,
             mine_label,
             other_label,
@@ -725,7 +762,7 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
             stacked,
             palette,
         ),
-        OtherVersion::NotApplicable => render_single_body(&fields, palette),
+        OtherVersion::NotApplicable => render_single_body(&scope, &fields, mine_label, palette),
     };
 
     let comparison_id = format!("{scope}-comparison");
@@ -733,6 +770,8 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
     v_flex()
         .id(comparison_id.clone())
         .debug_selector(move || comparison_id)
+        .role(Role::Region)
+        .aria_label("Version comparison")
         .w_full()
         .min_w_0()
         .rounded(px(6.))
@@ -760,17 +799,22 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
         .into_any_element()
 }
 
-fn side_heading(label: &'static str, dot_color: Hsla, palette: &CadetPalette) -> AnyElement {
+fn side_heading(
+    id: String,
+    heading_level: usize,
+    label: &'static str,
+    dot_color: Hsla,
+    palette: &CadetPalette,
+) -> AnyElement {
     h_flex()
         .items_center()
         .gap(px(5.))
         .child(div().size(px(7.)).rounded(px(4.)).bg(dot_color))
         .child(
-            div()
+            accessible_heading(id, heading_level, label)
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child(label),
+                .text_color(palette.text_primary),
         )
         .into_any_element()
 }
@@ -785,45 +829,51 @@ fn copy_button(
     weak: WeakEntity<CadetWindow>,
 ) -> AnyElement {
     let enabled = text.is_some();
-    let accent = palette.accent;
     let selector = id.clone();
-    let button = h_flex()
-        .id(id)
-        .debug_selector(move || selector)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .flex_shrink_0()
-        .h(px(22.))
-        .px(px(7.))
-        .gap(px(4.))
-        .items_center()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.text_primary)
-        .when(enabled, |el| {
-            el.focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.border_color(accent))
-        });
+    let hover = palette.surface_hover;
+    accessible_button(
+        h_flex().id(id),
+        aria_label,
+        enabled,
+        palette,
+        move |_, cx| {
+            if let Some(payload) = text.as_ref() {
+                cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                let _ = weak.update(cx, |view, cx| view.show_notice(notice, false, cx));
+            }
+        },
+    )
+    .debug_selector(move || selector)
+    .flex_shrink_0()
+    .h(px(22.))
+    .px(px(7.))
+    .gap(px(4.))
+    .items_center()
+    .rounded(px(5.))
+    .border_1()
+    .border_color(palette.border)
+    .bg(palette.surface)
+    .text_size(px(11.))
+    .font_weight(FontWeight::MEDIUM)
+    .text_color(palette.text_primary)
+    .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+    .when(!enabled, |el| el.opacity(0.45))
+    .child(svg_icon("icons/copy.svg", 11., palette.text_muted))
+    .child(label)
+    .into_any_element()
+}
 
-    let button = clickable(button, enabled, palette.surface_hover, move |_, cx| {
-        if let Some(payload) = text.as_ref() {
-            cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
-            let _ = weak.update(cx, |view, cx| view.show_notice(notice, false, cx));
-        }
-    });
-
-    button
-        .child(svg_icon("icons/copy.svg", 11., palette.text_muted))
-        .child(label)
-        .into_any_element()
+fn cell_aria_label(side: &str, field: &str, content: &FieldContent) -> String {
+    let summary = match content {
+        FieldContent::Empty => "Empty",
+        FieldContent::Deleted => "Delete task",
+        FieldContent::Text(text) => text.as_str(),
+    };
+    format!("{side}, {field}: {summary}")
 }
 
 fn render_available_body(
+    scope: &str,
     fields: &[ComparisonField],
     mine_label: &'static str,
     other_label: &'static str,
@@ -831,13 +881,15 @@ fn render_available_body(
     palette: &CadetPalette,
 ) -> AnyElement {
     if fields.is_empty() {
-        return div()
-            .px(px(10.))
-            .py(px(8.))
-            .text_size(px(12.))
-            .text_color(palette.text_muted)
-            .child("Both versions have the same text.")
-            .into_any_element();
+        return accessible_label_node(
+            format!("{scope}-same-text"),
+            "Both versions have the same text.",
+        )
+        .px(px(10.))
+        .py(px(8.))
+        .text_size(px(12.))
+        .text_color(palette.text_muted)
+        .into_any_element();
     }
 
     v_flex()
@@ -866,6 +918,10 @@ fn render_available_body(
                     render_special_content(other, palette),
                 ),
             };
+            let mine_aria = cell_aria_label(mine_label, &field.label, &field.mine);
+            let other_aria = cell_aria_label(other_label, &field.label, other);
+            let mine_cell_id = format!("{scope}-field-{index}-mine");
+            let other_cell_id = format!("{scope}-field-{index}-other");
 
             let pair = if stacked {
                 v_flex()
@@ -873,6 +929,9 @@ fn render_available_body(
                     .min_w_0()
                     .child(
                         v_flex()
+                            .id(mine_cell_id)
+                            .role(Role::Label)
+                            .aria_value(mine_aria)
                             .w_full()
                             .min_w_0()
                             .gap(px(3.))
@@ -883,6 +942,9 @@ fn render_available_body(
                     )
                     .child(
                         v_flex()
+                            .id(other_cell_id)
+                            .role(Role::Label)
+                            .aria_value(other_aria)
                             .w_full()
                             .min_w_0()
                             .gap(px(3.))
@@ -901,6 +963,9 @@ fn render_available_body(
                     .items_start()
                     .child(
                         div()
+                            .id(mine_cell_id)
+                            .role(Role::Label)
+                            .aria_value(mine_aria)
                             .flex_1()
                             .min_w_0()
                             .px(px(10.))
@@ -909,6 +974,9 @@ fn render_available_body(
                     )
                     .child(
                         div()
+                            .id(other_cell_id)
+                            .role(Role::Label)
+                            .aria_value(other_aria)
                             .flex_1()
                             .min_w_0()
                             .px(px(10.))
@@ -926,13 +994,19 @@ fn render_available_body(
                 .when(index > 0, |row| {
                     row.border_t_1().border_color(palette.border_subtle)
                 })
-                .child(field_label_bar(&field.label, palette))
+                .child(field_label_bar(
+                    format!("{scope}-field-{index}-label"),
+                    &field.label,
+                    palette,
+                ))
                 .child(pair)
         }))
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_unavailable_other_body(
+    scope: &str,
     fields: &[ComparisonField],
     mine_label: &'static str,
     other_label: &'static str,
@@ -945,15 +1019,23 @@ fn render_unavailable_other_body(
         .w_full()
         .min_w_0()
         .children(fields.iter().enumerate().map(|(index, field)| {
+            let mine_aria = cell_aria_label(mine_label, &field.label, &field.mine);
             v_flex()
                 .w_full()
                 .min_w_0()
                 .when(index > 0, |row| {
                     row.border_t_1().border_color(palette.border_subtle)
                 })
-                .child(field_label_bar(&field.label, palette))
+                .child(field_label_bar(
+                    format!("{scope}-field-{index}-label"),
+                    &field.label,
+                    palette,
+                ))
                 .child(
                     div()
+                        .id(format!("{scope}-field-{index}-mine"))
+                        .role(Role::Label)
+                        .aria_value(mine_aria)
                         .px(px(10.))
                         .py(px(6.))
                         .child(render_plain_content(&field.mine, palette)),
@@ -961,12 +1043,11 @@ fn render_unavailable_other_body(
         }))
         .when(fields.is_empty(), |col| {
             col.child(
-                div()
+                accessible_label_node(format!("{scope}-no-local-edits"), "No local edits to show.")
                     .px(px(10.))
                     .py(px(8.))
                     .text_size(px(12.))
-                    .text_color(palette.text_muted)
-                    .child("No local edits to show."),
+                    .text_color(palette.text_muted),
             )
         });
 
@@ -975,13 +1056,17 @@ fn render_unavailable_other_body(
     } else {
         palette.text_muted
     };
-    let other_section = div()
-        .px(px(10.))
-        .py(px(8.))
-        .text_size(px(12.))
-        .whitespace_normal()
-        .text_color(status_color)
-        .child(message.to_owned());
+    let other_status_id = format!("{scope}-other-status");
+    let other_section = if is_error {
+        live_alert(other_status_id, message.to_owned())
+    } else {
+        live_status(other_status_id, message.to_owned())
+    }
+    .px(px(10.))
+    .py(px(8.))
+    .text_size(px(12.))
+    .whitespace_normal()
+    .text_color(status_color);
 
     if stacked {
         v_flex()
@@ -1030,29 +1115,41 @@ fn render_unavailable_other_body(
     }
 }
 
-fn render_single_body(fields: &[ComparisonField], palette: &CadetPalette) -> AnyElement {
+fn render_single_body(
+    scope: &str,
+    fields: &[ComparisonField],
+    mine_label: &'static str,
+    palette: &CadetPalette,
+) -> AnyElement {
     if fields.is_empty() {
-        return div()
+        return accessible_label_node(format!("{scope}-no-saved-text"), "No saved text.")
             .px(px(10.))
             .py(px(8.))
             .text_size(px(12.))
             .text_color(palette.text_muted)
-            .child("No saved text.")
             .into_any_element();
     }
     v_flex()
         .w_full()
         .min_w_0()
         .children(fields.iter().enumerate().map(|(index, field)| {
+            let mine_aria = cell_aria_label(mine_label, &field.label, &field.mine);
             v_flex()
                 .w_full()
                 .min_w_0()
                 .when(index > 0, |row| {
                     row.border_t_1().border_color(palette.border_subtle)
                 })
-                .child(field_label_bar(&field.label, palette))
+                .child(field_label_bar(
+                    format!("{scope}-field-{index}-label"),
+                    &field.label,
+                    palette,
+                ))
                 .child(
                     div()
+                        .id(format!("{scope}-field-{index}-mine"))
+                        .role(Role::Label)
+                        .aria_value(mine_aria)
                         .px(px(10.))
                         .py(px(6.))
                         .child(render_plain_content(&field.mine, palette)),
@@ -1061,8 +1158,8 @@ fn render_single_body(fields: &[ComparisonField], palette: &CadetPalette) -> Any
         .into_any_element()
 }
 
-fn field_label_bar(label: &str, palette: &CadetPalette) -> AnyElement {
-    div()
+fn field_label_bar(id: String, label: &str, palette: &CadetPalette) -> AnyElement {
+    accessible_label_node(id, label.to_owned())
         .w_full()
         .px(px(10.))
         .py(px(3.))
@@ -1070,7 +1167,6 @@ fn field_label_bar(label: &str, palette: &CadetPalette) -> AnyElement {
         .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_muted)
-        .child(label.to_owned())
         .into_any_element()
 }
 
@@ -1291,5 +1387,24 @@ mod tests {
                 .iter()
                 .all(|line| line.changed && line.highlights.is_empty())
         );
+    }
+
+    #[test]
+    fn cell_aria_label_preserves_full_differing_suffix_beyond_500_chars() {
+        let prefix = "Shared context line for long conflict comparison.\n".repeat(12);
+        assert!(prefix.len() > 500);
+        let mine = format!("{prefix}Final differing line alpha");
+        let other = format!("{prefix}Final differing line beta");
+        let (mine_lines, other_lines) = diff_field_texts(&mine, &other);
+        assert!(!mine_lines.last().unwrap().highlights.is_empty());
+        assert!(!other_lines.last().unwrap().highlights.is_empty());
+
+        let mine_aria = cell_aria_label("Yours", "Description", &FieldContent::from_text(&mine));
+        let other_aria =
+            cell_aria_label("On disk", "Description", &FieldContent::from_text(&other));
+        assert_eq!(mine_aria, format!("Yours, Description: {mine}"));
+        assert_eq!(other_aria, format!("On disk, Description: {other}"));
+        assert!(mine_aria.ends_with("Final differing line alpha"));
+        assert!(other_aria.ends_with("Final differing line beta"));
     }
 }
