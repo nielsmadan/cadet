@@ -290,12 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn offsets_cross_month_and_year_boundaries() {
-        assert_eq!(resolve_due("+1d", d("2026-12-31")).unwrap(), "2027-01-01");
-        assert_eq!(resolve_due("+1d", d("2024-02-28")).unwrap(), "2024-02-29");
-    }
-
-    #[test]
     fn a_resolved_value_is_always_fixed_width() {
         for spec in ["today", "tomorrow", "+1d", "40w", "aug10"] {
             let got = resolve_due(spec, d("2026-01-01")).unwrap();

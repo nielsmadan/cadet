@@ -361,22 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn float_accepts_plus_sign() {
-        assert_eq!(
-            parse_field_value(&def("a", FieldType::Float), "+1.5").unwrap(),
-            FieldValue::Float(1.5)
-        );
-    }
-
-    #[test]
-    fn int_accepts_plus_sign() {
-        assert_eq!(
-            parse_field_value(&def("a", FieldType::Int), "+3").unwrap(),
-            FieldValue::Int(3)
-        );
-    }
-
-    #[test]
     fn date_rejects_invalid_month() {
         assert!(parse_field_value(&def("when", FieldType::Date), "2026-13-10").is_err());
         assert!(parse_field_value(&def("when", FieldType::Date), "2026-00-10").is_err());

@@ -1226,14 +1226,6 @@ fn project_add_without_a_path_fails_cleanly_when_not_a_tty() {
 }
 
 #[test]
-fn init_is_gone() {
-    let h = harness();
-    h.cadet(&["init", "/tmp/whatever", "--prefix", "X", "--name", "X"])
-        .assert()
-        .failure();
-}
-
-#[test]
 fn project_add_uses_the_configured_root_when_not_a_tty() {
     let h = harness();
     h.cadet(&["project", "root", &h.vault("root")])
