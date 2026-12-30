@@ -455,14 +455,29 @@ impl App {
             // Resolutions are discarded here on purpose: this path never
             // writes to a user file. It only has to leave the cache
             // consistent with what reconcile will settle on.
-            let shown = self.free_shown_keys(&tasks, &cfg.prefix)?;
-            let resolved = self.resolve_duplicates(&mut tasks, &cfg.prefix, &shown)?;
-            self.keep_shown_keys(&resolved, &[], snapshot.complete)?;
             let observed: BTreeSet<&str> = snapshot
                 .observed
                 .iter()
                 .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
                 .collect();
+            let excluded_uids: BTreeSet<TaskUid> = snapshot
+                .path_filter
+                .as_ref()
+                .map(|filter| -> Result<BTreeSet<TaskUid>, AppError> {
+                    Ok(self
+                        .index
+                        .view(&self.project)?
+                        .entries
+                        .into_iter()
+                        .filter(|e| !observed.contains(e.uid.as_str()) && !filter.matches(&e.path))
+                        .map(|e| e.uid)
+                        .collect())
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let shown = self.free_shown_keys(&tasks, &cfg.prefix)?;
+            let resolved = self.resolve_duplicates(&mut tasks, &cfg.prefix, &shown)?;
+            self.keep_shown_keys(&resolved, &[], snapshot.complete, &excluded_uids)?;
             let previously_cached = self.index.list_cached_entries(&self.project)?;
             // Queued, not dropped: a rejected pre-command reconcile returns
             // before it assembles anything, so this is the only pass that
@@ -474,6 +489,7 @@ impl App {
                 snapshot.complete,
                 tasks,
                 &observed,
+                &excluded_uids,
                 previously_cached.iter().map(|entry| &entry.task),
             )?;
             for notice in hidden {
@@ -1702,6 +1718,19 @@ impl App {
         let mut rows =
             self.index
                 .list_tasks(&self.project, include_terminal, &cfg.workflow.terminal)?;
+        if self.backend.supports_raw_markdown() {
+            let path_filter = cfg.task_path_filter()?;
+            if !path_filter.is_unfiltered() {
+                let paths: std::collections::HashMap<String, String> = self
+                    .index
+                    .view(&self.project)?
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.uid.as_str().to_owned(), e.path))
+                    .collect();
+                rows.retain(|s| paths.get(&s.uid).is_none_or(|p| path_filter.matches(p)));
+            }
+        }
         if !filter.is_empty() {
             rows.retain(|s| {
                 filter.matches(&FilterTarget {
@@ -1779,6 +1808,15 @@ impl App {
             None
         };
         if needs_lock {
+            let filter = self.backend.load_project()?.task_path_filter()?;
+            let excluded: Vec<String> = undo
+                .paths()
+                .filter(|path| !filter.matches(path))
+                .map(str::to_owned)
+                .collect();
+            if !excluded.is_empty() {
+                return Err(GitError::ExcludedByFilter(excluded).into());
+            }
             self.check_undo_hierarchy(&undo)?;
         }
         let change = described(&undo, &self.waiting_keys()?);
@@ -1855,12 +1893,13 @@ impl App {
             }
             .into());
         };
-        let undo = git.plan_undo(force)?;
+        let cfg = self.backend.load_project()?;
+        let filter = cfg.task_path_filter()?;
+        let undo = git.plan_undo_filtered(force, Some(&filter))?;
         if check_hierarchy {
             self.check_undo_hierarchy(&undo)?;
         }
         if !force {
-            let cfg = self.backend.load_project()?;
             check_restored_states(&undo, &cfg.workflow.states)?;
             check_restored_priorities(&undo, &cfg.priorities)?;
         }

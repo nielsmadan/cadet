@@ -26,9 +26,18 @@ with a block value. A nested `state:` under another key does not make a note a t
 file is an ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption
 candidate ([reconcile.md](reconcile.md#identity-resolution)).
 
-`project.toml` accepts `[tasks] match`, `include` and `exclude`, but the scan does not consult
-them: every `.md` file with `state` in its frontmatter counts
-([limitations.md](limitations.md#markdown-scaling-and-recovery)).
+`project.toml` accepts optional `[tasks]` `include` and `exclude` glob lists relative to the
+project folder (`TaskPathFilter` in `crates/core/src/pathfilter.rs`). Omitting `include` (or
+leaving it empty) matches all `.md` files; exclusions always take precedence over inclusions.
+Filtered files are skipped during discovery, stay byte-identical on disk, are never adopted or
+treated as deletions, and reappear with their original `uid` and `key` when the filter is removed.
+Symbolic links whose real target lies inside the project folder must satisfy the filter at both
+the visible link path and the in-root target path, while links to files or folders outside the
+project folder are matched by their visible path. Excluded subdirectories are pruned before
+reading so unreadable directories, placeholders, or broken links inside them do not fail or taint
+scans. Local and remote undo refuse operations that would modify or remove an excluded file while
+preserving history. The legacy `[tasks] match` key is accepted and ignored for compatibility with
+existing configurations.
 
 Links to files and folders are followed, also to places outside the project folder. Each real file
 and folder is visited once, so a link to a task that is already in the project adds nothing, and a
@@ -91,7 +100,8 @@ The body is everything after the closing fence, kept verbatim.
   nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`, then
   `<slug>-<KEY>-2.md` and so on. The file system creates the file only if the name is free, so an
   existing file is never replaced, whether it is a task or a note, differs only in case, or
-  appeared a moment before.
+  appeared a moment before. If `[tasks]` `include`/`exclude` filters out that filename, creation is
+  refused without writing a file.
 - A file is never renamed after it is created, even when its title changes, so links to it keep
   working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
 - Adoption adds only `uid`, `key`, `created` (an existing value is kept), `updated`, and (for a copy) `possible_duplicate_of` in one atomic write.

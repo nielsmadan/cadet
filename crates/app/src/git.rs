@@ -1,6 +1,6 @@
 use crate::folder::{Content, Folder, Found, Kind};
 use crate::pending::{Mark, Pending, PendingFile};
-use cadet_core::TaskUid;
+use cadet_core::{TaskPathFilter, TaskUid};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write;
@@ -71,6 +71,13 @@ pub enum GitError {
     },
     #[error("{detail}")]
     TransferCannotUndo { detail: String },
+    #[error(
+        "{} {} excluded by `[tasks]` filters in `project.toml`, so undoing this change would \
+         modify or remove an excluded file — nothing was changed",
+        .0.join(", "),
+        if .0.len() == 1 { "is" } else { "are" }
+    )]
+    ExcludedByFilter(Vec<String>),
 }
 
 fn were(paths: &[String]) -> String {
@@ -256,6 +263,10 @@ impl Undo {
             let now = self.current.get(path);
             (bytes_of(Some(next)), bytes_of(now))
         })
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.restore.keys().map(String::as_str)
     }
 }
 
@@ -1272,6 +1283,14 @@ impl GitNet {
     /// a task file. `force` accepts a change that was not recorded and files that were edited
     /// since; those edits are committed first and stay reachable in the reflog.
     pub fn plan_undo(&self, force: bool) -> Result<Undo, GitError> {
+        self.plan_undo_filtered(force, None)
+    }
+
+    pub(crate) fn plan_undo_filtered(
+        &self,
+        force: bool,
+        filter: Option<&TaskPathFilter>,
+    ) -> Result<Undo, GitError> {
         self.ensure_init()?;
         let folder = self.open_folder()?;
         let mut pending = self.left_behind();
@@ -1322,6 +1341,16 @@ impl GitNet {
             }
             changes.push(older.what);
             to = older.parent.ok_or(GitError::StartsHistory)?;
+        }
+        if let Some(filter) = filter {
+            let excluded: Vec<String> = before
+                .keys()
+                .filter(|path| !filter.matches(path))
+                .cloned()
+                .collect();
+            if !excluded.is_empty() {
+                return Err(GitError::ExcludedByFilter(excluded));
+            }
         }
         check_undo(&folder, &before, &self.files_at(&head, &before)?)?;
 

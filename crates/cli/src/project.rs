@@ -1,10 +1,11 @@
 use crate::TEMPLATE;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
-use cadet_backend_markdown::markdown_files_under;
+use cadet_backend_markdown::{markdown_files_under, markdown_files_under_filtered};
 use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
 use cadet_core::{
-    BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey, Workflow,
+    BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey, TaskPathFilter,
+    Workflow,
 };
 use cadet_registry::{BackendKind, CadetSource, FilterDecision, Place, Project, Registry};
 use cadet_remote_protocol::{validate_new_project_id, validate_project_id};
@@ -304,8 +305,13 @@ fn count_markdown(root: &Path, limit: Option<usize>) -> Result<usize, String> {
 
 /// Walks `root` to completion for its errors alone — a directory the scan
 /// cannot read is the whole point here, not the count it returns.
-fn ensure_scannable(root: &Path) -> Result<(), String> {
-    count_markdown(root, None).map(|_| ())
+fn ensure_scannable(root: &Path, filter: &TaskPathFilter) -> Result<(), String> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    markdown_files_under_filtered(root, filter, None)
+        .map(|_| ())
+        .map_err(|e| unscannable(root, e))
 }
 
 fn unscannable(root: &Path, e: BackendError) -> String {
@@ -2323,7 +2329,13 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // of notes.
     if backend == BackendKind::Markdown {
         if is_readd {
-            ensure_scannable(store)?;
+            let filter = existing
+                .as_ref()
+                .map(ProjectConfig::task_path_filter)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            ensure_scannable(store, &filter)?;
         } else {
             let found = count_markdown(store, Some(MANY_NOTES))?;
             if found > MANY_NOTES {
@@ -2344,7 +2356,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                         root.display()
                     ));
                 }
-                ensure_scannable(store)?;
+                ensure_scannable(store, &TaskPathFilter::default())?;
             }
             // At or under the limit the wire never tripped — see `markdown_files_under`.
         }

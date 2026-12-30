@@ -9,21 +9,20 @@ use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed,
-    ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
-    TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date,
-    coerce_scalar_field, revision,
+    ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskPathFilter,
+    TaskText, TaskUid, TextMerge, TransferExtra, TransferRecord, TransferRecords,
+    canonical_due_date, coerce_scalar_field, revision,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 #[cfg(test)]
 type ReplaceHook = Box<dyn FnMut(&Path, &Path) + Send>;
 
 pub struct MarkdownBackend {
     root: PathBuf,
-    config: OnceLock<ProjectConfig>,
     path_cache: Mutex<HashMap<TaskUid, PathBuf>>,
     #[cfg(test)]
     before_replace: Mutex<Option<ReplaceHook>>,
@@ -47,17 +46,58 @@ pub fn markdown_files_under(
     root: &Path,
     stop_after: Option<usize>,
 ) -> Result<Vec<PathBuf>, BackendError> {
+    markdown_files_under_filtered(root, &TaskPathFilter::default(), stop_after)
+}
+
+fn relative_slash(base: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    if cfg!(windows) {
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    } else {
+        Some(rel.to_string_lossy().into_owned())
+    }
+}
+
+fn has_symlink_component(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn markdown_files_under_filtered(
+    root: &Path,
+    filter: &TaskPathFilter,
+    stop_after: Option<usize>,
+) -> Result<Vec<PathBuf>, BackendError> {
     let unreadable = |path: &Path, e: std::io::Error| {
         BackendError::Io(format!("`{}` could not be read: {e}", path.display()))
     };
     let is_markdown = |path: &Path| path.extension().is_some_and(|e| e == "md");
+    let rel_of = |path: &Path| {
+        relative_slash(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned())
+    };
+    let unfiltered = filter.is_unfiltered();
     let mut out = Vec::new();
     let mut links = BTreeSet::new();
     let mut seen = HashSet::new();
     let real_root = std::fs::canonicalize(root).map_err(|e| unreadable(root, e))?;
-    let mut stack = vec![(root.to_path_buf(), real_root)];
+    let in_root_file_allowed = |real: &Path| {
+        unfiltered
+            || relative_slash(&real_root, real).is_none_or(|real_rel| filter.matches(&real_rel))
+    };
+    let in_root_dir_allowed = |real: &Path| {
+        unfiltered
+            || relative_slash(&real_root, real)
+                .is_none_or(|real_rel| real_rel.is_empty() || filter.may_descend_dir(&real_rel))
+    };
+    let mut stack = vec![(root.to_path_buf(), real_root.clone(), false)];
     loop {
-        while let Some((dir, real_dir)) = stack.pop() {
+        while let Some((dir, real_dir, via_symlink)) = stack.pop() {
             if !seen.insert(real_dir.clone()) {
                 continue;
             }
@@ -67,18 +107,27 @@ pub fn markdown_files_under(
                     continue;
                 }
                 let path = entry.path();
+                let rel = rel_of(&path);
                 let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
                 if kind.is_symlink() {
-                    links.insert(path);
+                    if filter.matches(&rel) || filter.may_descend_dir(&rel) {
+                        links.insert(path);
+                    }
                 } else if kind.is_dir() {
-                    stack.push((path, real_dir.join(entry.file_name())));
-                } else if kind.is_file()
-                    && is_markdown(&path)
-                    && seen.insert(real_dir.join(entry.file_name()))
-                {
-                    out.push(path);
-                    if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
-                        return Ok(out);
+                    let real_sub = real_dir.join(entry.file_name());
+                    if filter.may_descend_dir(&rel)
+                        && (!via_symlink || in_root_dir_allowed(&real_sub))
+                    {
+                        stack.push((path, real_sub, via_symlink));
+                    }
+                } else if kind.is_file() && is_markdown(&path) && filter.matches(&rel) {
+                    let real_file = real_dir.join(entry.file_name());
+                    if (!via_symlink || in_root_file_allowed(&real_file)) && seen.insert(real_file)
+                    {
+                        out.push(path);
+                        if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
+                            return Ok(out);
+                        }
                     }
                 }
             }
@@ -86,18 +135,30 @@ pub fn markdown_files_under(
         let Some(link) = links.pop_first() else {
             return Ok(out);
         };
+        let rel = rel_of(&link);
         let target = std::fs::canonicalize(&link)
             .and_then(|real| std::fs::metadata(&real).map(|found| (real, found)));
         match target {
-            Ok((real, found)) if found.is_dir() => stack.push((link, real)),
+            Ok((real, found)) if found.is_dir() => {
+                if filter.may_descend_dir(&rel) && in_root_dir_allowed(&real) {
+                    stack.push((link, real, true));
+                }
+            }
             Ok((real, found)) => {
-                if found.is_file() && is_markdown(&link) && seen.insert(real) {
+                if found.is_file()
+                    && is_markdown(&link)
+                    && filter.matches(&rel)
+                    && in_root_file_allowed(&real)
+                    && seen.insert(real)
+                {
                     out.push(link);
                 }
             }
             // Listed, so that a scan reports it as unreadable and concludes nothing from it.
-            Err(_) if is_markdown(&link) => out.push(link),
-            Err(e) if link.is_dir() => return Err(unreadable(&link, e)),
+            Err(_) if is_markdown(&link) && filter.matches(&rel) => out.push(link),
+            Err(e) if link.is_dir() && filter.may_descend_dir(&rel) => {
+                return Err(unreadable(&link, e));
+            }
             Err(_) => {}
         }
         if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
@@ -267,7 +328,6 @@ impl MarkdownBackend {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            config: OnceLock::new(),
             path_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_replace: Mutex::new(None),
@@ -294,21 +354,27 @@ impl MarkdownBackend {
         BackendError::Io(format!("`{}` could not be written: {e}", path.display()))
     }
 
-    /// Cached project config: parsed from `project.toml` at most once per
-    /// process, since `read_task` needs it (to coerce every custom field to
-    /// its declared type) on every file read a scan touches.
-    fn config(&self) -> Result<&ProjectConfig, BackendError> {
-        if let Some(c) = self.config.get() {
-            return Ok(c);
-        }
+    fn load_project_with_filter(&self) -> Result<(ProjectConfig, TaskPathFilter), BackendError> {
         let cfg = self.load_project()?;
-        Ok(self.config.get_or_init(|| cfg))
+        let filter = cfg.task_path_filter().map_err(|e| {
+            BackendError::malformed_project_config(&self.root.join("project.toml"), e)
+        })?;
+        Ok((cfg, filter))
+    }
+
+    fn markdown_files_for(&self, filter: &TaskPathFilter) -> Result<Vec<PathBuf>, BackendError> {
+        let mut out = markdown_files_under_filtered(&self.root, filter, None)?;
+        out.sort();
+        Ok(out)
     }
 
     pub fn markdown_files(&self) -> Result<Vec<PathBuf>, BackendError> {
-        let mut out = markdown_files_under(&self.root, None)?;
-        out.sort();
-        Ok(out)
+        let config_path = self.root.join("project.toml");
+        let filter = match std::fs::symlink_metadata(&config_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => TaskPathFilter::default(),
+            _ => self.load_project_with_filter()?.1,
+        };
+        self.markdown_files_for(&filter)
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -318,19 +384,61 @@ impl MarkdownBackend {
             .to_string()
     }
 
-    fn read_task(&self, path: &Path) -> Result<Option<Task>, BackendError> {
-        Ok(self.read_task_with_status(path)?.map(|(task, _)| task))
+    fn matches_filter(&self, path: &Path, filter: &TaskPathFilter) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        if filter.is_unfiltered() {
+            return true;
+        }
+        let rel_str = if cfg!(windows) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            rel.to_string_lossy().into_owned()
+        };
+        if !filter.matches(&rel_str) {
+            return false;
+        }
+        if !has_symlink_component(&self.root, rel) {
+            return true;
+        }
+        let Ok(real_root) = std::fs::canonicalize(&self.root) else {
+            return false;
+        };
+        let Ok(real_path) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        relative_slash(&real_root, &real_path).is_none_or(|real_rel| filter.matches(&real_rel))
     }
 
-    fn read_task_with_status(&self, path: &Path) -> Result<Option<(Task, bool)>, BackendError> {
+    fn read_task_with_config(
+        &self,
+        path: &Path,
+        cfg: &ProjectConfig,
+    ) -> Result<Option<Task>, BackendError> {
+        Ok(self
+            .read_task_with_status_config(path, cfg)?
+            .map(|(task, _)| task))
+    }
+
+    fn read_task_with_status_config(
+        &self,
+        path: &Path,
+        cfg: &ProjectConfig,
+    ) -> Result<Option<(Task, bool)>, BackendError> {
         if probe(path).map_err(|e| Self::io_path(path, e))? != Probe::Task {
             return Ok(None);
         }
         let raw = std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?;
-        self.parse_task(path, &raw)
+        self.parse_task_with_config(path, &raw, cfg)
     }
 
-    fn parse_task(&self, path: &Path, raw: &str) -> Result<Option<(Task, bool)>, BackendError> {
+    fn parse_task_with_config(
+        &self,
+        path: &Path,
+        raw: &str,
+        cfg: &ProjectConfig,
+    ) -> Result<Option<(Task, bool)>, BackendError> {
         let Some(fm) = parse_frontmatter(raw) else {
             return Ok(None);
         };
@@ -346,7 +454,6 @@ impl MarkdownBackend {
                     path: path.display().to_string(),
                     reason: "missing or invalid uid".into(),
                 })?;
-        let cfg = self.config()?;
         // Only a field declared in `project.toml` enters `task.fields`. A
         // key the project has not declared is not Cadet's to manage: it is
         // never read into memory, so `put`'s removal loop can never decide
@@ -405,8 +512,12 @@ impl MarkdownBackend {
     /// their own project.
     /// Project config errors use a different variant and abort before this
     /// loop instead of being skipped as task-file errors.
-    fn locate_task(&self, uid: &TaskUid) -> Result<Option<(PathBuf, Task)>, BackendError> {
-        self.config()?;
+    fn locate_task_with(
+        &self,
+        uid: &TaskUid,
+        cfg: &ProjectConfig,
+        filter: &TaskPathFilter,
+    ) -> Result<Option<(PathBuf, Task)>, BackendError> {
         let cached = self
             .path_cache
             .lock()
@@ -414,7 +525,8 @@ impl MarkdownBackend {
             .get(uid)
             .cloned();
         if let Some(path) = cached {
-            if let Ok(Some(t)) = self.read_task(&path)
+            if self.matches_filter(&path, filter)
+                && let Ok(Some(t)) = self.read_task_with_config(&path, cfg)
                 && &t.uid == uid
             {
                 return Ok(Some((path, t)));
@@ -424,8 +536,8 @@ impl MarkdownBackend {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uid);
         }
-        for p in self.markdown_files()? {
-            match self.read_task(&p) {
+        for p in self.markdown_files_for(filter)? {
+            match self.read_task_with_config(&p, cfg) {
                 Ok(Some(t)) if &t.uid == uid => {
                     self.path_cache
                         .lock()
@@ -441,21 +553,81 @@ impl MarkdownBackend {
         Ok(None)
     }
 
+    fn locate_task(&self, uid: &TaskUid) -> Result<Option<(PathBuf, Task)>, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        self.locate_task_with(uid, &cfg, &filter)
+    }
+
+    fn path_for_with(
+        &self,
+        uid: &TaskUid,
+        cfg: &ProjectConfig,
+        filter: &TaskPathFilter,
+    ) -> Result<Option<PathBuf>, BackendError> {
+        Ok(self
+            .locate_task_with(uid, cfg, filter)?
+            .map(|(path, _)| path))
+    }
+
     fn path_for(&self, uid: &TaskUid) -> Result<Option<PathBuf>, BackendError> {
         Ok(self.locate_task(uid)?.map(|(path, _)| path))
     }
 
-    fn create(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
-        self.create_with_linker(task, contents, |a, b| std::fs::hard_link(a, b))
+    fn check_creatable_path(name: &str, filter: &TaskPathFilter) -> Result<(), BackendError> {
+        if !filter.matches(name) {
+            return Err(BackendError::Refused(format!(
+                "cannot create `{name}`: path does not match `[tasks]` include/exclude filters in `project.toml`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn candidate_names(task: &Task) -> impl Iterator<Item = String> {
+        let base = slugify(&task.title);
+        let key = task.key.clone();
+        [format!("{base}.md"), format!("{base}-{key}.md")]
+            .into_iter()
+            .chain((2u32..).map(move |n| format!("{base}-{key}-{n}.md")))
+    }
+
+    fn check_next_free_creatable_path(
+        &self,
+        task: &Task,
+        filter: &TaskPathFilter,
+    ) -> Result<(), BackendError> {
+        if filter.is_unfiltered() {
+            return Ok(());
+        }
+        for name in Self::candidate_names(task) {
+            let path = self.root.join(&name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Self::check_creatable_path(&name, filter);
+                }
+                Err(e) => return Err(Self::io_write_path(&path, e)),
+            }
+        }
+        Err(Self::io("no file name is left for this task"))
+    }
+
+    fn create(
+        &self,
+        task: &Task,
+        contents: &str,
+        filter: &TaskPathFilter,
+    ) -> Result<PathBuf, BackendError> {
+        self.create_with_linker(task, contents, filter, |a, b| std::fs::hard_link(a, b))
     }
 
     fn create_with_linker(
         &self,
         task: &Task,
         contents: &str,
+        filter: &TaskPathFilter,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<PathBuf, BackendError> {
-        let base = slugify(&task.title);
+        self.check_next_free_creatable_path(task, filter)?;
         let tmp = self.root.join(format!(
             ".{}.{}.{}.md.tmp",
             task.key,
@@ -477,11 +649,21 @@ impl MarkdownBackend {
         }
         drop(file);
 
-        let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
-            .into_iter()
-            .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
-        for name in names {
-            let path = self.root.join(name);
+        for name in Self::candidate_names(task) {
+            let path = self.root.join(&name);
+            if !filter.matches(&name) {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(Self::check_creatable_path(&name, filter).unwrap_err());
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(Self::io_write_path(&path, e));
+                    }
+                }
+            }
             match link(&tmp, &path) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -490,7 +672,7 @@ impl MarkdownBackend {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) if hard_link_unsupported(&e) => {
                     let _ = std::fs::remove_file(&tmp);
-                    return self.create_direct(task, contents);
+                    return self.create_direct(task, contents, filter);
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -502,13 +684,23 @@ impl MarkdownBackend {
         Err(Self::io("no file name is left for this task"))
     }
 
-    fn create_direct(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
-        let base = slugify(&task.title);
-        let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
-            .into_iter()
-            .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
-        for name in names {
-            let path = self.root.join(name);
+    fn create_direct(
+        &self,
+        task: &Task,
+        contents: &str,
+        filter: &TaskPathFilter,
+    ) -> Result<PathBuf, BackendError> {
+        for name in Self::candidate_names(task) {
+            let path = self.root.join(&name);
+            if !filter.matches(&name) {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Self::check_creatable_path(&name, filter).unwrap_err());
+                    }
+                    Err(e) => return Err(Self::io_write_path(&path, e)),
+                }
+            }
             let created = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -678,8 +870,9 @@ impl MarkdownBackend {
 
 impl Backend for MarkdownBackend {
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let mut candidates = std::collections::BTreeMap::new();
-        for path in self.markdown_files()? {
+        for path in self.markdown_files_for(&filter)? {
             match probe(&path) {
                 Ok(Probe::NotMaterialised) => {
                     return Err(BackendError::UnsafeOwnership(format!(
@@ -690,7 +883,7 @@ impl Backend for MarkdownBackend {
                 Ok(_) => {}
                 Err(_) => continue,
             }
-            match self.read_task(&path) {
+            match self.read_task_with_config(&path, &cfg) {
                 Ok(Some(task)) => {
                     let raw =
                         std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
@@ -710,9 +903,10 @@ impl Backend for MarkdownBackend {
             .collect())
     }
     fn check_ownership(&self, uid: TaskUid) -> Result<(), BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let mut matches = Vec::new();
         let mut unreadable = None;
-        for path in self.markdown_files()? {
+        for path in self.markdown_files_for(&filter)? {
             match probe(&path) {
                 Ok(Probe::NotMaterialised) => {
                     return Err(BackendError::UnsafeOwnership(format!(
@@ -726,7 +920,7 @@ impl Backend for MarkdownBackend {
                     continue;
                 }
             }
-            match self.read_task(&path) {
+            match self.read_task_with_config(&path, &cfg) {
                 Ok(Some(task)) if task.uid == uid => matches.push(path),
                 Ok(_) | Err(BackendError::Malformed { .. }) => {}
                 Err(BackendError::Io(_)) => {
@@ -795,11 +989,11 @@ impl Backend for MarkdownBackend {
 
     // Skips what it cannot read, for the reason `path_for` gives.
     fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
-        self.config()?;
+        let (cfg, filter) = self.load_project_with_filter()?;
         let wanted: std::collections::HashSet<TaskUid> = uids.into_iter().collect();
         let mut found = Vec::new();
-        for path in self.markdown_files()? {
-            match self.read_task(&path) {
+        for path in self.markdown_files_for(&filter)? {
+            match self.read_task_with_config(&path, &cfg) {
                 Ok(Some(task)) if wanted.contains(&task.uid) => found.push(StoredTask {
                     path: self.relative(&path),
                     task,
@@ -817,10 +1011,11 @@ impl Backend for MarkdownBackend {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let existing = if options.create_new && expected.is_none() {
             None
         } else {
-            self.path_for(&task.uid)?
+            self.path_for_with(&task.uid, &cfg, &filter)?
         };
         let (target, base) = match &existing {
             Some(path) => {
@@ -831,7 +1026,7 @@ impl Backend for MarkdownBackend {
         };
         let current = match &existing {
             Some(path) => Some(
-                self.parse_task(path, &base)?
+                self.parse_task_with_config(path, &base, &cfg)?
                     .ok_or(BackendError::NotFound)?,
             ),
             None => None,
@@ -857,7 +1052,7 @@ impl Backend for MarkdownBackend {
             current.as_ref().map(|(task, _)| task),
             &task,
             &options,
-            &self.config()?.fields,
+            &cfg.fields,
         );
         let edit_refs: Vec<(&str, Option<String>)> =
             edits.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
@@ -880,7 +1075,7 @@ impl Backend for MarkdownBackend {
                 self.write_atomic_checked(&path, &target, base.as_bytes(), &out)?;
             }
             _ => {
-                let created = self.create(&task, &out)?;
+                let created = self.create(&task, &out, &filter)?;
                 self.path_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -913,7 +1108,13 @@ impl Backend for MarkdownBackend {
         now: jiff::Timestamp,
         possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let full = self.root.join(&path);
+        if !self.matches_filter(&full, &filter) {
+            return Err(BackendError::Refused(format!(
+                "`{path}` is excluded by `[tasks]` filters in `project.toml`"
+            )));
+        }
         let (target, raw) = Self::read_existing(&full)?;
         if has_duplicate_uid(&raw) {
             return Err(BackendError::Malformed {
@@ -939,7 +1140,7 @@ impl Backend for MarkdownBackend {
             edits.push(("possible_duplicate_of", Some(source.as_str().to_string())));
         }
         let spliced = splice(&raw, &edits);
-        let task = match self.parse_task(&full, &spliced)? {
+        let task = match self.parse_task_with_config(&full, &spliced, &cfg)? {
             Some((task, _)) if task.uid == uid => {
                 if let Some(source) = &possible_duplicate_of
                     && task.possible_duplicate_of.as_ref() != Some(source)
@@ -990,36 +1191,46 @@ impl Backend for MarkdownBackend {
     }
 
     fn merge_text(&self, original: TaskText, edited: String) -> Result<TextMerge, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let TaskText { uid, path, text } = original;
         // A copy can share the uid, so the file that was opened comes first.
         let opened = PathBuf::from(path);
-        let path = match probe(&opened) {
-            Ok(Probe::NotMaterialised) => {
-                return Err(BackendError::Refused(format!(
-                    "`{}` is not downloaded yet",
-                    self.relative(&opened)
-                )));
-            }
-            Ok(Probe::NotATask) => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
-            Ok(Probe::Task) => match self.read_task(&opened) {
-                Ok(Some(task)) if task.uid == uid => opened,
-                Ok(Some(_)) | Ok(None) => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
-                Err(err) => return Err(err),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(&opened) {
-                    Ok(_) => return Err(Self::io_path(&opened, e)),
-                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                        self.path_for(&uid)?.ok_or(BackendError::NotFound)?
-                    }
-                    Err(meta_err) => return Err(Self::io_path(&opened, meta_err)),
+        let path = if !self.matches_filter(&opened, &filter) {
+            self.path_for_with(&uid, &cfg, &filter)?
+                .ok_or(BackendError::NotFound)?
+        } else {
+            match probe(&opened) {
+                Ok(Probe::NotMaterialised) => {
+                    return Err(BackendError::Refused(format!(
+                        "`{}` is not downloaded yet",
+                        self.relative(&opened)
+                    )));
                 }
+                Ok(Probe::NotATask) => self
+                    .path_for_with(&uid, &cfg, &filter)?
+                    .ok_or(BackendError::NotFound)?,
+                Ok(Probe::Task) => match self.read_task_with_config(&opened, &cfg) {
+                    Ok(Some(task)) if task.uid == uid => opened,
+                    Ok(Some(_)) | Ok(None) => self
+                        .path_for_with(&uid, &cfg, &filter)?
+                        .ok_or(BackendError::NotFound)?,
+                    Err(err) => return Err(err),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(&opened) {
+                        Ok(_) => return Err(Self::io_path(&opened, e)),
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => self
+                            .path_for_with(&uid, &cfg, &filter)?
+                            .ok_or(BackendError::NotFound)?,
+                        Err(meta_err) => return Err(Self::io_path(&opened, meta_err)),
+                    }
+                }
+                Err(e) => return Err(Self::io_path(&opened, e)),
             }
-            Err(e) => return Err(Self::io_path(&opened, e)),
         };
         let (target, current) = Self::read_existing(&path)?;
         let identity = |raw: &str| {
-            let task = self.parse_task(&path, raw).ok().flatten();
+            let task = self.parse_task_with_config(&path, raw, &cfg).ok().flatten();
             task.map(|(task, _)| (task.uid, task.key))
         };
         match merge(&text, &current, &edited) {
@@ -1048,8 +1259,7 @@ impl Backend for MarkdownBackend {
                 if current != text && merged_id != identity(&current) {
                     return Ok(TextMerge::Conflict(vec!["the task's uid or key".into()]));
                 }
-                let cfg = self.config()?;
-                Self::validate_merged_state(&current, &merged, &merged_fm, cfg)?;
+                Self::validate_merged_state(&current, &merged, &merged_fm, &cfg)?;
                 if merged != current {
                     self.write_atomic_checked(&path, &target, current.as_bytes(), &merged)?;
                 }
@@ -1065,9 +1275,9 @@ impl Backend for MarkdownBackend {
         // A broken or unreadable `project.toml` is a genuine failure and
         // must error out — unlike an individual task file below, there is
         // no meaningful way to "skip" the project config. Loading it here
-        // also warms the cache once, up front, so no per-file read_task call
-        // below can independently fail on it.
-        self.config()?;
+        // once per scan avoids reparsing it per file while picking up direct
+        // edits to `project.toml`.
+        let (cfg, filter) = self.load_project_with_filter()?;
         let mut observed = Vec::new();
         let mut tasks = BTreeMap::new();
         let mut unreadable = Vec::new();
@@ -1076,7 +1286,7 @@ impl Backend for MarkdownBackend {
         let mut non_tasks = Vec::new();
         let mut unidentified_parents = Vec::new();
         let mut complete = true;
-        for p in self.markdown_files()? {
+        for p in self.markdown_files_for(&filter)? {
             let rel = self.relative(&p);
             // A single locked file, cloud-sync permission glitch or stray
             // ACL must not take down every read in the project — treat it
@@ -1106,7 +1316,7 @@ impl Backend for MarkdownBackend {
             }
             // A task-shaped file whose uid is missing is not an error here — it
             // is a candidate for adoption, so record it with `uid: None`.
-            match self.read_task_with_status(&p) {
+            match self.read_task_with_status_config(&p, &cfg) {
                 Ok(Some((t, unsafe_dependency_target))) => {
                     observed.push(Observed {
                         unsafe_dependency_target,
@@ -1181,6 +1391,7 @@ impl Backend for MarkdownBackend {
                 unreadable_keys,
                 non_tasks,
                 unidentified_parents,
+                path_filter: (!filter.is_unfiltered()).then_some(filter),
                 ..Default::default()
             },
             tasks,
@@ -1349,10 +1560,15 @@ impl Backend for MarkdownBackend {
     }
 
     fn transfer_extras(&self, uid: TaskUid) -> Result<Vec<TransferExtra>, BackendError> {
-        let Some(text) = self.read_text(uid)? else {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        let Some(path) = self.path_for_with(&uid, &cfg, &filter)? else {
             return Ok(Vec::new());
         };
-        let cfg = self.config()?;
+        let text = TaskText {
+            uid,
+            text: std::fs::read_to_string(&path).map_err(Self::io)?,
+            path: path.to_string_lossy().into_owned(),
+        };
         let Some(fm) = parse_frontmatter(&text.text) else {
             return Ok(Vec::new());
         };
@@ -1633,6 +1849,8 @@ impl Backend for MarkdownBackend {
         state_mapped: bool,
         priority_mapped: bool,
     ) -> Result<Option<Task>, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        self.check_next_free_creatable_path(task, &filter)?;
         let out = render_transferred_markdown(
             task,
             source_text,
@@ -1640,7 +1858,7 @@ impl Backend for MarkdownBackend {
             state_mapped,
             priority_mapped,
         );
-        let parsed = self.parse_task(&self.root.join("preview.md"), &out)?;
+        let parsed = self.parse_task_with_config(&self.root.join("preview.md"), &out, &cfg)?;
         Ok(parsed.map(|(t, _)| t))
     }
 
@@ -1648,11 +1866,14 @@ impl Backend for MarkdownBackend {
         &self,
         path: &Path,
     ) -> Result<Option<Option<TaskUid>>, BackendError> {
+        let cfg = self.load_project()?;
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_file() => match self.read_task(path) {
-                Ok(Some(task)) => Ok(Some(Some(task.uid))),
-                Ok(None) | Err(_) => Ok(Some(None)),
-            },
+            Ok(meta) if meta.file_type().is_file() => {
+                match self.read_task_with_config(path, &cfg) {
+                    Ok(Some(task)) => Ok(Some(Some(task.uid))),
+                    Ok(None) | Err(_) => Ok(Some(None)),
+                }
+            }
             Ok(_) => Ok(Some(None)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Ok(Some(None)),
@@ -1669,10 +1890,11 @@ impl Backend for MarkdownBackend {
         expected: Option<Revision>,
         create_new: bool,
     ) -> Result<Revision, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
         let existing = if create_new {
             None
         } else {
-            self.path_for(&task.uid)?
+            self.path_for_with(&task.uid, &cfg, &filter)?
         };
         let existing_read = match &existing {
             Some(path) => Some((path.clone(), Self::read_existing(path)?)),
@@ -1681,8 +1903,9 @@ impl Backend for MarkdownBackend {
         if let Some(exp) = expected {
             match &existing_read {
                 Some((path, (_, base))) => {
-                    let (current, _) =
-                        self.parse_task(path, base)?.ok_or(BackendError::NotFound)?;
+                    let (current, _) = self
+                        .parse_task_with_config(path, base, &cfg)?
+                        .ok_or(BackendError::NotFound)?;
                     if revision(&current) != exp {
                         return Err(BackendError::RevisionMismatch);
                     }
@@ -1702,7 +1925,7 @@ impl Backend for MarkdownBackend {
                 self.write_atomic_checked(&path, &target, base.as_bytes(), &out)?;
             }
             None => {
-                let created = self.create(&task, &out)?;
+                let created = self.create(&task, &out, &filter)?;
                 self.path_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1879,8 +2102,12 @@ mod tests {
         )
         .unwrap();
         let backend = MarkdownBackend::new(d.path().to_path_buf());
+        let cfg = cadet_core::ProjectConfig::parse(
+            "[project]\nid = \"t\"\nname = \"T\"\nprefix = \"T\"\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\n",
+        )
+        .unwrap();
 
-        let err = backend.read_task(&path).unwrap_err();
+        let err = backend.read_task_with_config(&path, &cfg).unwrap_err();
 
         let rendered = err.to_string();
         assert_eq!(
@@ -1924,8 +2151,9 @@ mod tests {
         std::fs::write(&existing, "pre-existing contents").unwrap();
 
         let t1 = sample_task(1, "on exfat");
+        let filter = cadet_core::TaskPathFilter::default();
         let created = backend
-            .create_with_linker(&t1, "new task 1", |_, _| {
+            .create_with_linker(&t1, "new task 1", &filter, |_, _| {
                 Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
             })
             .unwrap();
@@ -1941,7 +2169,7 @@ mod tests {
         {
             let t2 = sample_task(2, "on fat");
             let created2 = backend
-                .create_with_linker(&t2, "new task 2", |_, _| {
+                .create_with_linker(&t2, "new task 2", &filter, |_, _| {
                     Err(std::io::Error::from_raw_os_error(1))
                 })
                 .unwrap();
@@ -1964,9 +2192,12 @@ mod tests {
         let backend = MarkdownBackend::new(d.path().to_path_buf());
         let t = sample_task(1, "io failure");
         let err = backend
-            .create_with_linker(&t, "content", |_, _| {
-                Err(std::io::Error::other("simulated disk error"))
-            })
+            .create_with_linker(
+                &t,
+                "content",
+                &cadet_core::TaskPathFilter::default(),
+                |_, _| Err(std::io::Error::other("simulated disk error")),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("simulated disk error"), "{err}");
         assert!(!d.path().join("io-failure.md").exists());

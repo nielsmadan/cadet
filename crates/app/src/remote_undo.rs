@@ -7,7 +7,7 @@ use crate::write::{
     UndoneTask, check_restored_priorities_files, check_restored_states_files, key_in, undone_task,
 };
 use cadet_backend_markdown::parse_frontmatter;
-use cadet_core::{BackendError, ChangeSet, Priority, Task, TaskKey, TaskUid};
+use cadet_core::{BackendError, ChangeSet, Priority, Task, TaskKey, TaskPathFilter, TaskUid};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -64,6 +64,8 @@ pub enum RemoteUndoRefusal {
     Hierarchy(String),
     #[error("{0}")]
     Dependency(String),
+    #[error("{0}")]
+    ExcludedByFilter(String),
     #[error("the affected tasks changed after the preview was shown")]
     PreviewChanged,
     #[error("{0}")]
@@ -153,6 +155,7 @@ impl GitNet {
     pub(crate) fn inspect_command_undo(
         &self,
         command_id: &TaskUid,
+        filter: Option<&TaskPathFilter>,
     ) -> Result<CommandUndoInspection, RemoteUndoRefusal> {
         self.check_folder().map_err(map_git_setup_error)?;
         let folder = self.open_folder().map_err(map_git_setup_error)?;
@@ -309,6 +312,25 @@ impl GitNet {
                     .entry(uid)
                     .or_default()
                     .insert(path.clone());
+            }
+        }
+
+        if let Some(filter) = filter {
+            let excluded_labels: Vec<String> = net_before
+                .keys()
+                .filter(|path| !filter.matches(path))
+                .map(|path| {
+                    path_labels
+                        .get(path)
+                        .cloned()
+                        .unwrap_or_else(|| "an affected task".into())
+                })
+                .collect();
+            if !excluded_labels.is_empty() {
+                return Err(RemoteUndoRefusal::ExcludedByFilter(format!(
+                    "cannot undo changes to {} while excluded by the project's task filters — nothing was changed",
+                    format_labels(excluded_labels)
+                )));
             }
         }
 
@@ -599,7 +621,18 @@ impl App {
             return Err(RemoteUndoRefusal::IncompleteScan);
         }
 
-        let inspection = git.inspect_command_undo(command_id)?;
+        let cfg = self.backend.load_project().map_err(|_| {
+            RemoteUndoRefusal::Unavailable(
+                "the project configuration could not be read for undo inspection".into(),
+            )
+        })?;
+        let filter = cfg.task_path_filter().map_err(|_| {
+            RemoteUndoRefusal::Unavailable(
+                "the project configuration could not be read for undo inspection".into(),
+            )
+        })?;
+
+        let inspection = git.inspect_command_undo(command_id, Some(&filter))?;
 
         // Unadopted files have obs.uid == None in Markdown scans, so read them through the open folder.
         let ChangeSet::Snapshot {
@@ -688,11 +721,6 @@ impl App {
             )));
         }
 
-        let cfg = self.backend.load_project().map_err(|_| {
-            RemoteUndoRefusal::Unavailable(
-                "the project configuration could not be read for undo inspection".into(),
-            )
-        })?;
         let removed_tasks = removed_tasks_for_undo(&inspection, &cfg);
         let removed_uids: BTreeSet<TaskUid> = removed_tasks.iter().map(|t| t.uid.clone()).collect();
 

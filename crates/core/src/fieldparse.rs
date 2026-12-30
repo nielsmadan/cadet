@@ -271,7 +271,6 @@ mod tests {
             id: "p".into(),
             name: "P".into(),
             prefix: "P".into(),
-            match_mode: crate::config::MatchMode::Frontmatter,
             include: vec![],
             exclude: vec![],
             workflow: crate::config::Workflow {
@@ -296,7 +295,6 @@ mod tests {
             id: "p".into(),
             name: "P".into(),
             prefix: "P".into(),
-            match_mode: crate::config::MatchMode::Frontmatter,
             include: vec![],
             exclude: vec![],
             workflow: crate::config::Workflow {

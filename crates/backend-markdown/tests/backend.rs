@@ -2357,3 +2357,359 @@ fn adopt_without_duplicate_hint_keeps_existing_possible_duplicate_of_line() {
     assert_eq!(adopted_dup.uid, loose_uid);
     assert_eq!(adopted_dup.possible_duplicate_of, Some(existing));
 }
+
+#[test]
+fn task_filters_apply_include_exclude_nested_and_direct_config_edits() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\ninclude = [\"tasks/**/*.md\"]\nexclude = [\"tasks/archive/**\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    std::fs::create_dir_all(d.path().join("tasks/nested")).unwrap();
+    std::fs::create_dir_all(d.path().join("tasks/archive")).unwrap();
+    std::fs::create_dir_all(d.path().join("other")).unwrap();
+
+    let u_top = TaskUid::generate();
+    let u_nested = TaskUid::generate();
+    let u_archived = TaskUid::generate();
+    let u_other = TaskUid::generate();
+    write_task_file(d.path(), "tasks/top.md", &u_top, "Top");
+    write_task_file(d.path(), "tasks/nested/deep.md", &u_nested, "Deep");
+    write_task_file(d.path(), "tasks/archive/old.md", &u_archived, "Archived");
+    write_task_file(d.path(), "other/outside.md", &u_other, "Outside");
+
+    let b = backend_at(d.path());
+    let ChangeSet::Snapshot { tasks, .. } = b.scan(None).unwrap() else {
+        panic!("expected snapshot");
+    };
+    let rels: Vec<&String> = tasks.keys().collect();
+    assert_eq!(rels, vec!["tasks/nested/deep.md", "tasks/top.md"]);
+    assert!(b.get(u_top.clone()).unwrap().is_some());
+    assert!(b.get(u_nested.clone()).unwrap().is_some());
+    assert!(b.get(u_archived.clone()).unwrap().is_none());
+    assert!(b.get(u_other.clone()).unwrap().is_none());
+
+    assert!(b.location_of(u_top.clone()).unwrap().is_some());
+    let archived_bytes = std::fs::read(d.path().join("tasks/archive/old.md")).unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\ninclude = [\"tasks/**/*.md\"]\nexclude = [\"tasks/top.md\", \"tasks/archive/**\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+
+    assert!(b.get(u_top.clone()).unwrap().is_none());
+    assert_eq!(
+        b.find_all(vec![u_top.clone(), u_nested.clone()])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"tasks/[broken\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    assert_malformed_project_config(b.scan(None).unwrap_err(), d.path());
+    assert_eq!(
+        std::fs::read(d.path().join("tasks/archive/old.md")).unwrap(),
+        archived_bytes
+    );
+}
+
+#[test]
+fn filtered_paths_refuse_adopt_merge_text_and_incompatible_create_without_touching_files() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\ninclude = [\"tasks/**/*.md\"]\nexclude = [\"tasks/archive/**\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    std::fs::create_dir_all(d.path().join("tasks/archive")).unwrap();
+    let hidden_path = d.path().join("tasks/archive/draft.md");
+    let hidden_raw = "---\nstate: todo\ntitle: Draft\n---\nbody\n";
+    std::fs::write(&hidden_path, hidden_raw).unwrap();
+
+    let u_open = TaskUid::generate();
+    write_task_file(d.path(), "tasks/live.md", &u_open, "Live");
+    let b = backend_at(d.path());
+
+    let new_task = task("New top level");
+    let create_err = b.put(new_task, None, PutOptions::default()).unwrap_err();
+    assert!(
+        matches!(create_err, BackendError::Refused(_)),
+        "{create_err:?}"
+    );
+    assert!(!d.path().join("new-top-level.md").exists());
+
+    let mut live = b.get(u_open.clone()).unwrap().unwrap();
+    let rev = revision(&live);
+    live.state = "done".into();
+    b.put(live, Some(rev), PutOptions::default()).unwrap();
+    assert_eq!(b.get(u_open.clone()).unwrap().unwrap().state, "done");
+
+    let adopt_err = b
+        .adopt(
+            "tasks/archive/draft.md".into(),
+            TaskUid::generate(),
+            TaskKey::new("P", 9),
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(adopt_err, BackendError::Refused(_)),
+        "{adopt_err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&hidden_path).unwrap(), hidden_raw);
+
+    let opened = b.read_text(u_open.clone()).unwrap().unwrap();
+    let live_before = std::fs::read(d.path().join("tasks/live.md")).unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"tasks/live.md\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let edited = opened.text.replace("Live", "Edited");
+    let merge_err = b.merge_text(opened, edited).unwrap_err();
+    assert!(matches!(merge_err, BackendError::NotFound), "{merge_err:?}");
+    assert_eq!(
+        std::fs::read(d.path().join("tasks/live.md")).unwrap(),
+        live_before
+    );
+}
+
+#[test]
+fn create_uses_collision_fallback_when_excluded_slug_already_exists() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"notes.md\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    let existing_note = "# ordinary note\n";
+    std::fs::write(d.path().join("notes.md"), existing_note).unwrap();
+    let b = backend_at(d.path());
+
+    let t = task("Notes");
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+
+    assert_eq!(
+        b.relative_location_of(t.uid.clone()).unwrap().as_deref(),
+        Some("notes-P-1.md")
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("notes.md")).unwrap(),
+        existing_note
+    );
+}
+
+#[test]
+fn ownership_checks_ignore_excluded_files_and_excluded_duplicate_uids() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"archive/**\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+         [[fields]]\nname = \"owner\"\ntype = \"str\"\n",
+    );
+    std::fs::create_dir_all(d.path().join("archive")).unwrap();
+    let u_visible = TaskUid::generate();
+    let u_excluded = TaskUid::generate();
+    write_task_file(d.path(), "visible.md", &u_visible, "Visible");
+    write_task_file(d.path(), "archive/dup.md", &u_visible, "Excluded copy");
+    write_task_file(d.path(), "archive/only.md", &u_excluded, "Excluded only");
+
+    let b = backend_at(d.path());
+    assert_eq!(b.unowned_task_uids().unwrap(), vec![u_visible.clone()]);
+    b.check_ownership(u_visible).unwrap();
+    assert!(matches!(
+        b.check_ownership(u_excluded),
+        Err(BackendError::UnsafeOwnership(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_unreadable_entries_and_symlinks_respect_in_root_targets_and_keep_external_links() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"archive/**\", \"partial/secret.md\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    let ext = tempfile::tempdir().unwrap();
+    let archive_locked = d.path().join("archive/locked");
+    std::fs::create_dir_all(&archive_locked).unwrap();
+    std::fs::write(archive_locked.join("secret.md"), "---\nstate: todo\n---\n").unwrap();
+    std::os::unix::fs::symlink(
+        d.path().join("does-not-exist.md"),
+        d.path().join("archive/broken.md"),
+    )
+    .unwrap();
+
+    let u_archived = TaskUid::generate();
+    let u_archived_dir = TaskUid::generate();
+    let u_partial_secret = TaskUid::generate();
+    let u_partial_keep = TaskUid::generate();
+    let u_visible = TaskUid::generate();
+    let u_ext_file = TaskUid::generate();
+    let u_ext_dir = TaskUid::generate();
+
+    std::fs::create_dir_all(d.path().join("archive/shared")).unwrap();
+    std::fs::create_dir_all(d.path().join("partial")).unwrap();
+    std::fs::create_dir_all(d.path().join("visible")).unwrap();
+    std::fs::create_dir_all(ext.path().join("ext-shared")).unwrap();
+
+    write_task_file(d.path(), "archive/real.md", &u_archived, "Archived real");
+    write_task_file(
+        d.path(),
+        "archive/shared/in-dir.md",
+        &u_archived_dir,
+        "Archived dir task",
+    );
+    write_task_file(
+        d.path(),
+        "partial/secret.md",
+        &u_partial_secret,
+        "Partial secret",
+    );
+    write_task_file(d.path(), "partial/keep.md", &u_partial_keep, "Partial keep");
+    write_task_file(d.path(), "visible/real.md", &u_visible, "Visible real");
+    write_task_file(ext.path(), "external.md", &u_ext_file, "External file");
+    write_task_file(
+        ext.path(),
+        "ext-shared/nested.md",
+        &u_ext_dir,
+        "External dir task",
+    );
+
+    let archived_bytes = std::fs::read(d.path().join("archive/real.md")).unwrap();
+    let partial_secret_bytes = std::fs::read(d.path().join("partial/secret.md")).unwrap();
+
+    std::os::unix::fs::symlink(
+        d.path().join("archive/real.md"),
+        d.path().join("visible/alias.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        d.path().join("archive/shared"),
+        d.path().join("visible/linked-dir"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        d.path().join("partial"),
+        d.path().join("visible/partial-link"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        d.path().join("visible/real.md"),
+        d.path().join("archive/backlink.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ext.path().join("external.md"),
+        d.path().join("visible/ext-alias.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ext.path().join("ext-shared"),
+        d.path().join("visible/ext-dir"),
+    )
+    .unwrap();
+
+    std::fs::set_permissions(&archive_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let b = backend_at(d.path());
+    let scan_res = b.scan(None);
+    let _ = std::fs::set_permissions(&archive_locked, std::fs::Permissions::from_mode(0o755));
+
+    let ChangeSet::Snapshot {
+        snapshot, tasks, ..
+    } = scan_res.unwrap()
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(snapshot.complete, "{snapshot:?}");
+    assert!(snapshot.unreadable.is_empty(), "{snapshot:?}");
+    assert_eq!(
+        tasks.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "partial/keep.md",
+            "visible/ext-alias.md",
+            "visible/ext-dir/nested.md",
+            "visible/real.md",
+        ]
+    );
+    assert!(b.get(u_archived.clone()).unwrap().is_none());
+    assert!(b.get(u_archived_dir).unwrap().is_none());
+    assert!(b.get(u_partial_secret).unwrap().is_none());
+    assert!(b.get(u_ext_file.clone()).unwrap().is_some());
+    assert!(b.get(u_ext_dir).unwrap().is_some());
+
+    let adopt_err = b
+        .adopt(
+            "visible/alias.md".into(),
+            TaskUid::generate(),
+            TaskKey::new("P", 99),
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(adopt_err, BackendError::Refused(_)),
+        "{adopt_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(d.path().join("archive/real.md")).unwrap(),
+        archived_bytes
+    );
+    assert_eq!(
+        std::fs::read(d.path().join("partial/secret.md")).unwrap(),
+        partial_secret_bytes
+    );
+
+    let mut ext_task = b.get(u_ext_file.clone()).unwrap().unwrap();
+    let ext_rev = revision(&ext_task);
+    ext_task.state = "done".into();
+    b.put(ext_task, Some(ext_rev), PutOptions::default())
+        .unwrap();
+    assert_eq!(b.get(u_ext_file).unwrap().unwrap().state, "done");
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_path_cache_and_direct_ops_block_symlink_once_in_root_target_is_excluded() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    let u = TaskUid::generate();
+    write_task_file(d.path(), "theirs.md", &u, "Theirs");
+    std::os::unix::fs::symlink(d.path().join("theirs.md"), d.path().join("alias.md")).unwrap();
+
+    let b = backend_at(d.path());
+    b.hint_path(u.clone(), "alias.md".into());
+    let opened = b.read_text(u.clone()).unwrap().unwrap();
+    assert!(opened.path.ends_with("alias.md"), "{}", opened.path);
+    let before = std::fs::read(d.path().join("theirs.md")).unwrap();
+
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"theirs.md\"]\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+
+    assert!(b.get(u.clone()).unwrap().is_none());
+    let edited = opened.text.replace("Theirs", "Mutated");
+    assert!(matches!(
+        b.merge_text(opened, edited).unwrap_err(),
+        BackendError::NotFound
+    ));
+    assert_eq!(std::fs::read(d.path().join("theirs.md")).unwrap(), before);
+}

@@ -19,7 +19,6 @@ These items are current limitations, not implemented behavior.
 
 - NFC path normalization and case-collision handling are incomplete.
 - Negative caching for files that are not tasks is not implemented.
-- `[tasks] match`, `include` and `exclude` in `project.toml` are parsed into `ProjectConfig` but never applied: every `.md` file whose frontmatter has a `state` key is a task.
 - `get`, `put` and `location_of` maintain an in-memory `path_cache` (verified on hit, populated by `scan` and `create`, and seeded from `index.db` during transfers), but on a cold cache miss `path_for` in `crates/backend-markdown/src/backend.rs` still walks and parses the folder.
 - Cloud-placeholder detection is macOS-only (`is_placeholder` in `crates/backend-markdown/src/probe.rs`). Elsewhere a placeholder is probed and read like any other file and never marks the snapshot incomplete.
 - A task file whose `uid` stops parsing is an adoption candidate in a complete snapshot, so after the grace period its old uid is deleted from the index and adoption stamps a new uid and key with no `renumbered_from` pointing back.

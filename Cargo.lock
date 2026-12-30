@@ -992,6 +992,7 @@ name = "cadet-core"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "globset",
  "jiff 1.1.1",
  "thiserror 2.0.24",
  "toml_edit 0.25.22+spec-1.1.0",
