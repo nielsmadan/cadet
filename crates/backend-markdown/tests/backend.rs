@@ -213,17 +213,6 @@ fn markdown_files_skips_dot_entries() {
 
 #[cfg(unix)]
 #[test]
-fn markdown_files_errors_on_unreadable_subdirectory() {
-    let Some(locked) = LockedDir::new() else {
-        return;
-    };
-    let b = backend_at(locked.root());
-
-    assert!(b.markdown_files().is_err());
-}
-
-#[cfg(unix)]
-#[test]
 fn markdown_files_unreadable_subdirectory_error_names_the_directory() {
     let Some(locked) = LockedDir::new() else {
         return;

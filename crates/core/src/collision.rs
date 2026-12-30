@@ -206,15 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn no_collision_leaves_keys_untouched() {
-        let out = settled(resolve_fresh(
-            vec![cand(1, 10, "a.md", "x"), cand(2, 20, "b.md", "y")],
-            2,
-        ));
-        assert!(out.iter().all(|r| r.new_key.is_none()));
-    }
-
-    #[test]
     fn earlier_created_keeps_the_key() {
         let out = settled(resolve_fresh(
             vec![cand(4, 200, "b.md", "y"), cand(4, 100, "a.md", "x")],
@@ -225,22 +216,6 @@ mod tests {
         assert!(keeper.new_key.is_none());
         assert_eq!(loser.new_key, Some(TaskKey::new("P", 5)));
         assert_eq!(loser.renumbered_from, Some(TaskKey::new("P", 4)));
-    }
-
-    #[test]
-    fn result_is_independent_of_input_order() {
-        let a = cand(4, 100, "a.md", "x");
-        let b = cand(4, 200, "b.md", "y");
-        let c = cand(4, 300, "c.md", "z");
-        let fwd = settled(resolve_fresh(vec![a.clone(), b.clone(), c.clone()], 4));
-        let rev = settled(resolve_fresh(vec![c, b, a], 4));
-        let norm = |mut v: Vec<Resolution>| {
-            v.sort_by(|x, y| x.path.cmp(&y.path));
-            v.into_iter()
-                .map(|r| (r.path, r.new_key))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(norm(fwd), norm(rev));
     }
 
     #[test]

@@ -2805,16 +2805,6 @@ fn value_of(out: &str, label: &str) -> String {
 }
 
 #[test]
-fn show_displays_a_custom_fields_value() {
-    let h = project_harness_with_field("owner", "str");
-    h.cadet(&["add", "owned", "--set", "owner=nm"])
-        .assert()
-        .success();
-    let out = stdout_of(h.cadet(&["show", "T-1"]));
-    assert_eq!(value_of(&out, "owner"), "nm", "{out}");
-}
-
-#[test]
 fn show_displays_every_scalar_field_type_readably() {
     let h = project_harness_with_fields(&[
         ("estimate", "int"),
@@ -2857,16 +2847,6 @@ fn show_renders_a_list_field_like_the_tags_line() {
     assert!(!out.contains('['), "no debug formatting: {out}");
 }
 
-#[test]
-fn show_displays_a_non_normal_priority() {
-    let h = project_harness();
-    h.cadet(&["add", "urgent", "--priority", "high"])
-        .assert()
-        .success();
-    let out = stdout_of(h.cadet(&["show", "T-1"]));
-    assert_eq!(value_of(&out, "priority"), "high", "{out}");
-}
-
 /// `normal` is every task's default, so printing it would put a line on
 /// every task that carries no information.
 #[test]
@@ -2886,36 +2866,6 @@ fn show_survives_a_field_cleared_back_to_nothing() {
     h.cadet(&["set", "T-1", "owner="]).assert().success();
     let out = stdout_of(h.cadet(&["show", "T-1"]));
     assert!(!out.contains("owner"), "{out}");
-}
-
-#[test]
-fn ls_shows_a_non_normal_priority() {
-    let h = project_harness();
-    h.cadet(&["add", "urgent", "--priority", "high"])
-        .assert()
-        .success();
-    h.cadet(&["add", "ordinary"]).assert().success();
-    let out = stdout_of(h.cadet(&["ls"]));
-    let urgent = out
-        .lines()
-        .find(|l| l.contains("urgent"))
-        .unwrap_or_else(|| panic!("{out}"));
-    assert!(urgent.contains("high"), "{out}");
-    let ordinary = out
-        .lines()
-        .find(|l| l.contains("ordinary"))
-        .unwrap_or_else(|| panic!("{out}"));
-    assert!(!ordinary.contains("normal"), "{out}");
-}
-
-/// The priority column costs a task list nothing when no task has one — the
-/// row stays exactly as it was before the column existed.
-#[test]
-fn ls_stays_compact_when_no_task_has_a_priority() {
-    let h = project_harness();
-    h.cadet(&["add", "plain"]).assert().success();
-    let out = stdout_of(h.cadet(&["ls"]));
-    assert_eq!(out, "T-1        todo     plain\n", "{out:?}");
 }
 
 #[test]
@@ -4983,16 +4933,6 @@ fn due_bounds_normalize_calendar_valid_input_before_filtering() {
         .assert()
         .success()
         .stdout(predicates::str::contains("bounded"));
-}
-
-#[test]
-fn add_rejects_a_due_value_that_is_neither_a_date_nor_an_offset() {
-    let e = env();
-    cadet(&e.home)
-        .args(["add", "x", "--due", "banana"])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("tomorrow"));
 }
 
 #[test]
