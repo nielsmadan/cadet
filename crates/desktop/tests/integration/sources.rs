@@ -886,3 +886,467 @@ fn source_form_filters_with_wildcards_and_exclusions_and_discovers_new_server_pr
     assert_eq!(projects_val, "*");
     assert_eq!(exclude_val, "base, private-*");
 }
+
+#[gpui::test]
+fn local_task_depends_on_server_task_with_aliases_offline_blocking_move_and_uid_removal(
+    cx: &mut TestAppContext,
+) {
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.mac());
+    let server_service = CadetService::new(machines.studio());
+
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    reg.update(|reg| {
+        reg.put_rename(
+            WORK,
+            &ProjectRename {
+                prefix: Some("SWORK".into()),
+                name: Some("Studio work".into()),
+            },
+        )
+    })
+    .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("renamed source prefix", |w| {
+        w.model().project_snapshot(WORK).is_some_and(|p| {
+            p.tasks
+                .iter()
+                .any(|r| r.summary.key.to_string() == "SWORK-1")
+        })
+    });
+
+    let local_task = service
+        .create_task("own", draft("Local dependent"), today())
+        .unwrap()
+        .created;
+    let server_task = desk.task(WORK, "first of work");
+    desk.act(|w, _, cx| w.request_refresh_project("own", cx));
+    desk.wait_task("own", "Local dependent");
+
+    assert!(
+        service
+            .add_dependency(WORK, &server_task.uid, "own/OWN-1", today())
+            .is_err()
+    );
+
+    desk.open_task(&local_task);
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.cx.simulate_input("SWORK-1");
+    desk.keys("enter");
+    desk.wait("server prerequisite linked", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.dependencies.iter().any(|dep| {
+                dep.uid == server_task.uid
+                    && dep.project.as_deref() == Some(WORK)
+                    && dep.key.as_deref() == Some("SWORK-1")
+                    && dep.reason == Some("unfinished")
+            })
+        })
+    });
+    assert!(desk.read(|w| {
+        let row = w
+            .model()
+            .project_snapshot("own")
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|r| r.summary.uid == local_task.uid)
+            .unwrap();
+        !row.is_eligible && row.waits[0].key.as_deref() == Some("SWORK-1")
+    }));
+
+    let cached = service.load_cached_eligibility("own").unwrap();
+    assert!(!cached[&local_task.uid].eligibility.is_eligible);
+    assert_eq!(
+        cached[&local_task.uid].eligibility.waits[0].reason,
+        Some("not_loaded_yet")
+    );
+
+    desk.act(|w, _, cx| w.request_complete_task(server_task.clone(), cx));
+    desk.wait("local task becomes eligible", |w| {
+        w.model()
+            .project_snapshot("own")
+            .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+            .is_some_and(|r| r.is_eligible && r.waits.is_empty())
+            && w.detail_editor().is_some_and(|e| {
+                e.detail.dependencies.first().is_some_and(|dep| {
+                    dep.reason.is_none() && dep.key.as_deref() == Some("SWORK-1")
+                })
+            })
+    });
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("local task blocks while server unreachable", |w| {
+        w.model().remote_problem(WORK).is_some()
+            && w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| {
+                    !r.is_eligible
+                        && r.waits
+                            .first()
+                            .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+                })
+            && w.detail_editor().is_some_and(|e| {
+                e.detail
+                    .dependencies
+                    .first()
+                    .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+            })
+    });
+
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("local task recovers eligibility", |w| {
+        w.model().remote_problem(WORK).is_none()
+            && w.model().sources.iter().all(|s| !s.asking)
+            && w.active_requests() == 0
+            && w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| r.is_eligible && r.waits.is_empty())
+    });
+
+    let moved_dir = machines.root().join("moved");
+    support::write_project(
+        &machines.studio(),
+        "moved",
+        "MOV",
+        cadet_registry::BackendKind::Markdown,
+        &moved_dir,
+    );
+    let moved_file = std::fs::read_dir(machines.root().join("work"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .unwrap();
+    let moved_body = std::fs::read_to_string(&moved_file)
+        .unwrap()
+        .replace("key: WRK-1", "key: MOV-1");
+    server_service
+        .delete_task("work", &server_task.uid, today())
+        .unwrap();
+    std::fs::write(moved_dir.join("moved-task.md"), moved_body).unwrap();
+    server_service.load_project("work", today()).unwrap();
+    server_service.load_project("moved", today()).unwrap();
+    machines.stop();
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("local task follows server move by stable uid", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.dependencies.first().is_some_and(|dep| {
+                dep.uid == server_task.uid
+                    && dep.project.as_deref() == Some("studio/moved")
+                    && dep.key.as_deref() == Some("MOV-1")
+                    && dep.reason.is_none()
+            })
+        })
+    });
+
+    server_service
+        .delete_task("moved", &server_task.uid, today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_project("studio/moved", cx));
+    desk.wait("deleted prerequisite shows broken", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail
+                .dependencies
+                .first()
+                .is_some_and(|dep| dep.reason == Some("not_found_in_source"))
+        })
+    });
+
+    machines.stop();
+    let rm_id = format!("detail-remove-prereq-0-{}", server_task.uid);
+    desk.click(&rm_id);
+    desk.wait("broken prerequisite removed offline", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.dependencies.is_empty())
+            && w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| r.is_eligible && r.waits.is_empty())
+    });
+}
+
+#[gpui::test]
+fn local_and_remote_same_uid_isolation_window_edit_add_remove_and_server_loss(
+    cx: &mut TestAppContext,
+) {
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.mac());
+
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    reg.update(|reg| {
+        reg.put_rename(
+            WORK,
+            &ProjectRename {
+                prefix: Some("SWORK".into()),
+                name: Some("Studio work".into()),
+            },
+        )
+    })
+    .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("renamed source prefix", |w| {
+        w.model().project_snapshot(WORK).is_some_and(|p| {
+            p.tasks
+                .iter()
+                .any(|r| r.summary.key.to_string() == "SWORK-1")
+        })
+    });
+
+    let server_task = desk.task(WORK, "first of work");
+    let shared_uid = server_task.uid.clone();
+
+    let mirror_dir = machines.root().join("mirror");
+    support::write_project(
+        &machines.mac(),
+        "mirror",
+        "MIR",
+        cadet_registry::BackendKind::Markdown,
+        &mirror_dir,
+    );
+    std::fs::write(
+        mirror_dir.join("cloned.md"),
+        format!(
+            "---\nuid: {shared_uid}\nkey: MIR-1\ntitle: \"Done locally\"\nstate: done\ncreated: 2026-08-10T00:00:00Z\nupdated: 2026-08-10T00:00:00Z\n---\n"
+        ),
+    )
+    .unwrap();
+    service
+        .create_task("mirror", draft("Keeper in mirror"), today())
+        .unwrap();
+    let local_task = service
+        .create_task("own", draft("Local isolated task"), today())
+        .unwrap()
+        .created;
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("mirror and own loaded", |w| {
+        w.model()
+            .project_snapshot("mirror")
+            .is_some_and(|p| p.tasks.len() == 2)
+            && w.model()
+                .project_snapshot("own")
+                .is_some_and(|p| p.tasks.iter().any(|r| r.summary.uid == local_task.uid))
+            && w.active_requests() == 0
+    });
+
+    desk.open_task(&local_task);
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.cx.simulate_input("SWORK-1");
+    desk.keys("enter");
+    desk.wait(
+        "server prerequisite blocks despite done local copy of same uid",
+        |w| {
+            w.detail_editor().is_some_and(|e| {
+                e.detail.dependencies.len() == 1
+                    && e.detail.dependencies[0].project.as_deref() == Some(WORK)
+                    && e.detail.dependencies[0].key.as_deref() == Some("SWORK-1")
+                    && e.detail.dependencies[0].reason == Some("unfinished")
+            }) && w
+                .model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| !r.is_eligible && r.waits.len() == 1)
+                && w.active_requests() == 0
+        },
+    );
+
+    desk.type_title("Local isolated edited");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait(
+        "edited local task remains blocked on server prerequisite",
+        |w| {
+            w.detail_editor().is_some_and(|e| {
+                e.detail.task.title == "Local isolated edited"
+                    && e.detail.dependencies.len() == 1
+                    && e.detail.dependencies[0].project.as_deref() == Some(WORK)
+                    && e.detail.dependencies[0].reason == Some("unfinished")
+            }) && w
+                .model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| !r.is_eligible)
+                && w.active_requests() == 0
+        },
+    );
+
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.cx.simulate_input("mirror/MIR-1");
+    desk.keys("enter");
+    desk.wait("both authorities coexist with same uid", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.dependencies.len() == 2
+                && e.detail.dependencies[0].project.as_deref() == Some(WORK)
+                && e.detail.dependencies[0].reason == Some("unfinished")
+                && e.detail.dependencies[1].project.as_deref() == Some("mirror")
+                && e.detail.dependencies[1].reason.is_none()
+        }) && w.active_requests() == 0
+    });
+
+    let err = service
+        .remove_dependency("own", &local_task.uid, &shared_uid, today())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("matches multiple prerequisites"), "{err}");
+
+    let delete_err = service
+        .delete_task("mirror", &shared_uid, today())
+        .unwrap_err()
+        .to_string();
+    assert!(delete_err.contains("depends on it"), "{delete_err}");
+
+    std::fs::remove_file(mirror_dir.join("cloned.md")).unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.open_task(&local_task);
+    desk.wait(
+        "missing local copy shows broken alongside remote copy",
+        |w| {
+            w.detail_editor().is_some_and(|e| {
+                e.detail.dependencies.len() == 2
+                    && e.detail.dependencies[0].project.as_deref() == Some(WORK)
+                    && e.detail.dependencies[0].reason == Some("unfinished")
+                    && e.detail.dependencies[1].key.is_none()
+                    && e.detail.dependencies[1].reason == Some("missing")
+            }) && w.active_requests() == 0
+        },
+    );
+
+    let rm_local = format!("detail-remove-prereq-1-{shared_uid}");
+    desk.click(&rm_local);
+    desk.wait("only broken local copy removed from window", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.dependencies.len() == 1
+                && e.detail.dependencies[0].project.as_deref() == Some(WORK)
+                && e.detail.dependencies[0].reason == Some("unfinished")
+        }) && w.active_requests() == 0
+    });
+
+    desk.act(|w, _, cx| w.request_complete_task(server_task.clone(), cx));
+    desk.wait(
+        "local task becomes eligible once queued server completion verifies",
+        |w| {
+            w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| r.is_eligible && r.waits.is_empty())
+                && w.detail_editor().is_some_and(|e| {
+                    e.detail
+                        .dependencies
+                        .first()
+                        .is_some_and(|dep| dep.reason.is_none())
+                })
+                && w.active_requests() == 0
+        },
+    );
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_project("own", cx));
+    desk.wait(
+        "local refresh detects server loss before source poll",
+        |w| {
+            w.model().remote_problem(WORK).is_none()
+                && w.model()
+                    .project_snapshot("own")
+                    .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                    .is_some_and(|r| {
+                        !r.is_eligible
+                            && r.waits
+                                .first()
+                                .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+                    })
+                && w.active_requests() == 0
+        },
+    );
+
+    desk.type_title("Local edited before source poll");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    assert!(desk.read(|w| {
+        w.model()
+            .project_snapshot("own")
+            .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+            .is_some_and(|r| {
+                !r.is_eligible
+                    && r.waits
+                        .first()
+                        .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+            })
+    }));
+    desk.wait(
+        "window edit before source poll never marks task eligible from stale cache",
+        |w| {
+            w.detail_editor().is_some_and(|e| {
+                e.detail.task.title == "Local edited before source poll"
+                    && e.detail
+                        .dependencies
+                        .first()
+                        .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+            }) && w
+                .model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| {
+                    !r.is_eligible
+                        && r.waits
+                            .first()
+                            .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+                })
+                && w.active_requests() == 0
+        },
+    );
+
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("server loss blocks eligibility after cached success", |w| {
+        w.model().remote_problem(WORK).is_some()
+            && w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| {
+                    !r.is_eligible
+                        && r.waits
+                            .first()
+                            .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+                })
+            && w.active_requests() == 0
+    });
+
+    desk.type_title("Local edited while server down");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait(
+        "window edit during server loss never marks task eligible from stale cache",
+        |w| {
+            w.detail_editor().is_some_and(|e| {
+                e.detail.task.title == "Local edited while server down"
+                    && e.detail
+                        .dependencies
+                        .first()
+                        .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+            }) && w
+                .model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| {
+                    !r.is_eligible
+                        && r.waits
+                            .first()
+                            .is_some_and(|dep| dep.reason == Some("unreadable_project"))
+                })
+                && w.active_requests() == 0
+        },
+    );
+
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("eligibility recovers after server returns", |w| {
+        w.model().remote_problem(WORK).is_none()
+            && w.model()
+                .project_snapshot("own")
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == local_task.uid))
+                .is_some_and(|r| r.is_eligible && r.waits.is_empty())
+            && w.active_requests() == 0
+    });
+}

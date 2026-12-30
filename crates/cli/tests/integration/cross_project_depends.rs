@@ -170,7 +170,7 @@ fn markdown_and_local_db_cross_project_link_finish_reopen_and_different_terminal
 }
 
 #[test]
-fn ambiguous_prefix_and_remote_prerequisite_are_refused_and_project_prefix_disambiguates() {
+fn ambiguous_prefix_and_unconfigured_remote_prereq_refused_and_project_disambiguates() {
     let h = Home::new();
     let one_dir = h.root.path().join("one");
     let two_dir = h.root.path().join("two");
@@ -215,7 +215,7 @@ fn ambiguous_prefix_and_remote_prerequisite_are_refused_and_project_prefix_disam
     h.fail(
         Some("three"),
         &["depends", "add", "THR-1", "rem/REM-1"],
-        "local project on this machine",
+        "token",
     );
 }
 

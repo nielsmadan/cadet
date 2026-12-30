@@ -159,11 +159,18 @@ impl Registry {
         (dups, errors)
     }
 
-    pub fn with_local_peers(&self, app: App) -> App {
-        app.with_foreign_reader(Arc::new(RegistryForeignReader {
+    pub fn local_foreign_reader(
+        &self,
+        served: Option<BTreeSet<String>>,
+    ) -> Arc<dyn ForeignProjectReader> {
+        Arc::new(RegistryForeignReader {
             registry: self.clone(),
-            served: None,
-        }))
+            served,
+        })
+    }
+
+    pub fn with_local_peers(&self, app: App) -> App {
+        app.with_foreign_reader(self.local_foreign_reader(None))
     }
 
     pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {

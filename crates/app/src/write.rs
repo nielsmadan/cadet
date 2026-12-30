@@ -784,6 +784,20 @@ impl App {
         target: &str,
         add: bool,
     ) -> Result<Task, AppError> {
+        self.change_dependency_inner(key, target, add, false)
+    }
+
+    pub fn remove_dependency_by_uid(&self, key: &TaskKey, raw: &str) -> Result<Task, AppError> {
+        self.change_dependency_inner(key, raw, false, true)
+    }
+
+    fn change_dependency_inner(
+        &self,
+        key: &TaskKey,
+        target: &str,
+        add: bool,
+        match_bare_uid: bool,
+    ) -> Result<Task, AppError> {
         let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Dependency(format!(
@@ -822,22 +836,44 @@ impl App {
                 self.display_key(&task.key)
             )));
         }
-        let target_uid = TaskUid::parse(target);
-        let matches = |link: &String| {
-            link == target
-                || target_uid
-                    .as_ref()
-                    .is_some_and(|uid| TaskUid::parse(link).as_ref() == Some(uid))
-        };
         if add {
-            let uid = snapshot.resolve_prerequisite(&task, target, terminal)?;
-            if task.depends_on.iter().any(matches) {
+            let link = snapshot.resolve_prerequisite(&task, target, terminal)?;
+            let canonical = link.canonical();
+            if task
+                .depends_on
+                .iter()
+                .any(|existing| DependencyLink::matches_stored(existing, &canonical))
+            {
                 return Ok(task);
             }
-            snapshot.link_prerequisite(&mut task, &uid, terminal)?;
+            snapshot.link_prerequisite(&mut task, &link, terminal)?;
         } else {
             let previous = task.depends_on.len();
-            task.depends_on.retain(|link| !matches(link));
+            if match_bare_uid && let Some(uid) = TaskUid::parse(target) {
+                let matching: Vec<String> = task
+                    .depends_on
+                    .iter()
+                    .filter(|existing| {
+                        existing.as_str() == target
+                            || DependencyLink::parse(existing)
+                                .is_some_and(|parsed| parsed.uid == uid)
+                    })
+                    .cloned()
+                    .collect();
+                if matching.len() > 1 {
+                    return Err(AppError::Dependency(format!(
+                        "{target} matches multiple prerequisites ({}) — pass the full reference to remove one",
+                        matching.join(", ")
+                    )));
+                }
+                task.depends_on.retain(|existing| {
+                    !(existing.as_str() == target
+                        || DependencyLink::parse(existing).is_some_and(|parsed| parsed.uid == uid))
+                });
+            } else {
+                task.depends_on
+                    .retain(|existing| !DependencyLink::matches_stored(existing, target));
+            }
             if task.depends_on.len() == previous {
                 return Ok(task);
             }

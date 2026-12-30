@@ -810,7 +810,7 @@ impl Opened {
 
     fn detail(&self, config: ProjectConfig, uid: &TaskUid) -> Result<TaskDetailData, ServiceError> {
         if !self.is_remote() {
-            return build_detail(&self.project, config, self.app(), uid);
+            return build_detail(&self.project, &self.names, config, self.app(), uid);
         }
         let task = self
             .app()
@@ -861,6 +861,7 @@ impl Opened {
             let extra_warnings = std::mem::take(&mut self.warnings);
             let mut snapshot = snapshot_from_app(
                 &self.project,
+                &self.names,
                 config,
                 self.app(),
                 report,
@@ -1593,7 +1594,7 @@ impl CadetService {
         target: &str,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, true, today, &|_| {})
+        self.change_dependency(project_id, uid, target, true, false, today, &|_| {})
     }
 
     pub(crate) fn add_dependency_with_wait(
@@ -1604,7 +1605,7 @@ impl CadetService {
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, true, today, on_lock_wait)
+        self.change_dependency(project_id, uid, target, true, false, today, on_lock_wait)
     }
 
     pub fn remove_dependency(
@@ -1614,7 +1615,7 @@ impl CadetService {
         target: &str,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, false, today, &|_| {})
+        self.change_dependency(project_id, uid, target, false, false, today, &|_| {})
     }
 
     pub(crate) fn remove_dependency_with_wait(
@@ -1622,10 +1623,19 @@ impl CadetService {
         project_id: &str,
         uid: &str,
         target: &str,
+        exact_stored: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, false, today, on_lock_wait)
+        self.change_dependency(
+            project_id,
+            uid,
+            target,
+            false,
+            exact_stored,
+            today,
+            on_lock_wait,
+        )
     }
 
     fn change_parent(
@@ -1695,12 +1705,14 @@ impl CadetService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn change_dependency(
         &self,
         project_id: &str,
         uid: &str,
         target: &str,
         add: bool,
+        exact_stored: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
@@ -1718,39 +1730,55 @@ impl CadetService {
             .app()
             .get_by_key(&key)
             .map_err(|err| opened.error(Step::Read, err))?;
-        let resolved_target = if TaskUid::parse(target).is_some()
+        let trimmed = target.trim();
+        let is_remove_bare_uid = !add && !exact_stored && TaskUid::parse(trimmed).is_some();
+        let resolved_target = if !add && exact_stored {
+            if cadet_core::DependencyLink::parse(trimmed).is_some() {
+                trimmed.to_string()
+            } else {
+                target.to_string()
+            }
+        } else if is_remove_bare_uid {
+            trimmed.to_string()
+        } else if cadet_core::DependencyLink::parse(trimmed).is_some()
             || (!add && before.depends_on.iter().any(|link| link == target))
         {
-            target.to_string()
+            if cadet_core::DependencyLink::parse(trimmed).is_some() {
+                trimmed.to_string()
+            } else {
+                target.to_string()
+            }
         } else if let Some((proj_id, target_key)) = parse_qualified_target(target) {
             opened
                 .names
-                .dependency_target(opened.app(), Some(proj_id), &target_key, add, &mut None)
+                .dependency_link_target(opened.app(), Some(proj_id), &target_key, add, &mut None)
                 .map_err(|err| opened.error(Step::Read, err))?
-                .as_str()
-                .to_string()
+                .canonical()
         } else if target.contains('/') {
             return Err(opened.error(
                 Step::Read,
-                AppError::Dependency(format!("`{}` is not a task key", target.trim())),
+                AppError::Dependency(format!("`{trimmed}` is not a task key")),
             ));
-        } else if let Some(target_key) = TaskKey::parse(target.trim()) {
+        } else if let Some(target_key) = TaskKey::parse(trimmed) {
             opened
                 .names
-                .dependency_target(opened.app(), None, &target_key, add, &mut None)
+                .dependency_link_target(opened.app(), None, &target_key, add, &mut None)
                 .map_err(|err| opened.error(Step::Read, err))?
-                .as_str()
-                .to_string()
+                .canonical()
         } else {
             target.to_string()
         };
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
         mark_write_started();
-        let mut written = opened
-            .app()
-            .change_dependency(&key, &resolved_target, add)
-            .map_err(|err| opened.error(Step::Write, err))?;
+        let mut written = if is_remove_bare_uid {
+            opened
+                .app()
+                .remove_dependency_by_uid(&key, &resolved_target)
+        } else {
+            opened.app().change_dependency(&key, &resolved_target, add)
+        }
+        .map_err(|err| opened.error(Step::Write, err))?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
@@ -2264,13 +2292,21 @@ impl CadetService {
             Err(err) => error_snapshot(project, None, err.to_string()),
             Ok((cfg, _)) => match self.ensure_index_ready(reg) {
                 Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                Ok(()) => match reg.open_local_app(project, &lock) {
+                Ok(()) => match open_project(reg, project, &lock, None) {
                     Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                    Ok(app) => {
+                    Ok(opened) => {
+                        let names = ProjectNames::new(reg, &project.id);
+                        let app = opened.app;
                         let snap = match app.reconcile(ts_ms) {
-                            Ok(report) => {
-                                snapshot_from_app(project, cfg, &app, &report, today, Vec::new())
-                            }
+                            Ok(report) => snapshot_from_app(
+                                project,
+                                &names,
+                                cfg,
+                                &app,
+                                &report,
+                                today,
+                                opened.warnings,
+                            ),
                             Err(err) => ProjectSnapshot {
                                 warnings: dedup_warnings(app.drain_warnings()),
                                 can_undo: app.can_undo(),
@@ -2667,6 +2703,7 @@ fn detail_data(
 
 fn build_detail(
     project: &Project,
+    names: &ProjectNames,
     config: ProjectConfig,
     app: &App,
     task_uid: &TaskUid,
@@ -2676,7 +2713,7 @@ fn build_detail(
         file_path,
         ..detail_data(
             app,
-            &ProjectNames::default(),
+            names,
             project,
             config,
             task,
@@ -2726,6 +2763,7 @@ pub(crate) fn error_snapshot(
 
 fn snapshot_from_app(
     project: &Project,
+    names: &ProjectNames,
     cfg: ProjectConfig,
     app: &App,
     report: &ReconcileReport,
@@ -2782,7 +2820,7 @@ fn snapshot_from_app(
         }
     };
 
-    let eligibility = if report.scan_rejected.is_some() {
+    let mut eligibility = if report.scan_rejected.is_some() {
         BTreeMap::new()
     } else {
         match app.list_eligibility(&summaries) {
@@ -2806,6 +2844,9 @@ fn snapshot_from_app(
             }
         }
     };
+    for entry in eligibility.values_mut() {
+        names.display_dependencies(&mut entry.waits);
+    }
 
     let tasks = task_rows(
         app,
@@ -3011,6 +3052,7 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         target: String,
+        exact_stored: bool,
         target_project: Option<String>,
         detail_generation: u64,
         project_generation: u64,
@@ -3396,6 +3438,7 @@ pub(crate) fn execute_command_with_wait(
             project_id,
             uid,
             target,
+            exact_stored,
             detail_generation,
             project_generation,
             today,
@@ -3405,6 +3448,7 @@ pub(crate) fn execute_command_with_wait(
                 &project_id,
                 &uid,
                 &target,
+                exact_stored,
                 today,
                 on_lock_wait,
             ),

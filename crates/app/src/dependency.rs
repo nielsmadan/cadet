@@ -1,7 +1,8 @@
 use crate::{App, AppError};
 use cadet_core::{
-    BackendError, ChangeSet, Dependency, DependencyGraph, ForeignTask, ProjectConfig,
-    RemoteTransferLookup, Snapshot, Task, TaskKey, TaskUid, TransferRecord,
+    BackendError, ChangeSet, Dependency, DependencyAuthority, DependencyGraph, DependencyLink,
+    ForeignTask, ProjectConfig, RemoteTransferLookup, Snapshot, Task, TaskKey, TaskUid,
+    TransferRecord,
 };
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -109,10 +110,47 @@ pub trait ForeignProjectReader: Send + Sync {
     fn lock_parent_links(&self) -> Result<Option<std::fs::File>, AppError> {
         Ok(None)
     }
+    fn supports_remote_dependencies(&self) -> bool {
+        false
+    }
+    fn remote_authority_for_project(&self, _project_id: &str) -> Option<DependencyAuthority> {
+        None
+    }
+    fn remote_authority_projects(
+        &self,
+        _authority: &DependencyAuthority,
+    ) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        Err(AppError::Dependency(
+            "remote prerequisites are not available in this context".into(),
+        ))
+    }
+    fn is_allowed_in_authority(&self, authority: &DependencyAuthority, project_id: &str) -> bool {
+        match authority {
+            DependencyAuthority::Local => self.is_allowed_in_source(project_id),
+            DependencyAuthority::Source(_) | DependencyAuthority::RemoteProject(_) => false,
+        }
+    }
+    fn find_remote_project(
+        &self,
+        _project_id: &str,
+    ) -> Result<Option<ForeignProjectInfo>, AppError> {
+        Ok(None)
+    }
+    fn remote_projects_matching_prefix(
+        &self,
+        _prefix: &str,
+        _live_discovery: bool,
+    ) -> Result<(Vec<ForeignProjectInfo>, Vec<String>), AppError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    fn drain_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub(crate) struct ForeignResolution {
-    pub tasks: Vec<(String, Task, Vec<String>)>,
+    pub tasks: Vec<(String, DependencyAuthority, Task, Vec<String>)>,
     pub unsafe_uids: BTreeSet<String>,
     pub errors: BTreeMap<String, (Option<String>, &'static str)>,
     pub missing_reason: &'static str,
@@ -174,8 +212,9 @@ impl DependencySnapshot {
             self.foreign
                 .tasks
                 .iter()
-                .map(|(project, task, term)| ForeignTask {
+                .map(|(project, authority, task, term)| ForeignTask {
                     project: project.as_str(),
+                    authority: authority.clone(),
                     task,
                     terminal: term.as_slice(),
                 }),
@@ -190,28 +229,28 @@ impl DependencySnapshot {
         task: &Task,
         target: &str,
         terminal: &[String],
-    ) -> Result<TaskUid, AppError> {
+    ) -> Result<DependencyLink, AppError> {
         let graph = self.graph(terminal);
-        let uid = TaskUid::parse(target)
-            .filter(|uid| graph.contains(uid.as_str()))
+        let link = DependencyLink::parse(target)
+            .filter(|link| graph.contains(&link.canonical()))
             .ok_or_else(|| {
                 AppError::Dependency(format!(
                     "prerequisite {target} does not identify a unique task in this project"
                 ))
             })?;
-        if uid == task.uid {
+        if link.authority.is_local() && link.uid == task.uid {
             return Err(AppError::Dependency(format!(
                 "{} cannot depend on itself",
                 self.display_key(None, &task.key)
             )));
         }
-        Ok(uid)
+        Ok(link)
     }
 
     pub fn link_prerequisite(
         &mut self,
         task: &mut Task,
-        target: &TaskUid,
+        target: &DependencyLink,
         terminal: &[String],
     ) -> Result<(), AppError> {
         let graph = self.graph(terminal);
@@ -221,7 +260,7 @@ impl DependencySnapshot {
                 self.display_key(None, &task.key)
             )));
         }
-        let link = target.as_str().to_string();
+        let link = target.canonical();
         let target_key = graph
             .direct(std::slice::from_ref(&link))
             .into_iter()
@@ -245,6 +284,24 @@ impl DependencySnapshot {
             ))),
             None => Ok(()),
         }
+    }
+}
+
+fn authority_detail_label(authority: &DependencyAuthority) -> String {
+    match authority {
+        DependencyAuthority::Local => "local projects".to_string(),
+        DependencyAuthority::Source(src) => format!("source `{src}`"),
+        DependencyAuthority::RemoteProject(project) => format!("remote project `{project}`"),
+    }
+}
+
+fn project_matches_authority(authority: &DependencyAuthority, project_id: &str) -> bool {
+    match authority {
+        DependencyAuthority::Local => true,
+        DependencyAuthority::Source(src) => project_id
+            .strip_prefix(src.as_str())
+            .is_some_and(|rest| rest.starts_with('/')),
+        DependencyAuthority::RemoteProject(project) => project_id == project,
     }
 }
 
@@ -355,19 +412,14 @@ impl App {
         root_links: &[String],
         cached_only: bool,
     ) {
-        let Some(reader) = &self.foreign_reader else {
-            return;
-        };
-        let source_name = reader.source_name();
-        if cached_only && source_name.is_none() {
-            return;
-        }
         struct ForeignWalk<'a> {
             local_map: BTreeMap<&'a str, &'a Task>,
             visited_local: BTreeSet<String>,
             queue: VecDeque<String>,
             queued: BTreeSet<String>,
             pending_local_dups: Vec<String>,
+            remote_queue: VecDeque<(DependencyAuthority, TaskUid)>,
+            queued_remote: BTreeSet<String>,
         }
 
         impl<'a> ForeignWalk<'a> {
@@ -378,6 +430,8 @@ impl App {
                     queue: VecDeque::new(),
                     queued: BTreeSet::new(),
                     pending_local_dups: Vec::new(),
+                    remote_queue: VecDeque::new(),
+                    queued_remote: BTreeSet::new(),
                 }
             }
 
@@ -393,10 +447,17 @@ impl App {
 
             fn push_links(&mut self, links: &[String], stack: &mut Vec<String>) {
                 for raw in links {
-                    let Some(uid) = TaskUid::parse(raw) else {
+                    let Some(link) = DependencyLink::parse(raw) else {
                         continue;
                     };
-                    let s = uid.as_str().to_string();
+                    if !link.authority.is_local() {
+                        let canonical = link.canonical();
+                        if self.queued_remote.insert(canonical) {
+                            self.remote_queue.push_back((link.authority, link.uid));
+                        }
+                        continue;
+                    }
+                    let s = link.uid.as_str().to_string();
                     if self.local_map.contains_key(s.as_str()) {
                         if self.visited_local.insert(s.clone()) {
                             self.pending_local_dups.push(s.clone());
@@ -412,7 +473,38 @@ impl App {
         let mut walk = ForeignWalk::new(&snapshot.tasks);
         walk.expand(root_links);
 
-        if walk.queue.is_empty() && walk.pending_local_dups.is_empty() {
+        if walk.queue.is_empty()
+            && walk.pending_local_dups.is_empty()
+            && walk.remote_queue.is_empty()
+        {
+            return;
+        }
+        let Some(reader) = &self.foreign_reader else {
+            for (authority, uid) in walk.remote_queue.drain(..) {
+                let key = DependencyLink::new(authority.clone(), uid).canonical();
+                snapshot.foreign.errors.insert(
+                    key,
+                    (
+                        authority.label().map(str::to_string),
+                        if cached_only {
+                            "not_loaded_yet"
+                        } else {
+                            "unreadable_project"
+                        },
+                    ),
+                );
+            }
+            return;
+        };
+        let source_name = reader.source_name();
+        if cached_only && source_name.is_none() {
+            for (authority, uid) in walk.remote_queue.drain(..) {
+                let key = DependencyLink::new(authority.clone(), uid).canonical();
+                snapshot.foreign.errors.insert(
+                    key,
+                    (authority.label().map(str::to_string), "not_loaded_yet"),
+                );
+            }
             return;
         }
         let source_prefix = source_name.map(|s| format!("{s}/"));
@@ -421,6 +513,13 @@ impl App {
             Err(e) => {
                 snapshot.foreign.missing_reason = "unreadable_project";
                 snapshot.foreign.unreadable_details.push(e.to_string());
+                for (authority, uid) in walk.remote_queue.drain(..) {
+                    let key = DependencyLink::new(authority.clone(), uid).canonical();
+                    snapshot.foreign.errors.insert(
+                        key,
+                        (authority.label().map(str::to_string), "unreadable_project"),
+                    );
+                }
                 return;
             }
         };
@@ -437,181 +536,483 @@ impl App {
                 initial_dups.insert(uid, hints.clone());
             }
         }
-        if walk.queue.is_empty() && initial_dups.is_empty() {
-            return;
-        }
-        let others = match if cached_only {
-            reader.cached_source_projects()
-        } else {
-            reader.other_project_ids()
-        } {
-            Ok(list) => list,
-            Err(e) => {
-                snapshot.foreign.missing_reason = "unreadable_project";
-                snapshot.foreign.unreadable_details.push(e.to_string());
-                return;
-            }
-        };
-        let local_others: Vec<ForeignProjectInfo> = others
-            .into_iter()
-            .filter(|p| {
-                if source_name.is_some() {
-                    p.id != self.project
-                } else {
-                    p.is_local && p.id != self.project
-                }
-            })
-            .collect();
-        if cached_only {
-            let any_unloaded = local_others
-                .iter()
-                .any(|p| !self.index.has_synced_project(&p.id).unwrap_or(false));
-            snapshot.foreign.missing_reason = if any_unloaded {
-                "not_loaded_yet"
+        let need_local = !walk.queue.is_empty() || !initial_dups.is_empty();
+        if need_local {
+            let others = match if cached_only {
+                reader.cached_source_projects()
             } else {
-                "not_found_in_source"
+                reader.other_project_ids()
+            } {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    snapshot.foreign.missing_reason = "unreadable_project";
+                    snapshot.foreign.unreadable_details.push(e.to_string());
+                    None
+                }
             };
-        } else if source_name.is_some() {
-            snapshot.foreign.missing_reason = "not_found_in_source";
-        }
-        let served_map: BTreeMap<&str, bool> = local_others
-            .iter()
-            .map(|p| (p.id.as_str(), p.is_served))
-            .collect();
-        for p in &local_others {
-            if !p.is_served {
-                snapshot.foreign.unserved_projects.insert(p.id.clone());
-            }
-        }
-        let mut loaded: BTreeMap<String, Result<ForeignProjectSnapshot, String>> = BTreeMap::new();
-        let mut scanned_all = cached_only;
-        let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
-        let mut retried_hints: BTreeSet<String> = BTreeSet::new();
-
-        let load_one = |loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
-                        project_id: &str| {
-            if !loaded.contains_key(project_id) {
-                let res = if cached_only {
-                    (|| -> Result<ForeignProjectSnapshot, AppError> {
-                        if !self.index.has_synced_project(project_id)? {
-                            return Ok(ForeignProjectSnapshot {
-                                complete: true,
-                                incomplete_paths: Vec::new(),
-                                states: Vec::new(),
-                                terminal: Vec::new(),
-                                priorities: cadet_core::Priorities::default(),
-                                tasks: Vec::new(),
-                                unsafe_uids: BTreeSet::new(),
-                                unidentified: Vec::new(),
-                                unidentified_parents: Vec::new(),
-                                hidden_sub_task_uids: BTreeSet::new(),
-                                sub_tasks_incomplete: false,
-                                sub_task_projects: Vec::new(),
-                                transfers: Vec::new(),
-                            });
+            if let Some(others) = others {
+                let local_others: Vec<ForeignProjectInfo> = others
+                    .into_iter()
+                    .filter(|p| {
+                        if source_name.is_some() {
+                            p.id != self.project
+                        } else {
+                            p.is_local && p.id != self.project
                         }
-                        let toml_src =
-                            self.index
-                                .cached_project_config(project_id)?
-                                .ok_or_else(|| {
-                                    BackendError::Io(format!(
-                                        "missing cached config for `{project_id}`"
-                                    ))
-                                })?;
-                        let cfg = ProjectConfig::parse(&toml_src)?;
-                        let tasks = self.index.list_cached_tasks(project_id)?;
-                        Ok(ForeignProjectSnapshot {
-                            complete: true,
-                            incomplete_paths: Vec::new(),
-                            states: cfg.workflow.states,
-                            terminal: cfg.workflow.terminal,
-                            priorities: cfg.priorities,
-                            tasks,
-                            unsafe_uids: BTreeSet::new(),
-                            unidentified: Vec::new(),
-                            unidentified_parents: Vec::new(),
-                            hidden_sub_task_uids: BTreeSet::new(),
-                            sub_tasks_incomplete: false,
-                            sub_task_projects: Vec::new(),
-                            transfers: Vec::new(),
-                        })
-                    })()
-                } else {
-                    reader.read_project_fresh(project_id)
-                };
-                loaded.insert(project_id.to_string(), res.map_err(|e| e.to_string()));
-            }
-        };
+                    })
+                    .collect();
+                if cached_only {
+                    let any_unloaded = local_others
+                        .iter()
+                        .any(|p| !self.index.has_synced_project(&p.id).unwrap_or(false));
+                    snapshot.foreign.missing_reason = if any_unloaded {
+                        "not_loaded_yet"
+                    } else {
+                        "not_found_in_source"
+                    };
+                } else if source_name.is_some() {
+                    snapshot.foreign.missing_reason = "not_found_in_source";
+                }
+                let served_map: BTreeMap<&str, bool> = local_others
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.is_served))
+                    .collect();
+                for p in &local_others {
+                    if !p.is_served {
+                        snapshot.foreign.unserved_projects.insert(p.id.clone());
+                    }
+                }
+                let mut loaded: BTreeMap<String, Result<ForeignProjectSnapshot, String>> =
+                    BTreeMap::new();
+                let mut scanned_all = cached_only;
+                let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
+                let mut retried_hints: BTreeSet<String> = BTreeSet::new();
 
-        let record_local_dups = |dups: BTreeMap<String, Vec<String>>,
-                                 loaded: &mut BTreeMap<
-            String,
-            Result<ForeignProjectSnapshot, String>,
-        >,
-                                 foreign: &mut ForeignResolution| {
-            for (uid, hints) in dups {
-                let mut recorded = false;
-                for hint_id in hints {
-                    if !served_map.contains_key(hint_id.as_str()) {
+                let load_one =
+                    |loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
+                     project_id: &str| {
+                        if !loaded.contains_key(project_id) {
+                            let res = if cached_only {
+                                (|| -> Result<ForeignProjectSnapshot, AppError> {
+                                    if !self.index.has_synced_project(project_id)? {
+                                        return Ok(ForeignProjectSnapshot {
+                                            complete: true,
+                                            incomplete_paths: Vec::new(),
+                                            states: Vec::new(),
+                                            terminal: Vec::new(),
+                                            priorities: cadet_core::Priorities::default(),
+                                            tasks: Vec::new(),
+                                            unsafe_uids: BTreeSet::new(),
+                                            unidentified: Vec::new(),
+                                            unidentified_parents: Vec::new(),
+                                            hidden_sub_task_uids: BTreeSet::new(),
+                                            sub_tasks_incomplete: false,
+                                            sub_task_projects: Vec::new(),
+                                            transfers: Vec::new(),
+                                        });
+                                    }
+                                    let toml_src = self
+                                        .index
+                                        .cached_project_config(project_id)?
+                                        .ok_or_else(|| {
+                                            BackendError::Io(format!(
+                                                "missing cached config for `{project_id}`"
+                                            ))
+                                        })?;
+                                    let cfg = ProjectConfig::parse(&toml_src)?;
+                                    let tasks = self.index.list_cached_tasks(project_id)?;
+                                    Ok(ForeignProjectSnapshot {
+                                        complete: true,
+                                        incomplete_paths: Vec::new(),
+                                        states: cfg.workflow.states,
+                                        terminal: cfg.workflow.terminal,
+                                        priorities: cfg.priorities,
+                                        tasks,
+                                        unsafe_uids: BTreeSet::new(),
+                                        unidentified: Vec::new(),
+                                        unidentified_parents: Vec::new(),
+                                        hidden_sub_task_uids: BTreeSet::new(),
+                                        sub_tasks_incomplete: false,
+                                        sub_task_projects: Vec::new(),
+                                        transfers: Vec::new(),
+                                    })
+                                })()
+                            } else {
+                                reader.read_project_fresh(project_id)
+                            };
+                            loaded.insert(project_id.to_string(), res.map_err(|e| e.to_string()));
+                        }
+                    };
+
+                let record_local_dups =
+                    |dups: BTreeMap<String, Vec<String>>,
+                     loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
+                     foreign: &mut ForeignResolution| {
+                        for (uid, hints) in dups {
+                            let mut recorded = false;
+                            for hint_id in hints {
+                                if !served_map.contains_key(hint_id.as_str()) {
+                                    continue;
+                                }
+                                load_one(loaded, &hint_id);
+                                let is_served =
+                                    served_map.get(hint_id.as_str()).copied().unwrap_or(true);
+                                match loaded.get(&hint_id) {
+                                    Some(Ok(snap)) if !snap.complete => {
+                                        let proj = is_served.then(|| hint_id.clone());
+                                        foreign
+                                            .errors
+                                            .insert(uid.clone(), (proj, "incomplete_snapshot"));
+                                        if is_served {
+                                            let detail = format!(
+                                                "project `{hint_id}` has incomplete files{}",
+                                                snap.incomplete_suffix()
+                                            );
+                                            if !foreign.unreadable_details.contains(&detail) {
+                                                foreign.unreadable_details.push(detail);
+                                            }
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        let proj = is_served.then(|| hint_id.clone());
+                                        foreign
+                                            .errors
+                                            .insert(uid.clone(), (proj, "unreadable_project"));
+                                        if is_served {
+                                            let detail = format!("project `{hint_id}`: {err}");
+                                            if !foreign.unreadable_details.contains(&detail) {
+                                                foreign.unreadable_details.push(detail);
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(snap)) if !recorded => {
+                                        if let Some(task) =
+                                            snap.tasks.iter().find(|t| t.uid.as_str() == uid)
+                                        {
+                                            foreign.tasks.push((
+                                                hint_id,
+                                                DependencyAuthority::Local,
+                                                task.clone(),
+                                                snap.terminal.clone(),
+                                            ));
+                                            recorded = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    };
+
+                record_local_dups(initial_dups, &mut loaded, &mut snapshot.foreign);
+
+                while let Some(uid) = walk.queue.pop_front() {
+                    let mut found_in: Vec<String> = Vec::new();
+                    let mut hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> =
+                        Vec::new();
+                    let mut unlisted_hinted_errors: Vec<(
+                        Option<String>,
+                        &'static str,
+                        Option<String>,
+                    )> = Vec::new();
+
+                    let hints = other_uids.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+                    for hint_id in hints {
+                        if !served_map.contains_key(hint_id.as_str()) {
+                            if !cached_only
+                                && source_name.is_some()
+                                && reader.is_allowed_in_source(hint_id)
+                            {
+                                unlisted_hinted_errors.push((
+                                    Some(hint_id.clone()),
+                                    "unreadable_project",
+                                    Some(format!("project `{hint_id}` is not listed by source")),
+                                ));
+                            }
+                            continue;
+                        }
+                        load_one(&mut loaded, hint_id);
+                        let mut found_here = false;
+                        if let Some(Ok(snap)) = loaded.get(hint_id) {
+                            found_here = snap.tasks.iter().any(|t| t.uid.as_str() == uid);
+                            if !cached_only
+                                && !found_here
+                                && snap.complete
+                                && retried_hints.insert(hint_id.clone())
+                            {
+                                // Moving-picture rule: re-read once more if index hinted this project.
+                                loaded.insert(
+                                    hint_id.clone(),
+                                    reader
+                                        .read_project_fresh(hint_id)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                if let Some(Ok(snap2)) = loaded.get(hint_id) {
+                                    found_here = snap2.tasks.iter().any(|t| t.uid.as_str() == uid);
+                                }
+                            }
+                        }
+                        if found_here {
+                            found_in.push(hint_id.clone());
+                        } else {
+                            match loaded.get(hint_id) {
+                                Some(Ok(snap)) if !snap.complete => {
+                                    let is_served =
+                                        served_map.get(hint_id.as_str()).copied().unwrap_or(true);
+                                    let proj = is_served.then(|| hint_id.clone());
+                                    let detail = is_served.then(|| {
+                                        format!(
+                                            "project `{hint_id}` has incomplete files{}",
+                                            snap.incomplete_suffix()
+                                        )
+                                    });
+                                    hinted_errors.push((proj, "incomplete_snapshot", detail));
+                                }
+                                Some(Err(err)) => {
+                                    let is_served =
+                                        served_map.get(hint_id.as_str()).copied().unwrap_or(true);
+                                    let proj = is_served.then(|| hint_id.clone());
+                                    let detail =
+                                        is_served.then(|| format!("project `{hint_id}`: {err}"));
+                                    hinted_errors.push((proj, "unreadable_project", detail));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    if found_in.is_empty() {
+                        for (proj_id, res) in &loaded {
+                            if let Ok(snap) = res
+                                && snap.tasks.iter().any(|t| t.uid.as_str() == uid)
+                            {
+                                found_in.push(proj_id.clone());
+                            }
+                        }
+                    }
+
+                    if found_in.is_empty() && !scanned_all {
+                        for info in &local_others {
+                            if !loaded.contains_key(&info.id) {
+                                load_one(&mut loaded, &info.id);
+                                if let Some(Ok(snap)) = loaded.get(&info.id)
+                                    && snap.tasks.iter().any(|t| t.uid.as_str() == uid)
+                                {
+                                    found_in.push(info.id.clone());
+                                }
+                            }
+                        }
+                        scanned_all = true;
+                    }
+
+                    if found_in.len() > 1 {
+                        snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
                         continue;
                     }
-                    load_one(loaded, &hint_id);
-                    let is_served = served_map.get(hint_id.as_str()).copied().unwrap_or(true);
-                    match loaded.get(&hint_id) {
-                        Some(Ok(snap)) if !snap.complete => {
-                            let proj = is_served.then(|| hint_id.clone());
-                            foreign
-                                .errors
-                                .insert(uid.clone(), (proj, "incomplete_snapshot"));
-                            if is_served {
-                                let detail = format!(
-                                    "project `{hint_id}` has incomplete files{}",
-                                    snap.incomplete_suffix()
+                    if !hinted_errors.is_empty() {
+                        let (proj, reason, _) = hinted_errors[0].clone();
+                        snapshot.foreign.errors.insert(uid, (proj, reason));
+                        for (_, _, detail) in hinted_errors {
+                            if let Some(detail) = detail
+                                && !snapshot.foreign.unreadable_details.contains(&detail)
+                            {
+                                snapshot.foreign.unreadable_details.push(detail);
+                            }
+                        }
+                        continue;
+                    }
+                    if found_in.is_empty() && !unlisted_hinted_errors.is_empty() {
+                        let (proj, reason, _) = unlisted_hinted_errors[0].clone();
+                        snapshot.foreign.errors.insert(uid, (proj, reason));
+                        for (_, _, detail) in unlisted_hinted_errors {
+                            if let Some(detail) = detail
+                                && !snapshot.foreign.unreadable_details.contains(&detail)
+                            {
+                                snapshot.foreign.unreadable_details.push(detail);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(proj_id) = found_in.into_iter().next() {
+                        let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
+                        if let Some(Ok(snap)) = loaded.get(&proj_id) {
+                            if !snap.complete {
+                                snapshot.foreign.errors.insert(
+                                    uid,
+                                    (is_served.then(|| proj_id.clone()), "incomplete_snapshot"),
                                 );
-                                if !foreign.unreadable_details.contains(&detail) {
-                                    foreign.unreadable_details.push(detail);
+                                if is_served {
+                                    let detail = format!(
+                                        "project `{proj_id}` has incomplete files{}",
+                                        snap.incomplete_suffix()
+                                    );
+                                    if !snapshot.foreign.unreadable_details.contains(&detail) {
+                                        snapshot.foreign.unreadable_details.push(detail);
+                                    }
+                                }
+                                continue;
+                            }
+                            let matching: Vec<&Task> = snap
+                                .tasks
+                                .iter()
+                                .filter(|t| t.uid.as_str() == uid)
+                                .collect();
+                            if matching.len() > 1 {
+                                snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
+                                continue;
+                            }
+                            if let Some(task) = matching.into_iter().next() {
+                                if snap.unsafe_uids.contains(uid.as_str()) {
+                                    snapshot.foreign.unsafe_uids.insert(uid.clone());
+                                }
+                                if recorded_task_uids.insert(uid.clone()) {
+                                    snapshot.foreign.tasks.push((
+                                        proj_id.clone(),
+                                        DependencyAuthority::Local,
+                                        task.clone(),
+                                        snap.terminal.clone(),
+                                    ));
+                                    walk.expand(&task.depends_on);
+                                    let mut more_dups: BTreeMap<String, Vec<String>> =
+                                        BTreeMap::new();
+                                    for local_uid in walk.pending_local_dups.drain(..) {
+                                        if let Some(hints) = other_uids.get(&local_uid)
+                                            && !hints.is_empty()
+                                        {
+                                            more_dups.insert(local_uid, hints.clone());
+                                        }
+                                    }
+                                    record_local_dups(
+                                        more_dups,
+                                        &mut loaded,
+                                        &mut snapshot.foreign,
+                                    );
                                 }
                             }
                         }
-                        Some(Err(err)) => {
-                            let proj = is_served.then(|| hint_id.clone());
-                            foreign
-                                .errors
-                                .insert(uid.clone(), (proj, "unreadable_project"));
-                            if is_served {
-                                let detail = format!("project `{hint_id}`: {err}");
-                                if !foreign.unreadable_details.contains(&detail) {
-                                    foreign.unreadable_details.push(detail);
+                        continue;
+                    }
+
+                    let mut bad_reason: Option<&'static str> = None;
+                    for (proj_id, res) in &loaded {
+                        let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
+                        match res {
+                            Err(e) => {
+                                bad_reason = Some("unreadable_project");
+                                if is_served {
+                                    let detail = format!("project `{proj_id}`: {e}");
+                                    if !snapshot.foreign.unreadable_details.contains(&detail) {
+                                        snapshot.foreign.unreadable_details.push(detail);
+                                    }
                                 }
                             }
-                        }
-                        Some(Ok(snap)) if !recorded => {
-                            if let Some(task) = snap.tasks.iter().find(|t| t.uid.as_str() == uid) {
-                                foreign
-                                    .tasks
-                                    .push((hint_id, task.clone(), snap.terminal.clone()));
-                                recorded = true;
+                            Ok(snap) if !snap.complete => {
+                                bad_reason.get_or_insert("incomplete_snapshot");
+                                if is_served {
+                                    let detail = format!(
+                                        "project `{proj_id}` has incomplete files{}",
+                                        snap.incomplete_suffix()
+                                    );
+                                    if !snapshot.foreign.unreadable_details.contains(&detail) {
+                                        snapshot.foreign.unreadable_details.push(detail);
+                                    }
+                                }
                             }
+                            Ok(_) => {}
                         }
-                        _ => {}
+                    }
+                    if let Some(reason) = bad_reason {
+                        snapshot.foreign.errors.insert(uid, (None, reason));
                     }
                 }
             }
-        };
+        }
 
-        record_local_dups(initial_dups, &mut loaded, &mut snapshot.foreign);
+        if walk.remote_queue.is_empty() {
+            return;
+        }
+        if cached_only || source_name.is_some() || !reader.supports_remote_dependencies() {
+            let reason = if cached_only {
+                "not_loaded_yet"
+            } else {
+                "unreadable_project"
+            };
+            for (authority, uid) in walk.remote_queue.drain(..) {
+                let node_key = DependencyLink::new(authority.clone(), uid).canonical();
+                snapshot
+                    .foreign
+                    .errors
+                    .insert(node_key, (authority.label().map(str::to_string), reason));
+                if !cached_only {
+                    let detail = format!(
+                        "{} cannot be verified from this context",
+                        authority_detail_label(&authority)
+                    );
+                    if !snapshot.foreign.unreadable_details.contains(&detail) {
+                        snapshot.foreign.unreadable_details.push(detail);
+                    }
+                }
+            }
+            return;
+        }
 
-        while let Some(uid) = walk.queue.pop_front() {
+        let mut authority_projects: BTreeMap<
+            DependencyAuthority,
+            Result<Vec<ForeignProjectInfo>, String>,
+        > = BTreeMap::new();
+        let mut authority_scanned_all: BTreeSet<DependencyAuthority> = BTreeSet::new();
+        let mut remote_loaded: BTreeMap<String, Result<ForeignProjectSnapshot, String>> =
+            BTreeMap::new();
+        let mut remote_retried_hints: BTreeSet<String> = BTreeSet::new();
+        let mut recorded_remote_keys: BTreeSet<String> = BTreeSet::new();
+
+        let load_remote_one =
+            |loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
+             project_id: &str| {
+                if !loaded.contains_key(project_id) {
+                    let res = reader.read_project_fresh(project_id);
+                    loaded.insert(project_id.to_string(), res.map_err(|e| e.to_string()));
+                }
+            };
+
+        while let Some((authority, uid)) = walk.remote_queue.pop_front() {
+            let uid_str = uid.as_str().to_string();
+            let node_key = DependencyLink::new(authority.clone(), uid).canonical();
+            if !authority_projects.contains_key(&authority) {
+                let list = reader
+                    .remote_authority_projects(&authority)
+                    .map_err(|e| e.to_string());
+                authority_projects.insert(authority.clone(), list);
+            }
+            let listed_projects = match authority_projects.get(&authority) {
+                Some(Ok(list)) => list.clone(),
+                Some(Err(err)) => {
+                    snapshot.foreign.errors.insert(
+                        node_key,
+                        (authority.label().map(str::to_string), "unreadable_project"),
+                    );
+                    let detail = format!("{}: {err}", authority_detail_label(&authority));
+                    if !snapshot.foreign.unreadable_details.contains(&detail) {
+                        snapshot.foreign.unreadable_details.push(detail);
+                    }
+                    continue;
+                }
+                None => unreachable!(),
+            };
+            let listed_ids: BTreeSet<&str> =
+                listed_projects.iter().map(|p| p.id.as_str()).collect();
             let mut found_in: Vec<String> = Vec::new();
             let mut hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> = Vec::new();
             let mut unlisted_hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> =
                 Vec::new();
 
-            let hints = other_uids.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+            let hints = other_uids.get(&uid_str).map(Vec::as_slice).unwrap_or(&[]);
             for hint_id in hints {
-                if !served_map.contains_key(hint_id.as_str()) {
-                    if !cached_only && source_name.is_some() && reader.is_allowed_in_source(hint_id)
-                    {
+                if !project_matches_authority(&authority, hint_id) {
+                    continue;
+                }
+                if !listed_ids.contains(hint_id.as_str()) {
+                    if reader.is_allowed_in_authority(&authority, hint_id) {
                         unlisted_hinted_errors.push((
                             Some(hint_id.clone()),
                             "unreadable_project",
@@ -620,49 +1021,45 @@ impl App {
                     }
                     continue;
                 }
-                load_one(&mut loaded, hint_id);
+                load_remote_one(&mut remote_loaded, hint_id);
                 let mut found_here = false;
-                if let Some(Ok(snap)) = loaded.get(hint_id) {
-                    found_here = snap.tasks.iter().any(|t| t.uid.as_str() == uid);
-                    if !cached_only
-                        && !found_here
-                        && snap.complete
-                        && retried_hints.insert(hint_id.clone())
+                if let Some(Ok(snap)) = remote_loaded.get(hint_id) {
+                    found_here = snap.tasks.iter().any(|t| t.uid.as_str() == uid_str);
+                    if !found_here && snap.complete && remote_retried_hints.insert(hint_id.clone())
                     {
-                        // Moving-picture rule: re-read once more if index hinted this project.
-                        loaded.insert(
+                        remote_loaded.insert(
                             hint_id.clone(),
                             reader
                                 .read_project_fresh(hint_id)
                                 .map_err(|e| e.to_string()),
                         );
-                        if let Some(Ok(snap2)) = loaded.get(hint_id) {
-                            found_here = snap2.tasks.iter().any(|t| t.uid.as_str() == uid);
+                        if let Some(Ok(snap2)) = remote_loaded.get(hint_id) {
+                            found_here = snap2.tasks.iter().any(|t| t.uid.as_str() == uid_str);
                         }
                     }
                 }
                 if found_here {
                     found_in.push(hint_id.clone());
                 } else {
-                    match loaded.get(hint_id) {
+                    match remote_loaded.get(hint_id) {
                         Some(Ok(snap)) if !snap.complete => {
-                            let is_served =
-                                served_map.get(hint_id.as_str()).copied().unwrap_or(true);
-                            let proj = is_served.then(|| hint_id.clone());
-                            let detail = is_served.then(|| {
-                                format!(
-                                    "project `{hint_id}` has incomplete files{}",
-                                    snap.incomplete_suffix()
-                                )
-                            });
-                            hinted_errors.push((proj, "incomplete_snapshot", detail));
+                            let detail = format!(
+                                "project `{hint_id}` has incomplete files{}",
+                                snap.incomplete_suffix()
+                            );
+                            hinted_errors.push((
+                                Some(hint_id.clone()),
+                                "incomplete_snapshot",
+                                Some(detail),
+                            ));
                         }
                         Some(Err(err)) => {
-                            let is_served =
-                                served_map.get(hint_id.as_str()).copied().unwrap_or(true);
-                            let proj = is_served.then(|| hint_id.clone());
-                            let detail = is_served.then(|| format!("project `{hint_id}`: {err}"));
-                            hinted_errors.push((proj, "unreadable_project", detail));
+                            let detail = format!("project `{hint_id}`: {err}");
+                            hinted_errors.push((
+                                Some(hint_id.clone()),
+                                "unreadable_project",
+                                Some(detail),
+                            ));
                         }
                         _ => {}
                     }
@@ -670,36 +1067,39 @@ impl App {
             }
 
             if found_in.is_empty() {
-                for (proj_id, res) in &loaded {
-                    if let Ok(snap) = res
-                        && snap.tasks.iter().any(|t| t.uid.as_str() == uid)
+                for info in &listed_projects {
+                    if let Some(Ok(snap)) = remote_loaded.get(&info.id)
+                        && snap.tasks.iter().any(|t| t.uid.as_str() == uid_str)
                     {
-                        found_in.push(proj_id.clone());
+                        found_in.push(info.id.clone());
                     }
                 }
             }
 
-            if found_in.is_empty() && !scanned_all {
-                for info in &local_others {
-                    if !loaded.contains_key(&info.id) {
-                        load_one(&mut loaded, &info.id);
-                        if let Some(Ok(snap)) = loaded.get(&info.id)
-                            && snap.tasks.iter().any(|t| t.uid.as_str() == uid)
+            if found_in.is_empty() && !authority_scanned_all.contains(&authority) {
+                for info in &listed_projects {
+                    if !remote_loaded.contains_key(&info.id) {
+                        load_remote_one(&mut remote_loaded, &info.id);
+                        if let Some(Ok(snap)) = remote_loaded.get(&info.id)
+                            && snap.tasks.iter().any(|t| t.uid.as_str() == uid_str)
                         {
                             found_in.push(info.id.clone());
                         }
                     }
                 }
-                scanned_all = true;
+                authority_scanned_all.insert(authority.clone());
             }
 
             if found_in.len() > 1 {
-                snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
+                snapshot.foreign.errors.insert(
+                    node_key,
+                    (authority.label().map(str::to_string), "ambiguous_uid"),
+                );
                 continue;
             }
             if !hinted_errors.is_empty() {
                 let (proj, reason, _) = hinted_errors[0].clone();
-                snapshot.foreign.errors.insert(uid, (proj, reason));
+                snapshot.foreign.errors.insert(node_key, (proj, reason));
                 for (_, _, detail) in hinted_errors {
                     if let Some(detail) = detail
                         && !snapshot.foreign.unreadable_details.contains(&detail)
@@ -711,7 +1111,7 @@ impl App {
             }
             if found_in.is_empty() && !unlisted_hinted_errors.is_empty() {
                 let (proj, reason, _) = unlisted_hinted_errors[0].clone();
-                snapshot.foreign.errors.insert(uid, (proj, reason));
+                snapshot.foreign.errors.insert(node_key, (proj, reason));
                 for (_, _, detail) in unlisted_hinted_errors {
                     if let Some(detail) = detail
                         && !snapshot.foreign.unreadable_details.contains(&detail)
@@ -722,53 +1122,54 @@ impl App {
                 continue;
             }
             if let Some(proj_id) = found_in.into_iter().next() {
-                let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
-                if let Some(Ok(snap)) = loaded.get(&proj_id) {
+                if let Some(Ok(snap)) = remote_loaded.get(&proj_id) {
                     if !snap.complete {
-                        snapshot.foreign.errors.insert(
-                            uid,
-                            (is_served.then(|| proj_id.clone()), "incomplete_snapshot"),
+                        snapshot
+                            .foreign
+                            .errors
+                            .insert(node_key, (Some(proj_id.clone()), "incomplete_snapshot"));
+                        let detail = format!(
+                            "project `{proj_id}` has incomplete files{}",
+                            snap.incomplete_suffix()
                         );
-                        if is_served {
-                            let detail = format!(
-                                "project `{proj_id}` has incomplete files{}",
-                                snap.incomplete_suffix()
-                            );
-                            if !snapshot.foreign.unreadable_details.contains(&detail) {
-                                snapshot.foreign.unreadable_details.push(detail);
-                            }
+                        if !snapshot.foreign.unreadable_details.contains(&detail) {
+                            snapshot.foreign.unreadable_details.push(detail);
                         }
                         continue;
                     }
                     let matching: Vec<&Task> = snap
                         .tasks
                         .iter()
-                        .filter(|t| t.uid.as_str() == uid)
+                        .filter(|t| t.uid.as_str() == uid_str)
                         .collect();
                     if matching.len() > 1 {
-                        snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
+                        snapshot
+                            .foreign
+                            .errors
+                            .insert(node_key, (Some(proj_id.clone()), "ambiguous_uid"));
                         continue;
                     }
                     if let Some(task) = matching.into_iter().next() {
-                        if snap.unsafe_uids.contains(uid.as_str()) {
-                            snapshot.foreign.unsafe_uids.insert(uid.clone());
+                        if snap.unsafe_uids.contains(uid_str.as_str()) {
+                            snapshot.foreign.unsafe_uids.insert(node_key.clone());
                         }
-                        if recorded_task_uids.insert(uid.clone()) {
+                        if recorded_remote_keys.insert(node_key) {
                             snapshot.foreign.tasks.push((
-                                proj_id.clone(),
+                                proj_id,
+                                authority.clone(),
                                 task.clone(),
                                 snap.terminal.clone(),
                             ));
-                            walk.expand(&task.depends_on);
-                            let mut more_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                            for local_uid in walk.pending_local_dups.drain(..) {
-                                if let Some(hints) = other_uids.get(&local_uid)
-                                    && !hints.is_empty()
-                                {
-                                    more_dups.insert(local_uid, hints.clone());
+                            for dep_raw in &task.depends_on {
+                                if let Some(dep_uid) = TaskUid::parse(dep_raw) {
+                                    let dep_key =
+                                        DependencyLink::new(authority.clone(), dep_uid.clone())
+                                            .canonical();
+                                    if walk.queued_remote.insert(dep_key) {
+                                        walk.remote_queue.push_back((authority.clone(), dep_uid));
+                                    }
                                 }
                             }
-                            record_local_dups(more_dups, &mut loaded, &mut snapshot.foreign);
                         }
                     }
                 }
@@ -776,35 +1177,34 @@ impl App {
             }
 
             let mut bad_reason: Option<&'static str> = None;
-            for (proj_id, res) in &loaded {
-                let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
-                match res {
-                    Err(e) => {
+            for info in &listed_projects {
+                match remote_loaded.get(&info.id) {
+                    Some(Err(e)) => {
                         bad_reason = Some("unreadable_project");
-                        if is_served {
-                            let detail = format!("project `{proj_id}`: {e}");
-                            if !snapshot.foreign.unreadable_details.contains(&detail) {
-                                snapshot.foreign.unreadable_details.push(detail);
-                            }
+                        let detail = format!("project `{}`: {e}", info.id);
+                        if !snapshot.foreign.unreadable_details.contains(&detail) {
+                            snapshot.foreign.unreadable_details.push(detail);
                         }
                     }
-                    Ok(snap) if !snap.complete => {
+                    Some(Ok(snap)) if !snap.complete => {
                         bad_reason.get_or_insert("incomplete_snapshot");
-                        if is_served {
-                            let detail = format!(
-                                "project `{proj_id}` has incomplete files{}",
-                                snap.incomplete_suffix()
-                            );
-                            if !snapshot.foreign.unreadable_details.contains(&detail) {
-                                snapshot.foreign.unreadable_details.push(detail);
-                            }
+                        let detail = format!(
+                            "project `{}` has incomplete files{}",
+                            info.id,
+                            snap.incomplete_suffix()
+                        );
+                        if !snapshot.foreign.unreadable_details.contains(&detail) {
+                            snapshot.foreign.unreadable_details.push(detail);
                         }
                     }
-                    Ok(_) => {}
+                    _ => {}
                 }
             }
             if let Some(reason) = bad_reason {
-                snapshot.foreign.errors.insert(uid, (None, reason));
+                snapshot
+                    .foreign
+                    .errors
+                    .insert(node_key, (authority.label().map(str::to_string), reason));
             }
         }
     }
@@ -1142,20 +1542,34 @@ impl App {
     }
 
     pub fn dependency_target(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
-        self.dependency_target_inner(key, true)
+        self.dependency_link_target_inner(key, true, false)
+            .map(|link| link.uid)
     }
 
     pub fn dependency_target_for_remove(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
-        self.dependency_target_inner(key, false)
+        self.dependency_link_target_inner(key, false, false)
+            .map(|link| link.uid)
     }
 
-    fn dependency_target_inner(
+    pub fn dependency_link_target(&self, key: &TaskKey) -> Result<DependencyLink, AppError> {
+        self.dependency_link_target_inner(key, true, true)
+    }
+
+    pub fn dependency_link_target_for_remove(
+        &self,
+        key: &TaskKey,
+    ) -> Result<DependencyLink, AppError> {
+        self.dependency_link_target_inner(key, false, true)
+    }
+
+    fn dependency_link_target_inner(
         &self,
         key: &TaskKey,
         require_live: bool,
-    ) -> Result<TaskUid, AppError> {
+        allow_remote: bool,
+    ) -> Result<DependencyLink, AppError> {
         match self.get_by_key(key) {
-            Ok(task) if task.key == *key => Ok(task.uid),
+            Ok(task) if task.key == *key => Ok(DependencyLink::local(task.uid)),
             Ok(_) => Err(AppError::Dependency(format!(
                 "{} is being renumbered; retry after reconciliation",
                 self.display_key(key)
@@ -1163,11 +1577,15 @@ impl App {
             Err(AppError::NoSuchKey(_)) => {
                 if require_live {
                     if let Some(resolved) = self.resolve_transferred_key(key)? {
-                        return self.dependency_uid_from_transfer(&resolved);
+                        return self.dependency_link_from_transfer(
+                            &resolved,
+                            &DependencyAuthority::Local,
+                            allow_remote,
+                        );
                     }
                 } else if self.backend.is_remote() {
                     if let Some(resolved) = self.resolve_transferred_key(key)? {
-                        return Ok(resolved.uid);
+                        return Ok(DependencyLink::local(resolved.uid));
                     }
                 } else if let Some(rec) = self
                     .backend
@@ -1176,13 +1594,24 @@ impl App {
                     .into_iter()
                     .find(|r| r.from_key == *key)
                 {
-                    return Ok(rec.uid);
+                    if allow_remote
+                        && let Some(reader) = &self.foreign_reader
+                        && let Some(authority) =
+                            reader.remote_authority_for_project(&rec.to_project)
+                    {
+                        return Ok(DependencyLink::new(authority, rec.uid));
+                    }
+                    return Ok(DependencyLink::local(rec.uid));
                 }
                 if !key
                     .prefix
                     .eq_ignore_ascii_case(&self.backend.load_project()?.prefix)
                 {
-                    return self.foreign_dependency_target_by_key(key, require_live);
+                    return self.foreign_dependency_link_target_by_key(
+                        key,
+                        require_live,
+                        allow_remote,
+                    );
                 }
                 Err(AppError::NoSuchKey(key.to_string()))
             }
@@ -1195,25 +1624,54 @@ impl App {
         project_id: &str,
         key: &TaskKey,
     ) -> Result<TaskUid, AppError> {
-        self.dependency_target_in_project_inner(project_id, key, false)
+        self.dependency_link_target_in_project_inner(project_id, key, false, false)
+            .map(|link| link.uid)
     }
 
-    fn dependency_uid_from_transfer(
+    pub fn dependency_link_target_in_project(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+    ) -> Result<DependencyLink, AppError> {
+        self.dependency_link_target_in_project_inner(project_id, key, true, true)
+    }
+
+    pub fn dependency_link_target_in_project_for_remove(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+    ) -> Result<DependencyLink, AppError> {
+        self.dependency_link_target_in_project_inner(project_id, key, false, true)
+    }
+
+    fn dependency_link_from_transfer(
         &self,
         resolved: &crate::transfer::ResolvedTransfer,
-    ) -> Result<TaskUid, AppError> {
+        authority: &DependencyAuthority,
+        allow_remote: bool,
+    ) -> Result<DependencyLink, AppError> {
         let target = |project: &str, key: &TaskKey| match self.foreign_reader() {
             Some(reader) => reader.display_key(project, key).to_string(),
             None => key.to_string(),
         };
         let from = target(&resolved.from_project, &resolved.from_key);
         match &resolved.destination {
-            crate::transfer::TransferDestination::Live { .. } => Ok(resolved.uid.clone()),
+            crate::transfer::TransferDestination::Live { .. } => {
+                Ok(DependencyLink::new(authority.clone(), resolved.uid.clone()))
+            }
             crate::transfer::TransferDestination::Hidden => Err(AppError::Dependency(format!(
                 "{} moved to a project this server does not show",
                 from
             ))),
             crate::transfer::TransferDestination::Remote { project, key } => {
+                if allow_remote
+                    && self
+                        .foreign_reader
+                        .as_ref()
+                        .is_some_and(|r| r.supports_remote_dependencies())
+                {
+                    return self.dependency_link_target_in_project_inner(project, key, true, true);
+                }
                 Err(AppError::Dependency(format!(
                     "{} was transferred to `{project}` ({}): prerequisites must be in a local project on this machine",
                     from,
@@ -1251,18 +1709,20 @@ impl App {
         project_id: &str,
         key: &TaskKey,
     ) -> Result<TaskUid, AppError> {
-        self.dependency_target_in_project_inner(project_id, key, true)
+        self.dependency_link_target_in_project_inner(project_id, key, true, false)
+            .map(|link| link.uid)
     }
 
-    fn dependency_target_in_project_inner(
+    fn dependency_link_target_in_project_inner(
         &self,
         project_id: &str,
         key: &TaskKey,
         require_live: bool,
-    ) -> Result<TaskUid, AppError> {
+        allow_remote: bool,
+    ) -> Result<DependencyLink, AppError> {
         if project_id == self.project {
             return match self.get_by_key(key) {
-                Ok(task) if task.key == *key => Ok(task.uid),
+                Ok(task) if task.key == *key => Ok(DependencyLink::local(task.uid)),
                 Ok(_) => Err(AppError::Dependency(format!(
                     "{} is being renumbered; retry after reconciliation",
                     self.display_key(key)
@@ -1270,11 +1730,15 @@ impl App {
                 Err(AppError::NoSuchKey(_)) => {
                     if require_live {
                         if let Some(resolved) = self.resolve_transferred_key(key)? {
-                            return self.dependency_uid_from_transfer(&resolved);
+                            return self.dependency_link_from_transfer(
+                                &resolved,
+                                &DependencyAuthority::Local,
+                                allow_remote,
+                            );
                         }
                     } else if self.backend.is_remote() {
                         if let Some(resolved) = self.resolve_transferred_key(key)? {
-                            return Ok(resolved.uid);
+                            return Ok(DependencyLink::local(resolved.uid));
                         }
                     } else if let Some(rec) = self
                         .backend
@@ -1283,7 +1747,14 @@ impl App {
                         .into_iter()
                         .find(|r| r.from_key == *key)
                     {
-                        return Ok(rec.uid);
+                        if allow_remote
+                            && let Some(reader) = &self.foreign_reader
+                            && let Some(authority) =
+                                reader.remote_authority_for_project(&rec.to_project)
+                        {
+                            return Ok(DependencyLink::new(authority, rec.uid));
+                        }
+                        return Ok(DependencyLink::local(rec.uid));
                     }
                     Err(AppError::NoSuchKey(key.to_string()))
                 }
@@ -1296,27 +1767,52 @@ impl App {
             )));
         };
         let others = reader.other_project_ids()?;
-        let Some(info) = others.into_iter().find(|p| {
+        let found = others.into_iter().find(|p| {
             p.id == project_id
                 || reader.source_name().is_some_and(|src| {
                     !project_id.contains('/') && p.id == format!("{src}/{project_id}")
                 })
-        }) else {
-            if let Some(src) = reader.source_name() {
-                return Err(AppError::Dependency(format!(
-                    "project `{project_id}` is not among the projects source `{src}` shows"
-                )));
+        });
+        let (resolved_id, authority) = match found {
+            Some(info) if reader.source_name().is_some() || info.is_local => {
+                (info.id, DependencyAuthority::Local)
             }
-            return Err(AppError::Dependency(format!(
-                "unknown project `{project_id}`"
-            )));
+            Some(info) => {
+                if allow_remote
+                    && reader.source_name().is_none()
+                    && reader.supports_remote_dependencies()
+                    && let Some(authority) = reader.remote_authority_for_project(&info.id)
+                {
+                    (info.id, authority)
+                } else {
+                    return Err(AppError::Dependency(format!(
+                        "cannot depend on `{project_id}`: prerequisites must be in a local project on this machine"
+                    )));
+                }
+            }
+            None => {
+                if let Some(src) = reader.source_name() {
+                    return Err(AppError::Dependency(format!(
+                        "project `{project_id}` is not among the projects source `{src}` shows"
+                    )));
+                }
+                if allow_remote
+                    && reader.supports_remote_dependencies()
+                    && let Some(remote_info) = reader.find_remote_project(project_id)?
+                    && let Some(authority) = reader.remote_authority_for_project(&remote_info.id)
+                {
+                    (remote_info.id, authority)
+                } else if !allow_remote && reader.is_remote_project(project_id) {
+                    return Err(AppError::Dependency(format!(
+                        "cannot depend on `{project_id}`: prerequisites must be in a local project on this machine"
+                    )));
+                } else {
+                    return Err(AppError::Dependency(format!(
+                        "unknown project `{project_id}`"
+                    )));
+                }
+            }
         };
-        if reader.source_name().is_none() && !info.is_local {
-            return Err(AppError::Dependency(format!(
-                "cannot depend on `{project_id}`: prerequisites must be in a local project on this machine"
-            )));
-        }
-        let resolved_id = info.id;
         let shown = reader.display_key(&resolved_id, key);
         let snap = reader.read_project_fresh(&resolved_id)?;
         if !snap.complete {
@@ -1329,21 +1825,25 @@ impl App {
         let key = &server_key;
         let matching: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
         match matching.as_slice() {
-            [task] => Ok(task.uid.clone()),
+            [task] => Ok(DependencyLink::new(authority, task.uid.clone())),
             [] => {
                 if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
                     if !require_live {
-                        return Ok(rec.uid);
+                        return Ok(DependencyLink::new(authority, rec.uid));
                     }
                     let followed = self.follow_transfer_record(rec)?;
-                    return self.dependency_uid_from_transfer(&followed);
+                    return self.dependency_link_from_transfer(&followed, &authority, allow_remote);
                 }
                 if let Some(lookup) = reader.lookup_transfer(&resolved_id, key)? {
-                    let resolved = self.resolved_from_remote_lookup(&resolved_id, lookup);
+                    let resolved = if authority.is_local() {
+                        self.resolved_from_remote_lookup(&resolved_id, lookup)
+                    } else {
+                        self.resolved_from_remote_lookup_in(&resolved_id, &authority, lookup)
+                    };
                     if !require_live {
-                        return Ok(resolved.uid);
+                        return Ok(DependencyLink::new(authority, resolved.uid));
                     }
-                    return self.dependency_uid_from_transfer(&resolved);
+                    return self.dependency_link_from_transfer(&resolved, &authority, allow_remote);
                 }
                 let ci_hint = snap
                     .tasks
@@ -1368,11 +1868,12 @@ impl App {
         }
     }
 
-    fn foreign_dependency_target_by_key(
+    fn foreign_dependency_link_target_by_key(
         &self,
         key: &TaskKey,
         require_live: bool,
-    ) -> Result<TaskUid, AppError> {
+        allow_remote: bool,
+    ) -> Result<DependencyLink, AppError> {
         let Some(reader) = &self.foreign_reader else {
             return Err(AppError::Dependency(format!(
                 "{key} is outside this project; prerequisites must be in a local project on this machine"
@@ -1380,7 +1881,7 @@ impl App {
         };
         let others = reader.other_projects()?;
         let is_source = reader.source_name().is_some();
-        let local_matches: Vec<&ForeignProjectInfo> = others
+        let mut matches: Vec<ForeignProjectInfo> = others
             .iter()
             .filter(|p| {
                 (is_source || p.is_local)
@@ -1389,9 +1890,17 @@ impl App {
                         .as_deref()
                         .is_some_and(|pref| pref.eq_ignore_ascii_case(&key.prefix))
             })
+            .cloned()
             .collect();
-        match local_matches.as_slice() {
-            [only] => {
+        let mut unreadable_sources = Vec::new();
+        if !is_source && allow_remote && reader.supports_remote_dependencies() {
+            let (remote_matches, unreadable) =
+                reader.remote_projects_matching_prefix(&key.prefix, matches.is_empty())?;
+            matches.extend(remote_matches);
+            unreadable_sources = unreadable;
+        }
+        match matches.as_slice() {
+            [only] if only.is_local || is_source => {
                 let snap = reader.read_project_fresh(&only.id)?;
                 if !snap.complete {
                     return Err(AppError::Dependency(format!(
@@ -1402,7 +1911,7 @@ impl App {
                 }
                 let exact: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
                 if let [task] = exact.as_slice() {
-                    return Ok(task.uid.clone());
+                    return Ok(DependencyLink::local(task.uid.clone()));
                 }
                 if exact.len() > 1 {
                     return Err(AppError::Dependency(format!(
@@ -1412,17 +1921,25 @@ impl App {
                 }
                 if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
                     if !require_live {
-                        return Ok(rec.uid);
+                        return Ok(DependencyLink::local(rec.uid));
                     }
                     let followed = self.follow_transfer_record(rec)?;
-                    return self.dependency_uid_from_transfer(&followed);
+                    return self.dependency_link_from_transfer(
+                        &followed,
+                        &DependencyAuthority::Local,
+                        allow_remote,
+                    );
                 }
                 if let Some(lookup) = reader.lookup_transfer(&only.id, key)? {
                     let resolved = self.resolved_from_remote_lookup(&only.id, lookup);
                     if !require_live {
-                        return Ok(resolved.uid);
+                        return Ok(DependencyLink::local(resolved.uid));
                     }
-                    return self.dependency_uid_from_transfer(&resolved);
+                    return self.dependency_link_from_transfer(
+                        &resolved,
+                        &DependencyAuthority::Local,
+                        allow_remote,
+                    );
                 }
                 let ci = snap
                     .tasks
@@ -1437,21 +1954,38 @@ impl App {
                     only.id
                 )))
             }
+            [only] => {
+                let shown = reader.display_key(&only.id, key);
+                if shown.prefix.eq_ignore_ascii_case(&key.prefix) && shown.prefix != key.prefix {
+                    return Err(AppError::Dependency(format!(
+                        "no task with key {key}; did you mean {shown}?"
+                    )));
+                }
+                self.dependency_link_target_in_project_inner(&only.id, key, require_live, true)
+            }
             [] => {
                 if let Some(src) = reader.source_name() {
                     return Err(AppError::Dependency(format!(
                         "{key} does not match any project source `{src}` shows"
                     )));
                 }
-                if let Some(remote) = others.iter().find(|p| {
-                    !p.is_local
-                        && p.prefix
-                            .as_deref()
-                            .is_some_and(|pref| pref.eq_ignore_ascii_case(&key.prefix))
-                }) {
+                if !allow_remote
+                    && let Some(remote) = others.iter().find(|p| {
+                        !p.is_local
+                            && p.prefix
+                                .as_deref()
+                                .is_some_and(|pref| pref.eq_ignore_ascii_case(&key.prefix))
+                    })
+                {
                     return Err(AppError::Dependency(format!(
                         "cannot depend on `{}` ({key}): prerequisites must be in a local project on this machine",
                         remote.id
+                    )));
+                }
+                if !unreadable_sources.is_empty() {
+                    return Err(AppError::Dependency(format!(
+                        "{key} does not match any reachable project (could not check: {})",
+                        unreadable_sources.join(", ")
                     )));
                 }
                 Err(AppError::Dependency(format!(
@@ -2296,5 +2830,179 @@ mod source_tests {
             msg.contains("has incomplete files") && !msg.contains("()"),
             "{msg}"
         );
+    }
+
+    struct RemoteAuthorityReader {
+        allow_remote: bool,
+        authorities: BTreeMap<DependencyAuthority, Result<Vec<ForeignProjectInfo>, String>>,
+        snaps: BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
+        read_calls: AtomicUsize,
+    }
+
+    impl ForeignProjectReader for RemoteAuthorityReader {
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(Vec::new())
+        }
+
+        fn supports_remote_dependencies(&self) -> bool {
+            self.allow_remote
+        }
+
+        fn remote_authority_projects(
+            &self,
+            authority: &DependencyAuthority,
+        ) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            match self.authorities.get(authority) {
+                Some(Ok(list)) => Ok(list.clone()),
+                Some(Err(err)) => Err(BackendError::Unavailable(err.clone()).into()),
+                None => Err(BackendError::Io("unknown authority".into()).into()),
+            }
+        }
+
+        fn is_allowed_in_authority(
+            &self,
+            authority: &DependencyAuthority,
+            project_id: &str,
+        ) -> bool {
+            match authority {
+                DependencyAuthority::Source(src) => project_id.starts_with(&format!("{src}/")),
+                DependencyAuthority::RemoteProject(proj) => project_id == proj,
+                DependencyAuthority::Local => true,
+            }
+        }
+
+        fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            match self.snaps.get(project_id) {
+                Some(Ok(snap)) => Ok(snap.clone()),
+                Some(Err(err)) => Err(BackendError::Unavailable(err.clone()).into()),
+                None => Err(BackendError::Unavailable(format!("unreachable {project_id}")).into()),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_link_in_cached_mode_or_without_remote_support_blocks_even_with_cached_done_task() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let own_dir = dir.path().join("own");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::write(
+            own_dir.join("project.toml"),
+            "[project]\nid = \"own\"\nname = \"Own\"\nprefix = \"OWN\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let remote_uid = TaskUid::generate();
+        let remote_task = make_task(&remote_uid, "WRK", 1, "done", Vec::new());
+        index
+            .cache_tasks("studio/work", std::slice::from_ref(&remote_task))
+            .unwrap();
+        index.record_sync("studio/work", 1000).unwrap();
+        index
+            .cache_project_config(
+                "studio/work",
+                "[project]\nid = \"work\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+
+        let local_task = make_task(
+            &TaskUid::generate(),
+            "OWN",
+            1,
+            "todo",
+            vec![DependencyLink::source("studio", remote_uid.clone()).canonical()],
+        );
+        let backend = MarkdownBackend::new(own_dir.clone());
+        backend
+            .put(local_task.clone(), None, Default::default())
+            .unwrap();
+        index
+            .cache_tasks("own", std::slice::from_ref(&local_task))
+            .unwrap();
+        index
+            .cache_project_config(
+                "own",
+                "[project]\nid = \"own\"\nprefix = \"OWN\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+
+        let reader_disabled = Arc::new(RemoteAuthorityReader {
+            allow_remote: false,
+            authorities: BTreeMap::new(),
+            snaps: BTreeMap::new(),
+            read_calls: AtomicUsize::new(0),
+        });
+        let cached_app = App::only_cached(
+            SqliteIndex::open(&dir.path().join("index.db")).unwrap(),
+            "own".into(),
+        )
+        .with_foreign_reader(reader_disabled.clone());
+        let cached = cached_app.cached_list().unwrap();
+        let cached_elig = &cached.eligibility[local_task.uid.as_str()];
+        assert!(!cached_elig.is_eligible);
+        assert_eq!(cached_elig.waits[0].reason, Some("not_loaded_yet"));
+
+        let live_app_disabled = App::new(
+            Box::new(MarkdownBackend::new(own_dir.clone())),
+            SqliteIndex::open(&dir.path().join("index.db")).unwrap(),
+            None,
+            "own".into(),
+        )
+        .with_foreign_reader(reader_disabled.clone());
+        live_app_disabled.reconcile(1000).unwrap();
+        let elig = live_app_disabled
+            .list_eligibility(&live_app_disabled.list(true).unwrap())
+            .unwrap();
+        assert!(!elig[local_task.uid.as_str()].is_eligible);
+        assert_eq!(
+            elig[local_task.uid.as_str()].waits[0].reason,
+            Some("unreadable_project")
+        );
+        assert_eq!(reader_disabled.read_calls.load(Ordering::SeqCst), 0);
+
+        let reader_live = Arc::new(RemoteAuthorityReader {
+            allow_remote: true,
+            authorities: BTreeMap::from([(
+                DependencyAuthority::Source("studio".into()),
+                Ok(vec![ForeignProjectInfo {
+                    id: "studio/work".into(),
+                    prefix: Some("WRK".into()),
+                    is_local: false,
+                    is_served: true,
+                }]),
+            )]),
+            snaps: BTreeMap::from([(
+                "studio/work".into(),
+                Ok(ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
+                    terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
+                    tasks: vec![remote_task],
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
+                    transfers: Vec::new(),
+                }),
+            )]),
+            read_calls: AtomicUsize::new(0),
+        });
+        let live_app = App::new(
+            Box::new(MarkdownBackend::new(own_dir)),
+            index,
+            None,
+            "own".into(),
+        )
+        .with_foreign_reader(reader_live.clone());
+        live_app.reconcile(1000).unwrap();
+        let elig = live_app
+            .list_eligibility(&live_app.list(true).unwrap())
+            .unwrap();
+        assert!(elig[local_task.uid.as_str()].is_eligible);
+        assert_eq!(reader_live.read_calls.load(Ordering::SeqCst), 1);
     }
 }

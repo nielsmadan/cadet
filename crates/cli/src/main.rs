@@ -17,8 +17,9 @@ use cadet_app::{
 };
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
-    Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, ParentLink, Priority,
-    ProjectConfig, Revision, SubTaskCounts, Task, TaskFilter, TaskKey, TaskUid, revision,
+    Backend, BackendError, Dependency, DependencyLink, DueBucket, FieldType, FieldValue,
+    ParentLink, Priority, ProjectConfig, Revision, SubTaskCounts, Task, TaskFilter, TaskKey,
+    TaskUid, revision,
 };
 use cadet_registry::{BackendKind, Project, Registry};
 use cadet_sources::ProjectNames;
@@ -2417,6 +2418,72 @@ fn tree_all_projects(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_dependency_link(
+    reg: &Registry,
+    project: &Project,
+    app: &App,
+    names: &ProjectNames,
+    raw: &str,
+    explicit_flag: bool,
+    add: bool,
+    keys: &mut Option<cadet_sources::ServerKeys>,
+) -> Result<DependencyLink, Box<dyn std::error::Error>> {
+    let req = raw.trim();
+    if let Some((proj_id, key_str)) = req.rsplit_once('/') {
+        let target_key =
+            TaskKey::parse(key_str.trim()).ok_or_else(|| format!("`{req}` is not a task key"))?;
+        return Ok(names.dependency_link_target(
+            app,
+            Some(proj_id.trim()),
+            &target_key,
+            add,
+            keys,
+        )?);
+    }
+    if let Some(target_key) = TaskKey::parse(req)
+        && ((project.backend == BackendKind::Remote && names.has_prefixes())
+            || (!app.has_key(&target_key)?
+                && (!target_key
+                    .prefix
+                    .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                    || project.backend == BackendKind::Remote
+                    || app
+                        .list_transfers()?
+                        .records
+                        .iter()
+                        .any(|r| r.from_key == target_key))))
+    {
+        let named_project =
+            if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
+                Some(project.id.as_str())
+            } else {
+                None
+            };
+        return Ok(names.dependency_link_target(app, named_project, &target_key, add, keys)?);
+    }
+    let target = if let Some(num_str) = lookup::parse_number(req)
+        && let Ok(num) = num_str.parse::<u32>()
+        && let target_key = lookup::key_for_number(app, names, num, keys)?
+        && !app.has_key(&target_key)?
+        && (project.backend == BackendKind::Remote
+            || app
+                .list_transfers()?
+                .records
+                .iter()
+                .any(|r| r.from_key == target_key))
+    {
+        target_key
+    } else {
+        lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
+    };
+    Ok(if add {
+        app.dependency_link_target(&target)?
+    } else {
+        app.dependency_link_target_for_remove(&target)?
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_link(
     reg: &Registry,
     project: &Project,
@@ -2434,7 +2501,7 @@ fn resolve_link(
         return Ok(names.dependency_target(app, Some(proj_id.trim()), &target_key, add, keys)?);
     }
     if let Some(target_key) = TaskKey::parse(req)
-        && (names.has_prefixes()
+        && ((project.backend == BackendKind::Remote && names.has_prefixes())
             || (!app.has_key(&target_key)?
                 && (!target_key
                     .prefix
@@ -4286,13 +4353,14 @@ fn run_in_project(
                     let key = lookup::resolve_key(reg, app, names, &key, Titles::Match, &mut keys)?;
                     check_not_blank(&prerequisite)?;
                     let req = prerequisite.trim();
-                    let is_remove_uid = !add
-                        && (TaskUid::parse(req).is_some()
+                    let is_remove_bare_uid = !add && TaskUid::parse(req).is_some();
+                    let is_remove_link = !add
+                        && (DependencyLink::parse(req).is_some()
                             || app.get_by_key(&key)?.depends_on.contains(&prerequisite));
                     let client_number =
                         names.prefix().is_some() && lookup::parse_number(req).is_some();
                     if foreign_write
-                        && !is_remove_uid
+                        && !is_remove_link
                         && !client_number
                         && lookup::split_qualified_key(req).is_none()
                         && lookup::parse_bare_full_key(req).is_none()
@@ -4309,14 +4377,17 @@ fn run_in_project(
                         )
                         .into());
                     }
-                    let target = if is_remove_uid {
-                        if TaskUid::parse(req).is_some() {
-                            req.to_string()
+                    let task = if is_remove_bare_uid {
+                        app.remove_dependency_by_uid(&key, req)?
+                    } else if is_remove_link {
+                        let raw_target = if DependencyLink::parse(req).is_some() {
+                            req
                         } else {
-                            prerequisite
-                        }
+                            &prerequisite
+                        };
+                        app.change_dependency(&key, raw_target, false)?
                     } else {
-                        resolve_link(
+                        let target = resolve_dependency_link(
                             reg,
                             project,
                             app,
@@ -4326,10 +4397,9 @@ fn run_in_project(
                             add,
                             &mut keys,
                         )?
-                        .as_str()
-                        .to_string()
+                        .canonical();
+                        app.change_dependency(&key, &target, add)?
                     };
-                    let task = app.change_dependency(&key, &target, add)?;
                     let stdout = format!(
                         "{}  {}\n",
                         format_write_key(names, &task.key, foreign_write),

@@ -1,6 +1,6 @@
 use cadet_app::{App, AppError, ForeignProjectReader};
-use cadet_core::{CoreError, Dependency, ProjectConfig, Task, TaskKey, TaskUid};
-use cadet_registry::{ProjectRename, Registry};
+use cadet_core::{CoreError, Dependency, DependencyLink, ProjectConfig, Task, TaskKey, TaskUid};
+use cadet_registry::{BackendKind, ProjectRename, Registry};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -43,14 +43,23 @@ impl ProjectNames {
             id: id.into(),
             ..Default::default()
         };
-        let Some((source, _)) = reg.split_source_id(id) else {
-            return names;
-        };
-        names.rename = reg.project_rename(id).cloned().unwrap_or_default();
-        names.prefixes = reg
-            .client_prefixes(source)
-            .map(|(id, prefix)| (id, prefix.into()))
-            .collect();
+        if let Some((source, _)) = reg.split_source_id(id) {
+            names.rename = reg.project_rename(id).cloned().unwrap_or_default();
+            names.prefixes = reg
+                .client_prefixes(source)
+                .map(|(id, prefix)| (id, prefix.into()))
+                .collect();
+        } else if reg
+            .find(id)
+            .is_some_and(|project| project.backend != BackendKind::Remote)
+        {
+            names.prefixes = reg
+                .sources
+                .iter()
+                .flat_map(|source| reg.client_prefixes(&source.name))
+                .map(|(id, prefix)| (id, prefix.into()))
+                .collect();
+        }
         names
     }
 
@@ -302,6 +311,25 @@ impl ProjectNames {
         }
     }
 
+    pub fn dependency_link_target(
+        &self,
+        app: &App,
+        project: Option<&str>,
+        key: &TaskKey,
+        add: bool,
+        keys: &mut Option<ServerKeys>,
+    ) -> Result<DependencyLink, AppError> {
+        if app
+            .foreign_reader()
+            .is_some_and(|reader| reader.source_name().is_some())
+        {
+            return self
+                .dependency_target(app, project, key, add, keys)
+                .map(DependencyLink::local);
+        }
+        resolve_dependency_link(app, project, key, add)
+    }
+
     pub fn dependency_target(
         &self,
         app: &App,
@@ -400,5 +428,19 @@ fn resolve_dependency(
         (Some(id), false) => app.dependency_target_in_project_for_remove(id, key),
         (None, true) => app.dependency_target(key),
         (None, false) => app.dependency_target_for_remove(key),
+    }
+}
+
+fn resolve_dependency_link(
+    app: &App,
+    project: Option<&str>,
+    key: &TaskKey,
+    add: bool,
+) -> Result<DependencyLink, AppError> {
+    match (project, add) {
+        (Some(id), true) => app.dependency_link_target_in_project(id, key),
+        (Some(id), false) => app.dependency_link_target_in_project_for_remove(id, key),
+        (None, true) => app.dependency_link_target(key),
+        (None, false) => app.dependency_link_target_for_remove(key),
     }
 }

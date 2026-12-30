@@ -1622,10 +1622,10 @@ pub fn detail_prerequisite_candidates(
         .task
         .depends_on
         .iter()
-        .map(|raw| {
-            TaskUid::parse(raw)
-                .map(|u| u.as_str().to_string())
-                .unwrap_or_else(|| raw.clone())
+        .filter_map(|raw| {
+            cadet_core::DependencyLink::parse(raw)
+                .filter(|link| link.authority.is_local())
+                .map(|link| link.uid.as_str().to_string())
         })
         .collect();
     project_tasks
@@ -1635,14 +1635,32 @@ pub fn detail_prerequisite_candidates(
         .collect()
 }
 
-fn is_navigable_prerequisite(dep: &Dependency, project_tasks: &[TaskRow]) -> Option<TaskRef> {
-    if dep.reason == Some("missing") {
+fn is_navigable_prerequisite(
+    dep: &Dependency,
+    model: &crate::state::AppModel,
+    project_tasks: &[TaskRow],
+) -> Option<TaskRef> {
+    if matches!(
+        dep.reason,
+        Some(
+            "missing"
+                | "not_found_in_source"
+                | "not_loaded_yet"
+                | "unreadable_project"
+                | "incomplete_snapshot"
+                | "ambiguous_uid"
+                | "invalid_uid"
+        )
+    ) {
         return None;
     }
     let uid = TaskUid::parse(&dep.uid)?;
-    let row = project_tasks
-        .iter()
-        .find(|r| r.summary.uid == uid.as_str())?;
+    let row = match dep.project.as_deref() {
+        Some(project_id) => model
+            .project_snapshot(project_id)
+            .and_then(|snap| snap.tasks.iter().find(|r| r.summary.uid == uid.as_str())),
+        None => project_tasks.iter().find(|r| r.summary.uid == uid.as_str()),
+    }?;
     Some(TaskRef {
         project_id: row.project_id.clone(),
         uid: row.summary.uid.clone(),
@@ -2942,7 +2960,8 @@ fn render_properties_sidebar(
                                         render_prerequisite_row(
                                             idx,
                                             dep,
-                                            editor,
+                                            detail,
+                                            model,
                                             project_tasks,
                                             blocked,
                                             palette,
@@ -3033,10 +3052,12 @@ fn property_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_prerequisite_row(
     idx: usize,
     dep: &Dependency,
-    editor: &DetailEditorState,
+    detail: &TaskDetailData,
+    model: &crate::state::AppModel,
     project_tasks: &[TaskRow],
     blocked: bool,
     palette: &CadetPalette,
@@ -3044,13 +3065,21 @@ fn render_prerequisite_row(
 ) -> AnyElement {
     let category = match dep.reason {
         None => StatusCategory::Terminal,
-        Some("missing" | "cycle" | "ambiguous_uid" | "invalid_dependency") => {
-            StatusCategory::Blocked
-        }
+        Some(
+            "missing"
+            | "not_found_in_source"
+            | "not_loaded_yet"
+            | "unreadable_project"
+            | "incomplete_snapshot"
+            | "cycle"
+            | "ambiguous_uid"
+            | "invalid_dependency"
+            | "invalid_uid",
+        ) => StatusCategory::Blocked,
         Some(_) => dep
             .state
             .as_deref()
-            .map(|s| state_status_category(s, false, Some(&editor.detail.config)))
+            .map(|s| state_status_category(s, false, Some(&detail.config)))
             .unwrap_or(StatusCategory::Blocked),
     };
     let raw_key = dep
@@ -3076,14 +3105,23 @@ fn render_prerequisite_row(
     let title_text = dep.title.clone().unwrap_or_else(|| match dep.reason {
         Some("not_loaded_yet") => "Not loaded yet".to_string(),
         Some("not_found_in_source") => "Not found in source".to_string(),
+        Some("unreadable_project") => "Unreachable or unreadable".to_string(),
+        Some("incomplete_snapshot") => "Incomplete project snapshot".to_string(),
+        Some("ambiguous_uid") => "Ambiguous task UID".to_string(),
         _ => "Missing task".to_string(),
     });
-    let nav_ref = is_navigable_prerequisite(dep, project_tasks);
+    let nav_ref = is_navigable_prerequisite(dep, model, project_tasks);
     let weak_nav = weak.clone();
-    let target_rm = dep.uid.clone();
+    let target_rm = detail
+        .task
+        .depends_on
+        .get(idx)
+        .cloned()
+        .unwrap_or_else(|| dep.uid.clone());
     let weak_rm = weak.clone();
     let reason = dep.reason;
     let uid_id = dep.uid.clone();
+    let rm_selector = format!("detail-remove-prereq-{idx}-{uid_id}");
 
     let mut content = h_flex()
         .id(format!("detail-prereq-nav-{idx}-{uid_id}"))
@@ -3099,11 +3137,14 @@ fn render_prerequisite_row(
                 .gap(px(1.))
                 .child(
                     h_flex()
+                        .min_w_0()
+                        .w_full()
                         .gap(px(5.))
                         .items_center()
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(palette.mono_font)
                                 .text_size(px(11.))
                                 .text_color(palette.text_secondary)
@@ -3159,12 +3200,14 @@ fn render_prerequisite_row(
         .child(content)
         .child(
             clickable(
-                div().id(format!("detail-remove-prereq-{idx}-{uid_id}")),
+                div()
+                    .id(format!("detail-remove-prereq-{idx}-{uid_id}"))
+                    .debug_selector(move || rm_selector.clone()),
                 !blocked,
                 palette.danger.alpha(0.16),
                 move |_, cx| {
                     let _ = weak_rm.update(cx, |this, cx| {
-                        this.request_remove_prerequisite(target_rm.clone(), cx);
+                        this.request_remove_stored_prerequisite(target_rm.clone(), cx);
                     });
                 },
             )

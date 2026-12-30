@@ -2051,6 +2051,23 @@ impl CadetWindow {
     }
 
     pub fn request_remove_prerequisite(&mut self, target_uid: String, cx: &mut Context<Self>) {
+        self.request_remove_prerequisite_inner(target_uid, false, cx);
+    }
+
+    pub fn request_remove_stored_prerequisite(
+        &mut self,
+        stored_link: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_remove_prerequisite_inner(stored_link, true, cx);
+    }
+
+    fn request_remove_prerequisite_inner(
+        &mut self,
+        target_uid: String,
+        exact_stored: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_detail_change(cx) {
             return;
         }
@@ -2067,6 +2084,7 @@ impl CadetWindow {
                 project_id: task_ref.project_id,
                 uid: task_ref.uid,
                 target: target_uid,
+                exact_stored,
                 target_project,
                 detail_generation,
                 project_generation,
@@ -3016,9 +3034,69 @@ impl CadetWindow {
                 for id in listed {
                     self.request_refresh_project(&id, cx);
                 }
+                self.refresh_local_dependents_of_authority(
+                    &cadet_core::DependencyAuthority::Source(name.to_string()),
+                    &HashSet::new(),
+                    cx,
+                );
             }
-            Err(problem) => state.problem = Some(problem),
+            Err(problem) => {
+                state.problem = Some(problem);
+                self.model.refresh_all_pending_changes();
+                self.refresh_local_dependents_of_authority(
+                    &cadet_core::DependencyAuthority::Source(name.to_string()),
+                    &HashSet::new(),
+                    cx,
+                );
+            }
         }
+    }
+
+    fn refresh_local_dependents_of_authority(
+        &mut self,
+        authority: &cadet_core::DependencyAuthority,
+        skip_ids: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let local_ids: Vec<String> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|snap| {
+                snap.project.backend != cadet_registry::BackendKind::Remote
+                    && !skip_ids.contains(&snap.project.id)
+            })
+            .filter(|snap| {
+                snap.tasks.iter().any(|row| {
+                    row.summary.depends_on.iter().any(|raw| {
+                        cadet_core::DependencyLink::parse(raw)
+                            .is_some_and(|link| &link.authority == authority)
+                    })
+                })
+            })
+            .map(|snap| snap.project.id.clone())
+            .collect();
+        if local_ids.is_empty() {
+            return;
+        }
+        let today = self.today();
+        let mut active_local_affected = false;
+        for dep_id in local_ids {
+            if matches!(&self.model.route, Route::Detail(r) if r.project_id == dep_id) {
+                active_local_affected = true;
+            }
+            let generation = self.model.next_project_gen(&dep_id);
+            self.send_worker(WorkerCommand::RefreshProject {
+                project_id: dep_id,
+                generation,
+                today,
+            });
+        }
+        if active_local_affected {
+            self.refresh_active_detail(false, cx);
+        }
+        cx.notify();
     }
 
     fn project_with_unsaved_text(&self) -> Option<String> {
@@ -5199,9 +5277,9 @@ impl CadetWindow {
         project_id: &str,
         prev_states: &std::collections::BTreeMap<String, String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> HashSet<String> {
         let Some(changed_snap) = self.model.project_snapshot(project_id) else {
-            return;
+            return HashSet::new();
         };
         let curr_states: std::collections::BTreeMap<String, String> = changed_snap
             .tasks
@@ -5209,9 +5287,19 @@ impl CadetWindow {
             .map(|t| (t.summary.uid.clone(), t.summary.state.clone()))
             .collect();
         if &curr_states == prev_states {
-            return;
+            return HashSet::new();
         }
         let changed_source = changed_snap.project.source.clone();
+        let changed_is_remote = changed_snap.project.backend == cadet_registry::BackendKind::Remote;
+        let remote_authority = if let Some(src) = &changed_source {
+            Some(cadet_core::DependencyAuthority::Source(src.clone()))
+        } else if changed_is_remote {
+            Some(cadet_core::DependencyAuthority::RemoteProject(
+                project_id.to_string(),
+            ))
+        } else {
+            None
+        };
         let mut uids: HashSet<String> = prev_states.keys().cloned().collect();
         uids.extend(curr_states.keys().cloned());
         let dependents: Vec<(String, Option<String>)> = self
@@ -5219,21 +5307,44 @@ impl CadetWindow {
             .snapshot
             .projects
             .iter()
-            .filter(|snap| snap.project.id != project_id && snap.project.source == changed_source)
+            .filter(|snap| snap.project.id != project_id)
             .filter(|snap| {
-                snap.tasks.iter().any(|row| {
-                    row.summary.depends_on.iter().any(|raw| {
-                        cadet_core::TaskUid::parse(raw).is_some_and(|u| uids.contains(u.as_str()))
+                if snap.project.source == changed_source
+                    && (!changed_is_remote || changed_source.is_some())
+                {
+                    snap.tasks.iter().any(|row| {
+                        row.summary.depends_on.iter().any(|raw| {
+                            cadet_core::TaskUid::parse(raw)
+                                .is_some_and(|u| uids.contains(u.as_str()))
+                        })
                     })
-                })
+                } else if snap.project.backend != cadet_registry::BackendKind::Remote
+                    && let Some(authority) = &remote_authority
+                {
+                    snap.tasks.iter().any(|row| {
+                        row.summary.depends_on.iter().any(|raw| {
+                            cadet_core::DependencyLink::parse(raw).is_some_and(|link| {
+                                &link.authority == authority && uids.contains(link.uid.as_str())
+                            })
+                        })
+                    })
+                } else {
+                    false
+                }
             })
             .map(|snap| (snap.project.id.clone(), snap.project.source.clone()))
             .collect();
         let today = self.today();
+        let mut active_local_affected = false;
+        let mut refreshed_locals = HashSet::new();
         for (dep_id, dep_source) in dependents {
             let cmd = if dep_source.is_some() {
                 WorkerCommand::RefreshCachedEligibility { project_id: dep_id }
             } else {
+                if matches!(&self.model.route, Route::Detail(r) if r.project_id == dep_id) {
+                    active_local_affected = true;
+                }
+                refreshed_locals.insert(dep_id.clone());
                 let generation = self.model.next_project_gen(&dep_id);
                 WorkerCommand::RefreshProject {
                     project_id: dep_id,
@@ -5243,7 +5354,11 @@ impl CadetWindow {
             };
             self.send_worker(cmd);
         }
+        if active_local_affected {
+            self.refresh_active_detail(false, cx);
+        }
         cx.notify();
+        refreshed_locals
     }
 
     fn apply_cached_eligibility(
@@ -5281,9 +5396,11 @@ impl CadetWindow {
             self.redraw_active_detail(cx);
         }
         if any_updated {
-            self.model
-                .pending_changes
-                .refresh(&self.model.snapshot.projects, Some(project_id));
+            self.model.pending_changes.refresh(
+                &self.model.snapshot.projects,
+                &self.model.sources,
+                Some(project_id),
+            );
         }
         cx.notify();
     }
@@ -5436,6 +5553,25 @@ impl CadetWindow {
     ) -> bool {
         let project_id = snapshot.project.id.clone();
         let prev_states = self.project_task_states(&project_id);
+        let prev_snap = self.model.project_snapshot(&project_id);
+        let prev_error = prev_snap.and_then(|p| p.error.clone());
+        let prev_remote = prev_snap.and_then(|p| p.remote.as_ref());
+        let prev_problem = prev_remote.and_then(|r| r.problem.clone());
+        let prev_synced_ms = prev_remote.and_then(|r| r.synced_ms);
+        let prev_queue = prev_remote.map(|r| r.queue.clone());
+        let next_error = snapshot.error.clone();
+        let next_problem = snapshot.remote.as_ref().and_then(|r| r.problem.clone());
+        let next_synced_ms = snapshot.remote.as_ref().and_then(|r| r.synced_ms);
+        let next_queue = snapshot.remote.as_ref().map(|r| r.queue.clone());
+        let remote_authority = if let Some(src) = &snapshot.project.source {
+            Some(cadet_core::DependencyAuthority::Source(src.clone()))
+        } else if snapshot.project.backend == cadet_registry::BackendKind::Remote {
+            Some(cadet_core::DependencyAuthority::RemoteProject(
+                project_id.clone(),
+            ))
+        } else {
+            None
+        };
         let peers = self.hierarchy_peers(&snapshot);
         if !apply(&mut self.model, snapshot) {
             return false;
@@ -5444,7 +5580,15 @@ impl CadetWindow {
         self.schedule_grace_timer(window, cx);
         self.sync_lock_retries(Some(&project_id), window, cx);
         self.sync_quick_create_projects(cx);
-        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        let refreshed_locals = self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        if (prev_problem.is_some() != next_problem.is_some()
+            || prev_error.is_some() != next_error.is_some()
+            || prev_synced_ms != next_synced_ms
+            || prev_queue != next_queue)
+            && let Some(authority) = remote_authority
+        {
+            self.refresh_local_dependents_of_authority(&authority, &refreshed_locals, cx);
+        }
         for project_id in peers {
             self.send_worker(WorkerCommand::RefreshCachedEligibility { project_id });
         }

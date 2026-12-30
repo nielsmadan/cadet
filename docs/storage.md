@@ -74,7 +74,7 @@ Users land on a blank page
 | `due` | Optional calendar date; read and written as described in the [contract](#read) |
 | `priority` | A value from the project's `[priorities]` (defaults to `high`, `normal`, `low`, matched ignoring case); any undeclared value reads as the project's default |
 | `tags` | Inline list of quoted strings; block lists and bare comma lists are read too; the key is removed when there are no tags |
-| `depends_on` | List of permanent prerequisite UIDs; absent means empty |
+| `depends_on` | List of permanent prerequisite links (ULIDs, `source:<source>/<uid>`, or `remote:<project>/<uid>`); absent means empty |
 | `parent` | Optional ULID of this task's parent; absent means none; non-ULID values (such as note links, text, or numbers) are left untouched as user data |
 | `renumbered_from` | The key this task held before a collision renumbered it |
 | `possible_duplicate_of` | The `uid` this file was copied from, set when a copy got its own identity |
@@ -204,10 +204,12 @@ machine can end up split from its parent.
   inline, and `state` quoted when its spelling would otherwise be changed by reading it back.
 - Adoption and renumbering follow the same rules: they change the identity keys they are about and
   leave every other value as it is.
-- Prerequisites are stored by UID. A relation edit splices the `depends_on` field, removing
-  the key when its last entry is removed. Unrelated edits preserve the original prerequisite
-  field, including malformed text. A malformed field remains visible as an invalid wait until
-  it is repaired.
+- Prerequisites are stored by stable identity: bare ULIDs for tasks on the same machine or server,
+  `source:<source>/<uid>` for a local task depending on a configured source, and
+  `remote:<project>/<uid>` for a local task depending on a standalone remote project. A relation
+  edit splices the `depends_on` field, removing the key when its last entry is removed. Unrelated
+  edits preserve the original prerequisite field, including malformed text. A malformed field remains
+  visible as an invalid wait until it is repaired.
 - Parent links are stored as a single ULID under `parent:`. A non-ULID `parent:` value
   (such as a wiki-link, text, number, list, or nested map) is treated as user data,
   preserved byte-for-byte on every edit, and never treated as a task parent (`cadet parent set`
