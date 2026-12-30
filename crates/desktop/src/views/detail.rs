@@ -346,6 +346,49 @@ impl CustomFieldEditor {
             }
         }
     }
+
+    pub fn snapshot(&self, cx: &App) -> CustomFieldSnapshot {
+        match self {
+            CustomFieldEditor::Input { input, .. } => {
+                CustomFieldSnapshot::Input(input.read(cx).value().to_string())
+            }
+            CustomFieldEditor::Text { textarea, .. } => {
+                CustomFieldSnapshot::Text(textarea.read(cx).value().to_string())
+            }
+            CustomFieldEditor::Bool { value, .. } => CustomFieldSnapshot::Bool(*value),
+            CustomFieldEditor::Enum { value, .. } => CustomFieldSnapshot::Enum(value.clone()),
+            CustomFieldEditor::List {
+                items,
+                input,
+                cleared,
+                ..
+            } => CustomFieldSnapshot::List {
+                items: items.clone(),
+                input: input.read(cx).value().to_string(),
+                cleared: *cleared,
+            },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum CustomFieldSnapshot {
+    Input(String),
+    Text(String),
+    Bool(Option<bool>),
+    Enum(Option<String>),
+    List {
+        items: Vec<String>,
+        input: String,
+        cleared: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct DetailInputSnapshot {
+    pub title: String,
+    pub body: String,
+    pub custom_fields: BTreeMap<String, CustomFieldSnapshot>,
 }
 
 pub struct DetailEditorState {
@@ -360,7 +403,7 @@ pub struct DetailEditorState {
     pub body_editing: bool,
     pub custom_fields: BTreeMap<String, CustomFieldEditor>,
     pub conflict: Option<ExternalConflict>,
-    pub keep_mine_after_load: bool,
+    pub keep_mine_after_load: Option<u64>,
     pub _core_subscriptions: Vec<Subscription>,
     pub _field_subscriptions: Vec<Subscription>,
 }
@@ -634,7 +677,7 @@ impl DetailEditorState {
             body_editing: false,
             custom_fields,
             conflict: None,
-            keep_mine_after_load: false,
+            keep_mine_after_load: None,
             _core_subscriptions: core_subscriptions,
             _field_subscriptions: field_subscriptions,
         }
@@ -715,6 +758,18 @@ impl DetailEditorState {
         self.body_editing = false;
     }
 
+    pub fn capture_input_snapshot(&self, cx: &App) -> DetailInputSnapshot {
+        DetailInputSnapshot {
+            title: self.title_input.read(cx).value().to_string(),
+            body: self.body_textarea.read(cx).value().to_string(),
+            custom_fields: self
+                .custom_fields
+                .iter()
+                .map(|(name, editor)| (name.clone(), editor.snapshot(cx)))
+                .collect(),
+        }
+    }
+
     pub fn apply_reload(
         &mut self,
         detail: TaskDetailData,
@@ -725,7 +780,7 @@ impl DetailEditorState {
         self.base_revision = detail.revision.clone();
         self.detail = detail;
         self.conflict = None;
-        self.keep_mine_after_load = false;
+        self.keep_mine_after_load = None;
         self.discard_title(window, cx);
         let body = self.detail.task.body.clone();
         self.body_textarea
@@ -747,6 +802,102 @@ impl DetailEditorState {
         }
     }
 
+    pub fn apply_reload_from_snapshot(
+        &mut self,
+        detail: TaskDetailData,
+        snapshot: Option<&DetailInputSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<CadetWindow>,
+    ) {
+        let Some(snap) = snapshot else {
+            self.apply_reload(detail, window, cx);
+            return;
+        };
+        let cur_title = self.title_input.read(cx).value().to_string();
+        let title_edited_after_click = cur_title != snap.title;
+        let cur_body = self.body_textarea.read(cx).value().to_string();
+        let body_edited_after_click = cur_body != snap.body;
+        let post_click_fields: std::collections::HashSet<String> = self
+            .custom_fields
+            .iter()
+            .filter(|(name, editor)| snap.custom_fields.get(*name) != Some(&editor.snapshot(cx)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !title_edited_after_click && !body_edited_after_click && post_click_fields.is_empty() {
+            self.apply_reload(detail, window, cx);
+            return;
+        }
+        let prev_task = self.detail.task.clone();
+        let prev_defs = self.detail.config.fields.clone();
+        let schema_changed = detail.config.fields != prev_defs;
+        let title_still_dirty = title_edited_after_click && cur_title != detail.task.title;
+        let body_still_dirty = body_edited_after_click && cur_body != detail.task.body;
+        let field_overtaken = post_click_fields.iter().any(|name| {
+            detail.task.fields.get(name) != prev_task.fields.get(name)
+                || prev_defs.iter().find(|d| d.name == *name)
+                    != detail.config.fields.iter().find(|d| d.name == *name)
+        });
+        let dirty_overtaken = (title_still_dirty && detail.task.title != prev_task.title)
+            || (body_still_dirty && detail.task.body != prev_task.body)
+            || field_overtaken;
+        self.detail = detail;
+        self.keep_mine_after_load = None;
+        if dirty_overtaken {
+            self.conflict = Some(ExternalConflict {
+                latest_detail: Some(self.detail.clone()),
+            });
+        } else {
+            self.base_revision = self.detail.revision.clone();
+            self.conflict = None;
+        }
+        if !title_edited_after_click {
+            self.discard_title(window, cx);
+        } else {
+            self.title_dirty = cur_title != self.detail.task.title;
+            self.title_error = if self.title_dirty {
+                check_title(&cur_title).err()
+            } else {
+                None
+            };
+        }
+        if !body_edited_after_click {
+            let body = self.detail.task.body.clone();
+            self.body_textarea
+                .update(cx, |state, cx| state.set_value(body, window, cx));
+            self.body_dirty = false;
+        } else {
+            self.body_dirty = cur_body != self.detail.task.body;
+        }
+        if schema_changed {
+            let prev_post_click: BTreeMap<String, CustomFieldEditor> = post_click_fields
+                .iter()
+                .filter_map(|name| self.custom_fields.remove_entry(name))
+                .collect();
+            let (mut fields, subs) = build_custom_field_editors(
+                &self.detail.config.fields,
+                &self.detail.task.fields,
+                window,
+                cx,
+            );
+            let kept_any = !prev_post_click.is_empty();
+            for (name, editor) in prev_post_click {
+                fields.insert(name, editor);
+            }
+            self.custom_fields = fields;
+            if kept_any {
+                self._field_subscriptions.extend(subs);
+            } else {
+                self._field_subscriptions = subs;
+            }
+        } else {
+            for (name, editor) in &mut self.custom_fields {
+                if !post_click_fields.contains(name) {
+                    editor.reset_from_value(self.detail.task.fields.get(name), window, cx);
+                }
+            }
+        }
+    }
+
     pub fn apply_background_detail(
         &mut self,
         detail: TaskDetailData,
@@ -760,7 +911,7 @@ impl DetailEditorState {
                 // Leaves the inputs alone, with the cursor and selection the user has in them.
                 self.detail = detail;
                 self.conflict = None;
-                self.keep_mine_after_load = false;
+                self.keep_mine_after_load = None;
                 return;
             }
             let was_editing = self.body_editing;
@@ -806,7 +957,7 @@ impl DetailEditorState {
             self.base_revision = detail.revision.clone();
         }
         let before = std::mem::replace(&mut self.detail, detail).task;
-        self.keep_mine_after_load = false;
+        self.keep_mine_after_load = None;
         self.refresh_untouched(&before, saved, window, cx);
         if let Some(ref sent_title) = saved.title {
             let cur = self.title_input.read(cx).value().to_string();

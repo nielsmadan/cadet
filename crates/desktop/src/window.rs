@@ -49,8 +49,9 @@ use crate::views::create::{
     CreateContext, CreateProjectOption, QuickCreateView, open_quick_create_modal,
 };
 use crate::views::detail::{
-    CustomFieldEditor, DetailEditorState, DetailViewProps, ExternalConflict, PendingDetailSave,
-    detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker, render_detail_view,
+    CustomFieldEditor, DetailEditorState, DetailInputSnapshot, DetailViewProps, ExternalConflict,
+    PendingDetailSave, detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker,
+    render_detail_view,
 };
 use crate::views::glyphs::{kbd_hint, svg_icon};
 use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave_dialog};
@@ -722,6 +723,11 @@ fn handle_headless_draft_event(
     }
 }
 
+struct PendingDetailReload {
+    min_gen: u64,
+    snapshot: Option<DetailInputSnapshot>,
+}
+
 pub struct CadetWindow {
     config: DesktopConfig,
     window_handle: AnyWindowHandle,
@@ -756,8 +762,11 @@ pub struct CadetWindow {
     detail_editor: Option<DetailEditorState>,
     pending_detail_saves: HashMap<u64, PendingDetailSave>,
     queued_detail_save: Option<(TaskChanges, PendingDetailSave)>,
-    detail_force_reload_gen: Option<u64>,
+    detail_force_reload: Option<PendingDetailReload>,
+    detail_min_gen: u64,
+    detail_fetch_requested_gen: u64,
     detail_fetched_gen: u64,
+    detail_fresh_at_gen: u64,
     remote_projects_asked: HashMap<String, (String, Instant)>,
     active_delete_dialog: Option<(u64, WeakEntity<DeleteConfirmView>)>,
     active_quick_create: Option<ActiveQuickCreate>,
@@ -1074,8 +1083,11 @@ impl CadetWindow {
             detail_editor: None,
             pending_detail_saves: HashMap::new(),
             queued_detail_save: None,
-            detail_force_reload_gen: None,
+            detail_force_reload: None,
+            detail_min_gen: 0,
+            detail_fetch_requested_gen: 0,
             detail_fetched_gen: 0,
+            detail_fresh_at_gen: 0,
             remote_projects_asked: HashMap::new(),
             active_delete_dialog: None,
             active_quick_create: None,
@@ -1313,9 +1325,12 @@ impl CadetWindow {
             self.detail_editor = None;
             self.pending_detail_saves.clear();
             self.queued_detail_save = None;
-            self.detail_force_reload_gen = None;
+            self.detail_force_reload = None;
         }
         let generation = self.model.next_detail_gen();
+        if !keep_editor {
+            self.bump_detail_min_gen(generation);
+        }
         self.model.push_detail(task_ref.clone());
         self.swap_route_context(CTX_DETAIL, window, cx);
         self.load_detail(task_ref, generation, true);
@@ -1329,20 +1344,36 @@ impl CadetWindow {
     }
 
     // A task of a source is drawn from the cache at once. `fetch` also asks its server.
-    fn load_detail(&mut self, task: TaskRef, generation: u64, fetch: bool) {
+    fn load_detail(&mut self, task: TaskRef, generation: u64, fetch: bool) -> bool {
         let remote = self.is_remote(&task.project_id);
+        let queued = self.queue_enabled(&task.project_id);
         let fetch = !remote || fetch && self.model.remote_problem(&task.project_id).is_none();
-        let fetch = fetch && !self.queue_enabled(&task.project_id);
+        let fetch = fetch && !queued;
+        let mut fetched = false;
         for cached in [remote.then_some(true), fetch.then_some(false)]
             .into_iter()
             .flatten()
         {
-            self.send_worker(WorkerCommand::LoadDetail {
+            let status = self.send_worker(WorkerCommand::LoadDetail {
                 project_id: task.project_id.clone(),
                 uid: task.uid.clone(),
                 generation,
                 cached,
             });
+            if (!cached || queued) && status == WorkerEnqueue::Enqueued {
+                self.detail_fetch_requested_gen = self.detail_fetch_requested_gen.max(generation);
+                fetched = true;
+            }
+        }
+        fetched
+    }
+
+    fn bump_detail_min_gen(&mut self, generation: u64) {
+        self.detail_min_gen = self.detail_min_gen.max(generation);
+        self.detail_force_reload
+            .take_if(|pending| pending.min_gen < generation);
+        if let Some(editor) = self.detail_editor.as_mut() {
+            editor.keep_mine_after_load.take_if(|g| *g < generation);
         }
     }
 
@@ -1374,7 +1405,8 @@ impl CadetWindow {
         self.detail_editor = None;
         self.pending_detail_saves.clear();
         self.queued_detail_save = None;
-        self.detail_force_reload_gen = None;
+        self.detail_force_reload = None;
+        self.detail_min_gen = self.model.detail_gen.saturating_add(1);
         self.swap_route_context(CTX_LIST, window, cx);
         if self.model.removed_project.is_some() {
             self.load_workspace(cx);
@@ -1958,6 +1990,10 @@ impl CadetWindow {
             .and_then(|value| self.find_project_for_target(value));
         let project_generation = self.model.next_project_gen(&task.project_id);
         let detail_generation = self.model.next_detail_gen();
+        if matches!(&self.model.route, Route::Detail(open) if open.project_id == task.project_id && open.uid == task.uid)
+        {
+            self.bump_detail_min_gen(detail_generation);
+        }
         self.send_task_change(
             WorkerCommand::SetParent {
                 project_id: task.project_id,
@@ -1995,6 +2031,7 @@ impl CadetWindow {
             return;
         };
         let detail_generation = self.model.next_detail_gen();
+        self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let target_project = self.find_project_for_target(&target_uid);
         let today = self.today();
@@ -2021,6 +2058,7 @@ impl CadetWindow {
             return;
         };
         let detail_generation = self.model.next_detail_gen();
+        self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let target_project = self.find_project_for_target(&target_uid);
         let today = self.today();
@@ -2068,6 +2106,8 @@ impl CadetWindow {
                 editor.apply_reload(detail.clone(), window, cx);
             }
             let generation = self.model.next_detail_gen();
+            self.detail_force_reload = None;
+            self.bump_detail_min_gen(generation);
             self.model.apply_detail(generation, detail);
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2080,9 +2120,10 @@ impl CadetWindow {
         if self.refuse_detail_change(cx) {
             return;
         }
+        self.detail_force_reload = None;
         if self.awaits_change_of_page() {
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load = true;
+                editor.keep_mine_after_load = Some(0);
             }
             return;
         }
@@ -2094,8 +2135,11 @@ impl CadetWindow {
                 Some(conflict) => match conflict.latest_detail.as_ref() {
                     Some(detail) => detail.revision.clone(),
                     None => {
-                        editor.keep_mine_after_load = true;
-                        self.refresh_active_detail(false, cx);
+                        if let Some(generation) = self.refresh_active_detail(false, cx)
+                            && let Some(editor) = self.detail_editor.as_mut()
+                        {
+                            editor.keep_mine_after_load = Some(generation);
+                        }
                         return;
                     }
                 },
@@ -2152,6 +2196,8 @@ impl CadetWindow {
             return;
         }
         let detail_generation = self.model.next_detail_gen();
+        self.detail_force_reload = None;
+        self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         self.pending_detail_saves.insert(detail_generation, pending);
         self.send_task_change(
@@ -2200,8 +2246,11 @@ impl CadetWindow {
             }
             let revision = editor.base_revision.clone();
             self.send_detail_update(changes, pending, revision, cx);
-        } else if editor.keep_mine_after_load && latest != Some(false) {
-            editor.keep_mine_after_load = false;
+        } else if let Some(min_gen) = editor.keep_mine_after_load
+            && latest != Some(false)
+            && self.detail_fetched_gen >= min_gen
+        {
+            editor.keep_mine_after_load = None;
             self.keep_mine_detail_edits(window, cx);
         }
         None
@@ -2212,20 +2261,36 @@ impl CadetWindow {
         self.reload_active_detail(false, false, cx);
     }
 
-    fn refresh_active_detail(&mut self, force_reload: bool, cx: &mut Context<Self>) {
-        self.reload_active_detail(force_reload, true, cx);
+    fn refresh_active_detail(&mut self, force_reload: bool, cx: &mut Context<Self>) -> Option<u64> {
+        self.reload_active_detail(force_reload, true, cx)
     }
 
-    fn reload_active_detail(&mut self, force_reload: bool, fetch: bool, cx: &mut Context<Self>) {
+    fn reload_active_detail(
+        &mut self,
+        force_reload: bool,
+        fetch: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let Route::Detail(task_ref) = self.model.route.clone() else {
-            return;
+            return None;
         };
         let generation = self.model.next_detail_gen();
+        let fetched = self.load_detail(task_ref, generation, fetch);
         if force_reload {
-            self.detail_force_reload_gen = Some(generation);
+            let snapshot = self
+                .detail_editor
+                .as_ref()
+                .map(|editor| editor.capture_input_snapshot(cx));
+            self.detail_force_reload = fetched.then_some(PendingDetailReload {
+                min_gen: generation,
+                snapshot,
+            });
+            if let Some(editor) = self.detail_editor.as_mut() {
+                editor.keep_mine_after_load = None;
+            }
         }
-        self.load_detail(task_ref, generation, fetch);
         cx.notify();
+        fetched.then_some(generation)
     }
 
     fn sync_detail_can_undo_from_snapshot(&mut self, project_id: &str) {
@@ -3566,7 +3631,9 @@ impl CadetWindow {
             self.sync_detail_can_undo_from_snapshot(project_id);
         }
         match open_task_is_gone {
-            Some(false) => self.refresh_active_detail(true, cx),
+            Some(false) => {
+                self.refresh_active_detail(true, cx);
+            }
             Some(true) => {
                 self.pop_detail_internal(window, cx);
                 self.scroll_selection_into_view();
@@ -4309,26 +4376,32 @@ impl CadetWindow {
                 cached,
                 result,
             } => {
-                let fetched = self.detail_fetched_gen >= generation;
-                if cached && (fetched || generation < self.model.detail_gen) {
+                if generation < self.detail_min_gen {
                     cx.notify();
                     return;
                 }
-                if !cached && result.is_ok() {
-                    self.detail_fetched_gen = generation;
+                let authoritative = !cached || self.queue_enabled(&project_id);
+                if !authoritative {
+                    let fetched = self.detail_fresh_at_gen >= generation;
+                    if fetched || generation < self.model.detail_gen {
+                        cx.notify();
+                        return;
+                    }
+                } else if generation <= self.detail_fetched_gen {
+                    cx.notify();
+                    return;
                 }
                 let result = match result {
                     Err(err) if self.is_remote(&project_id) => {
+                        let is_open = matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid);
+                        if is_open && authoritative {
+                            self.clear_pending_detail_actions(generation);
+                        }
                         self.handle_missing_detail(&project_id, &uid, cached, err, window, cx);
                         return;
                     }
                     result => result,
                 };
-                let force_reload = (!cached || self.queue_enabled(&project_id))
-                    && self
-                        .detail_force_reload_gen
-                        .take_if(|g| *g == generation)
-                        .is_some();
                 match result {
                     Ok(mut detail) => {
                         if crate::task_changes::has_projected_links(
@@ -4343,40 +4416,64 @@ impl CadetWindow {
                                     &detail.task,
                                 );
                         }
-                        let applied = self.model.apply_detail(generation, detail.clone());
-                        if !applied {
-                            return;
-                        }
-                        self.sync_snapshot_can_undo(&detail.project.id, detail.can_undo);
                         let matches_editor = self.detail_editor.as_ref().is_some_and(|e| {
                             e.matches(&detail.project.id, detail.task.uid.as_str())
                         });
+                        // The cache may be older than the version the conflict is with.
+                        if !authoritative
+                            && matches_editor
+                            && self
+                                .detail_editor
+                                .as_ref()
+                                .is_some_and(|e| e.conflict.is_some())
+                        {
+                            cx.notify();
+                            return;
+                        }
+                        let apply_gen = if authoritative {
+                            generation.max(self.model.detail_gen)
+                        } else {
+                            generation
+                        };
+                        let applied = self.model.apply_detail(apply_gen, detail.clone());
+                        if !applied {
+                            return;
+                        }
+                        if authoritative {
+                            self.detail_fetched_gen = self.detail_fetched_gen.max(generation);
+                            self.detail_fresh_at_gen =
+                                self.detail_fresh_at_gen.max(self.model.detail_gen);
+                        }
+                        let force_reload = if authoritative {
+                            self.detail_force_reload
+                                .take_if(|pending| generation >= pending.min_gen)
+                        } else {
+                            None
+                        };
+                        self.sync_snapshot_can_undo(&detail.project.id, detail.can_undo);
                         let mut run_keep_mine = false;
                         let awaits_change = self.awaits_change_of_page();
                         if matches_editor {
                             if let Some(editor) = self.detail_editor.as_mut() {
-                                // The cache may be older than the version the conflict is with.
-                                if cached
-                                    && !force_reload
-                                    && editor.conflict.is_some()
-                                    && !self
-                                        .model
-                                        .project_snapshot(&project_id)
-                                        .and_then(|project| project.remote.as_ref())
-                                        .is_some_and(|remote| remote.queue.enabled())
-                                {
-                                    cx.notify();
-                                    return;
-                                }
-                                if force_reload {
-                                    editor.apply_reload(detail, window, cx);
+                                if let Some(pending) = force_reload {
+                                    editor.apply_reload_from_snapshot(
+                                        detail,
+                                        pending.snapshot.as_ref(),
+                                        window,
+                                        cx,
+                                    );
                                 } else if !(awaits_change && editor.is_dirty()) {
                                     // What was read may be a change of this window whose answer
                                     // is still to come, and which that answer then explains.
                                     editor.apply_background_detail(detail, window, cx);
                                 }
-                                if !cached && editor.keep_mine_after_load && !awaits_change {
-                                    editor.keep_mine_after_load = false;
+                                if authoritative
+                                    && !awaits_change
+                                    && editor
+                                        .keep_mine_after_load
+                                        .take_if(|g| generation >= *g)
+                                        .is_some()
+                                {
                                     run_keep_mine = true;
                                 }
                             }
@@ -4388,8 +4485,8 @@ impl CadetWindow {
                         }
                     }
                     Err(err) => {
-                        if let Some(editor) = self.detail_editor.as_mut() {
-                            editor.keep_mine_after_load = false;
+                        if authoritative {
+                            self.clear_pending_detail_actions(generation);
                         }
                         if err.is_internal() {
                             let label = self.task_label(&project_id, &uid);
@@ -4581,7 +4678,7 @@ impl CadetWindow {
                                 editor.conflict = Some(ExternalConflict {
                                     latest_detail: None,
                                 });
-                                editor.keep_mine_after_load = false;
+                                editor.keep_mine_after_load = None;
                             }
                             self.show_toast(
                                 "Task was modified externally; reload or keep your edits."
@@ -4609,7 +4706,7 @@ impl CadetWindow {
                             if let Some(editor) = self.detail_editor.as_mut()
                                 && editor.matches(&project_id, &uid)
                             {
-                                editor.keep_mine_after_load = false;
+                                editor.keep_mine_after_load = None;
                                 if let Some((_, queued_pending)) = queued {
                                     failed.merge(queued_pending);
                                 }
@@ -5368,6 +5465,16 @@ impl CadetWindow {
         self.refresh_sources(Duration::MAX, cx);
     }
 
+    fn clear_pending_detail_actions(&mut self, generation: u64) {
+        if generation >= self.detail_fetch_requested_gen {
+            self.detail_force_reload
+                .take_if(|pending| generation >= pending.min_gen);
+            if let Some(editor) = self.detail_editor.as_mut() {
+                editor.keep_mine_after_load.take_if(|g| generation >= *g);
+            }
+        }
+    }
+
     // Problems of the source are shown by its state, so only what it does not say goes here.
     fn handle_missing_detail(
         &mut self,
@@ -5381,9 +5488,6 @@ impl CadetWindow {
         let is_open = matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid);
         if !is_open {
             return;
-        }
-        if !cached && let Some(editor) = self.detail_editor.as_mut() {
-            editor.keep_mine_after_load = false;
         }
         let shown = self
             .detail_editor
@@ -10077,6 +10181,1591 @@ type = "list<string>"
             (stored.title.as_str(), stored.body.trim()),
             ("mine", "theirs")
         );
+    }
+
+    #[gpui::test]
+    fn reload_survives_simultaneous_background_refresh_in_both_response_orderings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Disk v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let read_v2 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        let read_v3 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v3".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering A: click response arrives first, then newer background refresh.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Unsaved A", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+                assert!(bg_gen > click_gen);
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.conflict.is_none());
+                    assert!(!editor.is_dirty());
+                    assert_eq!(editor.title_input.read(cx).value().as_ref(), "Initial");
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v2");
+                }
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v3.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.conflict.is_none());
+                    assert!(!editor.is_dirty());
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v3");
+                }
+            });
+        });
+
+        let read_v4 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v4".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        let read_v5 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v5".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering B: newer background refresh arrives first, then older click response.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Unsaved B", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v5.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.conflict.is_none());
+                    assert!(!editor.is_dirty());
+                    assert_eq!(editor.title_input.read(cx).value().as_ref(), "Initial");
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v5");
+                }
+
+                // A newer edit started after Reload completed must survive the late click response.
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Fresh edit", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v4),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.title_dirty);
+                    assert_eq!(editor.title_input.read(cx).value().as_ref(), "Fresh edit");
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v5");
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn keep_mine_survives_simultaneous_background_refresh_in_both_response_orderings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Disk v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let read_v2 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Theirs v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering A: click response arrives first, then background refresh; newer user edit is preserved.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine v1", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                // User edits further while the reload is in flight.
+                let title = w.detail_editor.as_ref().unwrap().title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine v2", window, cx));
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v2),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("Mine v2", "Theirs v2")
+        );
+
+        let read_v3 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Theirs v3".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        let read_v4 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Theirs v4".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering B: newer background refresh arrives first, then older click response.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine v3", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v4),
+                    },
+                    window,
+                    cx,
+                );
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v3),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("Mine v3", "Theirs v4")
+        );
+    }
+
+    #[gpui::test]
+    fn conflict_clicks_survive_cached_and_fresh_responses_in_both_orderings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Cached v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let stale_cached = svc.load_task_detail("md", &task.uid).unwrap();
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let fresh_v2 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Fresh v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Reload: cached background response first, then fresh click response.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Unsaved cached 1", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(stale_cached.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_editor().unwrap().conflict.is_some());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(fresh_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.conflict.is_none());
+                assert!(!editor.is_dirty());
+                assert_eq!(editor.body_textarea.read(cx).value().trim(), "Fresh v2");
+            });
+        });
+
+        // Reload: fresh click response first, then stale cached background response.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Unsaved cached 2", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(fresh_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(stale_cached.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.conflict.is_none());
+                assert!(!editor.is_dirty());
+                assert_eq!(editor.body_textarea.read(cx).value().trim(), "Fresh v2");
+            });
+        });
+
+        // Keep Mine: cached background response first, then fresh click response.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine over fresh", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(stale_cached),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.pending_detail_saves.is_empty());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(fresh_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!w.pending_detail_saves.is_empty());
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("Mine over fresh", "Fresh v2")
+        );
+
+        // Keep Mine: fresh click response first, then stale cached background response.
+        let fresh_v3 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Fresh v3".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine fresh first", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(fresh_v3.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!w.pending_detail_saves.is_empty());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(fresh_v2),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("Mine fresh first", "Fresh v3")
+        );
+    }
+
+    #[gpui::test]
+    fn stale_conflict_click_response_does_not_affect_other_task_after_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task_a = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Task A".into(),
+                    body: "Body A".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let task_b = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Task B".into(),
+                    body: "Body B".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task_a.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let detail_a = svc
+            .change_task(
+                "md",
+                &task_a.uid,
+                TaskChanges {
+                    body: Some("Body A v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        let mut stale_reload_gen = 0;
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+                w.reload_detail_from_disk(window, cx);
+                stale_reload_gen = w.model.detail_gen;
+                w.push_detail(task_b.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.matches("md", &task_b.uid))
+                    && w.active_requests() == 0
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Edited B", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task_a.uid.clone(),
+                        generation: stale_reload_gen,
+                        cached: false,
+                        result: Ok(detail_a.clone()),
+                    },
+                    window,
+                    cx,
+                );
+
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.matches("md", &task_b.uid));
+                assert!(editor.title_dirty);
+                assert_eq!(editor.title_input.read(cx).value().as_ref(), "Edited B");
+                assert!(w.pending_detail_saves.is_empty());
+            });
+        });
+
+        // Navigate back to A cleanly and ensure the stale pre-navigation response is still ignored.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.detail_editor.as_mut().unwrap().discard_title(window, cx);
+                w.push_detail(task_a.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.matches("md", &task_a.uid))
+                    && w.active_requests() == 0
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("New edit on A", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task_a.uid.clone(),
+                        generation: stale_reload_gen,
+                        cached: false,
+                        result: Ok(detail_a),
+                    },
+                    window,
+                    cx,
+                );
+
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.title_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "New edit on A"
+                );
+                assert!(w.pending_detail_saves.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn conflict_clicks_handle_preclick_refresh_error_and_intervening_write(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Disk v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let stale_v1 = svc.load_task_detail("md", &task.uid).unwrap();
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let fresh_v2 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Pre-click background refresh arriving after Keep Mine must not fire early.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Mine after preclick", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.redraw_active_detail(cx);
+                let pre_gen = w.model.detail_gen;
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                assert!(click_gen > pre_gen);
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: pre_gen,
+                        cached: false,
+                        result: Ok(stale_v1),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.pending_detail_saves.is_empty());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(fresh_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!w.pending_detail_saves.is_empty());
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("Mine after preclick", "Disk v2")
+        );
+
+        // Fresh load error with a concurrent cached-only redraw clears pending Reload.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Keep after err", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                // Simulate a remote cached-only redraw bumping detail_gen without a fresh fetch.
+                let _cached_only_gen = w.model.next_detail_gen();
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("network error".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_force_reload.is_none());
+
+                let later_gen = w.model.next_detail_gen();
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: later_gen,
+                        cached: false,
+                        result: Ok(fresh_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.title_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Keep after err"
+                );
+            });
+        });
+
+        // A write that bumps detail_min_gen clears an earlier pending Reload.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Keep after write", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                assert!(w.detail_force_reload.is_some());
+
+                w.request_add_prerequisite("nonexistent".into(), cx);
+                assert!(w.detail_force_reload.is_none());
+
+                let later_gen = w.model.next_detail_gen();
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: later_gen,
+                        cached: false,
+                        result: Ok(fresh_v2),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.title_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Keep after write"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reload_preserves_edit_made_after_click_before_reply_in_both_orderings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Disk v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let read_v2 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v2".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        let read_v3 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v3".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering A: edit after Reload click before either reply; click response arrives first.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click body A", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                assert!(editor.body_dirty);
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Post-click title A", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.conflict.is_none());
+                    assert!(editor.title_dirty);
+                    assert!(!editor.body_dirty);
+                    assert_eq!(
+                        editor.title_input.read(cx).value().as_ref(),
+                        "Post-click title A"
+                    );
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v2");
+                }
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v3.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.title_dirty);
+                    assert_eq!(
+                        editor.title_input.read(cx).value().as_ref(),
+                        "Post-click title A"
+                    );
+                    assert!(
+                        editor
+                            .conflict
+                            .as_ref()
+                            .and_then(|c| c.latest_detail.as_ref())
+                            .is_some_and(|d| d.task.body.trim() == "Disk v3")
+                    );
+                }
+            });
+        });
+
+        let read_v4 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v4".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        let read_v5 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    body: Some("Disk v5".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+
+        // Ordering B: edit after Reload click before either reply; background refresh arrives first.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click body B", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                assert!(editor.body_dirty);
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Post-click title B", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: bg_gen,
+                        cached: false,
+                        result: Ok(read_v5),
+                    },
+                    window,
+                    cx,
+                );
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v4),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.conflict.is_none());
+                assert!(editor.title_dirty);
+                assert!(!editor.body_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Post-click title B"
+                );
+                assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v5");
+            });
+        });
+
+        // Same-field collision: disk also changed title while user typed a post-click title.
+        let read_v6 = svc
+            .change_task(
+                "md",
+                &task.uid,
+                TaskChanges {
+                    title: Some("Disk title v6".into()),
+                    body: Some("Disk v6".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                test_today(),
+            )
+            .unwrap()
+            .detail;
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click body C", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Post-click title C", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v6),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.title_dirty);
+                assert!(!editor.body_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Post-click title C"
+                );
+                assert_eq!(editor.body_textarea.read(cx).value().trim(), "Disk v6");
+                assert!(
+                    editor
+                        .conflict
+                        .as_ref()
+                        .and_then(|c| c.latest_detail.as_ref())
+                        .is_some_and(|d| d.task.title == "Disk title v6")
+                );
+            });
+        });
+
+        // Schema change during Reload must not silently drop a newly typed custom field value.
+        let mut read_v7 = svc.load_task_detail("md", &task.uid).unwrap();
+        let old_def = cadet_core::FieldDef {
+            name: "owner".into(),
+            ty: cadet_core::FieldType::Str,
+            required: false,
+        };
+        let new_def = cadet_core::FieldDef {
+            name: "owner".into(),
+            ty: cadet_core::FieldType::Enum(vec!["alice".into(), "bob".into()]),
+            required: false,
+        };
+        let mut with_old_schema = read_v7.clone();
+        with_old_schema.config.fields.push(old_def);
+        read_v7.config.fields.push(new_def);
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.detail_editor
+                    .as_mut()
+                    .unwrap()
+                    .apply_reload(with_old_schema, window, cx);
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click body D", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                let CustomFieldEditor::Input { input, dirty, .. } =
+                    editor.custom_fields.get_mut("owner").unwrap()
+                else {
+                    panic!("expected string custom field editor");
+                };
+                let input = input.clone();
+                *dirty = true;
+                input.update(cx, |i, cx| i.set_value("charlie", window, cx));
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: click_gen,
+                        cached: false,
+                        result: Ok(read_v7),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(!editor.body_dirty);
+                assert!(editor.conflict.is_some());
+                let CustomFieldEditor::Input { input, dirty, .. } =
+                    editor.custom_fields.get("owner").unwrap()
+                else {
+                    panic!("expected newly typed custom field editor to be preserved");
+                };
+                assert!(*dirty);
+                assert_eq!(input.read(cx).value().as_ref(), "charlie");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn queued_background_save_preserves_postclick_and_superseded_reload_and_keep_mine(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let uid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        seed_cached_source_pair(&home, &[(uid, 1, "todo", vec![])], &[]);
+        let reg = Registry::load_from(home.clone()).unwrap();
+        let proj = reg.source_project("studio", "alf").unwrap();
+        let target = cadet_sources::outbox::target(&proj).unwrap();
+        cadet_app::outbox::Outbox::open(&reg.root)
+            .unwrap()
+            .record_queued_write_support(&target, true)
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.queue_enabled("studio/alf")
+            })
+        });
+        let task_ref = TaskRef {
+            project_id: "studio/alf".into(),
+            uid: uid.into(),
+            key: cadet_core::TaskKey::new("ALF", 1),
+        };
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task_ref.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let base_detail = view.read_with(&vcx, |w, _| w.detail_editor().unwrap().detail.clone());
+        let mut detail_v2 = base_detail.clone();
+        detail_v2.task.body = "Queued v2".into();
+        detail_v2.revision = cadet_core::revision(&detail_v2.task);
+        let mut detail_v3 = base_detail.clone();
+        detail_v3.task.body = "Queued v3".into();
+        detail_v3.revision = cadet_core::revision(&detail_v3.task);
+
+        // Ordering A: queued cached Reload reply first, then background refresh; post-click edit survives.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click queued A", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                assert!(w.detail_force_reload.is_some());
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Post-click queued A", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: click_gen,
+                        cached: true,
+                        result: Ok(detail_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.conflict.is_none());
+                    assert!(editor.title_dirty);
+                    assert!(!editor.body_dirty);
+                    assert_eq!(
+                        editor.title_input.read(cx).value().as_ref(),
+                        "Post-click queued A"
+                    );
+                    assert_eq!(editor.body_textarea.read(cx).value().trim(), "Queued v2");
+                }
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(detail_v3.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                {
+                    let editor = w.detail_editor().unwrap();
+                    assert!(editor.title_dirty);
+                    assert_eq!(
+                        editor.title_input.read(cx).value().as_ref(),
+                        "Post-click queued A"
+                    );
+                    assert!(
+                        editor
+                            .conflict
+                            .as_ref()
+                            .and_then(|c| c.latest_detail.as_ref())
+                            .is_some_and(|d| d.task.body.trim() == "Queued v3")
+                    );
+                }
+            });
+        });
+
+        // Ordering B: queued background refresh arrives first, then older click reply.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let body = editor.body_textarea.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-click queued B", window, cx));
+                editor.body_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let bg_gen = w.model.detail_gen;
+
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Post-click queued B", window, cx));
+                editor.title_dirty = true;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: bg_gen,
+                        cached: true,
+                        result: Ok(detail_v3.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: click_gen,
+                        cached: true,
+                        result: Ok(detail_v2.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.conflict.is_none());
+                assert!(editor.title_dirty);
+                assert!(!editor.body_dirty);
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Post-click queued B"
+                );
+                assert_eq!(editor.body_textarea.read(cx).value().trim(), "Queued v3");
+            });
+        });
+
+        // Superseded Reload: a queued background save clears pending Reload and ignores its reply.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Queued save wins", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.reload_detail_from_disk(window, cx);
+                assert!(w.detail_force_reload.is_some());
+                let stale_reload_gen = w.model.detail_gen;
+
+                w.commit_detail_title(window, cx);
+                assert!(w.detail_force_reload.is_none());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: stale_reload_gen,
+                        cached: true,
+                        result: Ok(detail_v2),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert_eq!(
+                    editor.title_input.read(cx).value().as_ref(),
+                    "Queued save wins"
+                );
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+
+        // Queued Keep Mine survives a simultaneous background refresh on cached replies.
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |t, cx| t.set_value("Queued keep mine", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                w.keep_mine_detail_edits(window, cx);
+                let click_gen = w.model.detail_gen;
+                w.redraw_active_detail(cx);
+                let _bg_gen = w.model.detail_gen;
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "studio/alf".into(),
+                        uid: uid.into(),
+                        generation: click_gen,
+                        cached: true,
+                        result: Ok(detail_v3),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!w.pending_detail_saves.is_empty());
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.pending_detail_saves.is_empty() && w.active_requests() == 0
+            })
+        });
+        let final_title = view.read_with(&vcx, |w, cx| {
+            w.detail_editor()
+                .unwrap()
+                .title_input
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(final_title, "Queued keep mine");
     }
 
     #[gpui::test]
