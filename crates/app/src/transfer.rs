@@ -1487,6 +1487,8 @@ pub fn execute_transfer_plan(
     };
     let active_batch_id: Option<String> = if options.with_sub_tasks && !plan.items.is_empty() {
         let save_res = (|| -> Result<String, AppError> {
+            runner.with_source(|app| app.require_capability(Capability::TransferOut))?;
+            runner.with_target(|app| app.require_capability(Capability::TransferIn))?;
             let _lock = runner.lock_transfer()?;
             let existing = load_all_open_transfer_batches(transfers_dir)?;
             let plan_uid_set: BTreeSet<&str> = plan.items.iter().map(|i| i.uid.as_str()).collect();
@@ -1770,6 +1772,7 @@ fn run_local_chunk(
         .collect();
     if !fresh_items.is_empty() {
         let missing = runner.with_source(|source_app| {
+            source_app.require_capability(Capability::TransferOut)?;
             for item in &fresh_items {
                 source_app.seed_path_hint(&item.uid);
                 match source_app.backend.get(item.uid.clone())? {
@@ -1807,6 +1810,15 @@ fn run_local_chunk(
                 return false;
             }
         }
+    } else if let Err(err) =
+        runner.with_source(|source_app| source_app.require_capability(Capability::TransferOut))
+    {
+        *failed = Some(TransferFailure {
+            from_key: chunk[0].from_key.clone(),
+            uid: chunk[0].uid.clone(),
+            error: err.to_string(),
+        });
+        return false;
     }
 
     let now = jiff::Timestamp::now();
@@ -2107,7 +2119,18 @@ fn execute_one_local_locked(
                 existing.batch_uids = batch_uids.to_vec();
                 changed = true;
             }
+            runner
+                .with_source(|source_app| source_app.require_capability(Capability::TransferOut))?;
             if changed {
+                if matches!(
+                    existing.stage,
+                    TransferStage::Started | TransferStage::Reserved
+                ) || (existing.stage == TransferStage::Written && !plan.target_is_remote)
+                {
+                    runner.with_target(|target_app| {
+                        target_app.require_capability(Capability::TransferIn)
+                    })?;
+                }
                 save_open_transfer(transfers_dir, &existing)?;
             }
             (existing, true)
@@ -2120,6 +2143,7 @@ fn execute_one_local_locked(
                 )));
             }
             let still_in_source = runner.with_source(|source_app| {
+                source_app.require_capability(Capability::TransferOut)?;
                 source_app.seed_path_hint(&item.uid);
                 match source_app.backend.get(item.uid.clone())? {
                     Some(current) if current.key == item.from_key => Ok(true),
@@ -2136,33 +2160,27 @@ fn execute_one_local_locked(
                     item.from_key, plan.from_project
                 )));
             }
-            if !item.target_priority.is_legacy() {
-                runner.with_target(|target_app| {
-                    if !target_app.backend.supports_custom_priorities()? {
-                        return Err(BackendError::Refused(
-                            UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
-                        )
-                        .into());
-                    }
-                    Ok(())
-                })?;
-            }
-            if item.source_task.parent.is_some() {
-                runner.with_target(|target_app| {
-                    if !target_app.backend.supports_parent()? {
-                        return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
-                    }
-                    Ok(())
-                })?;
-            }
-            if item.source_text.is_some() {
-                runner.with_target(|target_app| {
+            runner.with_target(|target_app| {
+                target_app.require_capability(Capability::TransferIn)?;
+                if !item.target_priority.is_legacy()
+                    && !target_app.backend.supports_custom_priorities()?
+                {
+                    return Err(BackendError::Refused(
+                        UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
+                    )
+                    .into());
+                }
+                if item.source_task.parent.is_some() && !target_app.backend.supports_parent()? {
+                    return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
+                }
+                if item.source_text.is_some() {
                     let dst_cfg = target_app.load_project()?;
                     target_app
                         .verify_markdown_transfer_plan(item, &dst_cfg)
-                        .map_err(AppError::Refused)
-                })?;
-            }
+                        .map_err(AppError::Refused)?;
+                }
+                Ok(())
+            })?;
             let fresh = OpenTransfer {
                 version: INTENT_VERSION,
                 uid: item.uid.as_str().to_string(),
@@ -2756,6 +2774,7 @@ pub fn cancel_open_transfer_with_options(
         });
     }
     let source_present = runner.with_source(|source_app| {
+        source_app.require_capability(Capability::TransferOut)?;
         source_app.seed_path_hint(&uid);
         match source_app.backend.get(uid.clone())? {
             Some(current) if current.key == source_key => return Ok(true),
@@ -2872,6 +2891,7 @@ pub fn cancel_open_transfer_with_options(
     }
 
     runner.with_source(|source_app| {
+        source_app.require_capability(Capability::TransferOut)?;
         Ok(source_app
             .backend
             .remove_transfer(source_key.clone(), uid.clone())?)
@@ -3211,11 +3231,13 @@ impl App {
     }
 
     pub fn reserve_transfer_key(&self) -> Result<TaskKey, AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let cfg = self.backend.load_project()?;
         self.reserve_transfer_key_with_cfg(&cfg)
     }
 
     pub fn reserve_transfer_key_with_cfg(&self, cfg: &ProjectConfig) -> Result<TaskKey, AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let next = if self.backend.is_remote() {
             self.mint_next(&cfg.prefix, 0)?
         } else {
@@ -3235,6 +3257,7 @@ impl App {
         cancel_leave_copy_cmd: &str,
         is_resume: bool,
     ) -> Result<RemoteWriteOutcome, AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let loaded_cfg;
         let cfg = match cached_cfg {
             Some(c) => c,
@@ -3353,6 +3376,7 @@ impl App {
         is_resume: bool,
         transfer_notice: &str,
     ) -> Result<(Task, Option<Revision>, Option<String>), AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let planned_rev = revision(task);
@@ -3474,6 +3498,7 @@ impl App {
         cancel_cmd: &str,
         transfer_notice: &str,
     ) -> Result<(), AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         self.seed_path_hint(&task.uid);
@@ -3508,6 +3533,7 @@ impl App {
         transfer_from: Option<&str>,
         transfer_notice: &str,
     ) -> Result<(Task, Option<String>), AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         self.seed_path_hint(&task.uid);
@@ -3570,6 +3596,7 @@ impl App {
         source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<(), AppError> {
+        self.require_capability(Capability::TransferOut)?;
         let cfg = self.backend.load_project()?;
         self.backend.record_transfer(record.clone())?;
         if record.from_key.prefix == cfg.prefix {
@@ -3608,6 +3635,7 @@ impl App {
         transfer_notice: &str,
         stop_after_forwarding: bool,
     ) -> Result<SourceRemovalOutcome, AppError> {
+        self.require_capability(Capability::TransferOut)?;
         self.seed_path_hint(&record.uid);
         let current = self.backend.get(record.uid.clone())?;
         let Some(current) = current else {
@@ -3707,6 +3735,7 @@ impl App {
         options: &TransferOptions,
         now: jiff::Timestamp,
     ) -> Result<TargetBatchResult, AppError> {
+        self.require_capability(Capability::TransferIn)?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let mut last_num = self.last_key_number_with_cfg(&cfg)?;
@@ -4212,6 +4241,7 @@ impl App {
         options: &TransferOptions,
         now: jiff::Timestamp,
     ) -> Result<SourceBatchResult, AppError> {
+        self.require_capability(Capability::TransferOut)?;
         let cfg = self.backend.load_project()?;
         let mut outcomes: Vec<Option<SourceRemovalOutcome>> = vec![None; chunk.len()];
         struct ReadyRemoval {
@@ -4514,6 +4544,7 @@ impl App {
         source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<bool, AppError> {
+        self.require_capability(Capability::Delete)?;
         if self.backend.is_remote() {
             let Some(expected) = expected_rev else {
                 return Err(AppError::Refused(format!(

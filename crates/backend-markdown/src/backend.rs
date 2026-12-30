@@ -9,8 +9,8 @@ use crate::probe::{Probe, ProbeRead, probe, probe_and_read};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed,
-    ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskPathFilter,
-    TaskText, TaskUid, TextMerge, TransferExtra, TransferRecord, TransferRecords,
+    ProjectConfig, PutOptions, Revision, Snapshot, SourceCapabilities, StoredTask, Task, TaskKey,
+    TaskPathFilter, TaskText, TaskUid, TextMerge, TransferExtra, TransferRecord, TransferRecords,
     canonical_due_date, coerce_scalar_field, parse_high_water_toml, render_high_water_toml,
     revision,
 };
@@ -1098,6 +1098,10 @@ impl MarkdownBackend {
 }
 
 impl Backend for MarkdownBackend {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::full()
+    }
+
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
         let (cfg, filter) = self.load_project_with_filter()?;
         let mut candidates = std::collections::BTreeMap::new();

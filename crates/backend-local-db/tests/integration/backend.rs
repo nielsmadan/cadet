@@ -305,7 +305,7 @@ fn a_cursor_below_the_prune_floor_falls_back_to_a_full_snapshot() {
     // A cursor from before the prune can no longer be served incrementally.
     match b.scan(Some(Cursor(b"0".to_vec()))).unwrap() {
         ChangeSet::Snapshot { snapshot, .. } => assert!(snapshot.complete),
-        ChangeSet::Delta { .. } => {
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
             panic!("a cursor below the prune floor must fall back to a full snapshot")
         }
     }
@@ -320,7 +320,7 @@ fn a_cursor_above_head_falls_back_without_poisoning_the_floor() {
     // Establish a real, legitimately-issued cursor.
     let legitimate = match b.scan(Some(Cursor(b"0".to_vec()))).unwrap() {
         ChangeSet::Delta { cursor, .. } => cursor,
-        ChangeSet::Snapshot { .. } => panic!("expected a delta"),
+        ChangeSet::Snapshot { .. } | ChangeSet::Partial { .. } => panic!("expected a delta"),
     };
 
     // A cursor greater than the current head — malformed input, a cursor
@@ -329,7 +329,7 @@ fn a_cursor_above_head_falls_back_without_poisoning_the_floor() {
     // if odd, request.
     match b.scan(Some(Cursor(b"999999".to_vec()))).unwrap() {
         ChangeSet::Snapshot { snapshot, .. } => assert!(snapshot.complete),
-        ChangeSet::Delta { .. } => {
+        ChangeSet::Delta { .. } | ChangeSet::Partial { .. } => {
             panic!("a cursor above the current head must fall back to a full snapshot")
         }
     }
@@ -338,7 +338,7 @@ fn a_cursor_above_head_falls_back_without_poisoning_the_floor() {
     // legitimate cursor issued earlier must still be servable as a delta.
     match b.scan(Some(legitimate)).unwrap() {
         ChangeSet::Delta { .. } => {}
-        ChangeSet::Snapshot { .. } => panic!(
+        ChangeSet::Snapshot { .. } | ChangeSet::Partial { .. } => panic!(
             "a cursor above head must not poison the prune floor — a \
              legitimately-issued cursor from before it must still work"
         ),
@@ -366,7 +366,9 @@ fn scan_reports_the_uid_as_the_locator() {
             );
             assert!(tasks.contains_key(t.uid.as_str()));
         }
-        cadet_core::ChangeSet::Delta { .. } => panic!("scan(None) must return a Snapshot"),
+        cadet_core::ChangeSet::Delta { .. } | cadet_core::ChangeSet::Partial { .. } => {
+            panic!("scan(None) must return a Snapshot")
+        }
     }
 }
 

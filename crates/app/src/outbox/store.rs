@@ -584,19 +584,36 @@ impl Outbox {
         project: &OutboxProject,
         now_ms: i64,
     ) -> Result<i64, OutboxError> {
+        self.retry_project_with_floor(project, now_ms, None)
+    }
+
+    pub(super) fn retry_project_with_floor(
+        &self,
+        project: &OutboxProject,
+        now_ms: i64,
+        min_delay_ms: Option<u64>,
+    ) -> Result<i64, OutboxError> {
         let tx = transaction(&self.db)?;
         let previous = tx.query_row(
             "SELECT failures, retry_ms FROM project_retries WHERE source = ?1 AND endpoint = ?2 AND project = ?3",
             params![project.source, project.endpoint, project.project],
             |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
         ).optional()?;
+        let floor_deadline = min_delay_ms.map(|delay_ms| {
+            let capped = i64::try_from(delay_ms).unwrap_or(i64::MAX).min(300_000);
+            now_ms.saturating_add(capped)
+        });
         if let Some((_, deadline)) = previous
             && deadline > now_ms
+            && floor_deadline.is_none_or(|floor| deadline >= floor)
         {
             return Ok(deadline);
         }
         let failures = previous.map_or(0, |(failures, _)| failures);
-        let next = retry_deadline(now_ms, failures);
+        let mut next = retry_deadline(now_ms, failures);
+        if let Some(floor) = floor_deadline {
+            next = next.max(floor);
+        }
         tx.execute(
             "INSERT INTO project_retries (source, endpoint, project, failures, retry_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)

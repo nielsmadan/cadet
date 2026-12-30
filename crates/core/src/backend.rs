@@ -41,6 +41,233 @@ pub enum ChangeSet {
         deletes: Vec<TaskUid>,
         cursor: Cursor,
     },
+    Partial {
+        upserts: Vec<Task>,
+        deletes: Vec<TaskUid>,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capability {
+    Create,
+    Edit,
+    Delete,
+    ChangeState,
+    ChangeParent,
+    ChangeDependencies,
+    Claim,
+    EditRawText,
+    TransferOut,
+    TransferIn,
+    Outbox,
+}
+
+impl Capability {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Create => "creating tasks",
+            Self::Edit => "editing tasks",
+            Self::Delete => "deleting tasks",
+            Self::ChangeState => "changing task state",
+            Self::ChangeParent => "changing task parent",
+            Self::ChangeDependencies => "changing task prerequisites",
+            Self::Claim => "claiming or releasing tasks",
+            Self::EditRawText => "editing raw task text",
+            Self::TransferOut => "transferring tasks out",
+            Self::TransferIn => "transferring tasks in",
+            Self::Outbox => "queued offline writes",
+        }
+    }
+
+    const fn token(&self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Edit => "edit",
+            Self::Delete => "delete",
+            Self::ChangeState => "change_state",
+            Self::ChangeParent => "change_parent",
+            Self::ChangeDependencies => "change_dependencies",
+            Self::Claim => "claim",
+            Self::EditRawText => "edit_raw_text",
+            Self::TransferOut => "transfer_out",
+            Self::TransferIn => "transfer_in",
+            Self::Outbox => "outbox",
+        }
+    }
+
+    fn from_token(raw: &str) -> Option<Self> {
+        match raw {
+            "create" => Some(Self::Create),
+            "edit" => Some(Self::Edit),
+            "delete" => Some(Self::Delete),
+            "change_state" => Some(Self::ChangeState),
+            "change_parent" => Some(Self::ChangeParent),
+            "change_dependencies" => Some(Self::ChangeDependencies),
+            "claim" => Some(Self::Claim),
+            "edit_raw_text" => Some(Self::EditRawText),
+            "transfer_out" => Some(Self::TransferOut),
+            "transfer_in" => Some(Self::TransferIn),
+            "outbox" => Some(Self::Outbox),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SourceCapabilities {
+    pub create: bool,
+    pub edit: bool,
+    pub delete: bool,
+    pub change_state: bool,
+    pub change_parent: bool,
+    pub change_dependencies: bool,
+    pub claim: bool,
+    pub edit_raw_text: bool,
+    pub transfer_out: bool,
+    pub transfer_in: bool,
+    pub outbox: bool,
+}
+
+impl SourceCapabilities {
+    pub const fn read_only() -> Self {
+        Self {
+            create: false,
+            edit: false,
+            delete: false,
+            change_state: false,
+            change_parent: false,
+            change_dependencies: false,
+            claim: false,
+            edit_raw_text: false,
+            transfer_out: false,
+            transfer_in: false,
+            outbox: false,
+        }
+    }
+
+    pub const fn full() -> Self {
+        Self {
+            create: true,
+            edit: true,
+            delete: true,
+            change_state: true,
+            change_parent: true,
+            change_dependencies: true,
+            claim: true,
+            edit_raw_text: true,
+            transfer_out: true,
+            transfer_in: true,
+            outbox: true,
+        }
+    }
+
+    pub const fn supports(&self, cap: Capability) -> bool {
+        match cap {
+            Capability::Create => self.create,
+            Capability::Edit => self.edit,
+            Capability::Delete => self.delete,
+            Capability::ChangeState => self.change_state,
+            Capability::ChangeParent => self.change_parent,
+            Capability::ChangeDependencies => self.change_dependencies,
+            Capability::Claim => self.claim,
+            Capability::EditRawText => self.edit_raw_text,
+            Capability::TransferOut => self.transfer_out,
+            Capability::TransferIn => self.transfer_in,
+            Capability::Outbox => self.outbox,
+        }
+    }
+
+    pub const fn any_write(&self) -> bool {
+        self.create
+            || self.edit
+            || self.delete
+            || self.change_state
+            || self.change_parent
+            || self.change_dependencies
+            || self.claim
+            || self.edit_raw_text
+            || self.transfer_out
+            || self.transfer_in
+    }
+
+    pub const fn is_read_only(&self) -> bool {
+        !self.any_write()
+    }
+
+    pub const fn intersect(&self, other: &Self) -> Self {
+        Self {
+            create: self.create && other.create,
+            edit: self.edit && other.edit,
+            delete: self.delete && other.delete,
+            change_state: self.change_state && other.change_state,
+            change_parent: self.change_parent && other.change_parent,
+            change_dependencies: self.change_dependencies && other.change_dependencies,
+            claim: self.claim && other.claim,
+            edit_raw_text: self.edit_raw_text && other.edit_raw_text,
+            transfer_out: self.transfer_out && other.transfer_out,
+            transfer_in: self.transfer_in && other.transfer_in,
+            outbox: self.outbox && other.outbox,
+        }
+    }
+
+    pub fn encode_token(&self) -> String {
+        const ALL: &[Capability] = &[
+            Capability::Create,
+            Capability::Edit,
+            Capability::Delete,
+            Capability::ChangeState,
+            Capability::ChangeParent,
+            Capability::ChangeDependencies,
+            Capability::Claim,
+            Capability::EditRawText,
+            Capability::TransferOut,
+            Capability::TransferIn,
+            Capability::Outbox,
+        ];
+        let enabled: Vec<&str> = ALL
+            .iter()
+            .filter(|cap| self.supports(**cap))
+            .map(Capability::token)
+            .collect();
+        if enabled.is_empty() {
+            "v1:none".to_string()
+        } else {
+            format!("v1:{}", enabled.join(","))
+        }
+    }
+
+    pub fn decode_token(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix("v1:")?;
+        if rest == "none" {
+            return Some(Self::read_only());
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let mut caps = Self::read_only();
+        let mut seen = BTreeSet::new();
+        for part in rest.split(',') {
+            let cap = Capability::from_token(part)?;
+            if !seen.insert(cap) {
+                return None;
+            }
+            match cap {
+                Capability::Create => caps.create = true,
+                Capability::Edit => caps.edit = true,
+                Capability::Delete => caps.delete = true,
+                Capability::ChangeState => caps.change_state = true,
+                Capability::ChangeParent => caps.change_parent = true,
+                Capability::ChangeDependencies => caps.change_dependencies = true,
+                Capability::Claim => caps.claim = true,
+                Capability::EditRawText => caps.edit_raw_text = true,
+                Capability::TransferOut => caps.transfer_out = true,
+                Capability::TransferIn => caps.transfer_in = true,
+                Capability::Outbox => caps.outbox = true,
+            }
+        }
+        Some(caps)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +286,15 @@ pub enum BackendError {
     ProjectBusy,
     #[error("the project is no longer shared by the server")]
     ProjectNotShared,
+    #[error("access to this project was lost: {0}")]
+    AccessLost(String),
+    #[error("this project was deleted on the source: {0}")]
+    ProjectDeleted(String),
+    #[error("rate limited by source: {reason}")]
+    RateLimited {
+        reason: String,
+        retry_after_ms: Option<u64>,
+    },
     #[error("authentication failed — check your remote token")]
     TokenRejected,
     #[error("revision mismatch — the file changed underneath us")]
@@ -378,6 +614,11 @@ pub trait Backend {
     fn last_scan_sub_task_meta(&self) -> ScanSubTaskMeta {
         ScanSubTaskMeta::default()
     }
+
+    // Fail closed: backends must opt in explicitly to write capabilities.
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::read_only()
+    }
 }
 
 #[cfg(test)]
@@ -429,5 +670,54 @@ mod tests {
         };
 
         assert!(message.starts_with("could not resolve the project config path ``: "));
+    }
+
+    #[test]
+    fn capabilities_default_to_read_only_and_fail_closed_on_unknown_tokens() {
+        use super::{Capability, SourceCapabilities};
+
+        assert_eq!(
+            SourceCapabilities::default(),
+            SourceCapabilities::read_only()
+        );
+        assert!(SourceCapabilities::default().is_read_only());
+        assert!(!SourceCapabilities::default().any_write());
+        assert!(SourceCapabilities::full().any_write());
+
+        assert_eq!(
+            SourceCapabilities::decode_token(&SourceCapabilities::read_only().encode_token()),
+            Some(SourceCapabilities::read_only())
+        );
+        assert_eq!(
+            SourceCapabilities::decode_token(&SourceCapabilities::full().encode_token()),
+            Some(SourceCapabilities::full())
+        );
+
+        let partial = SourceCapabilities {
+            create: true,
+            change_state: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(
+            SourceCapabilities::decode_token(&partial.encode_token()),
+            Some(partial)
+        );
+        assert_eq!(
+            partial.intersect(&SourceCapabilities::read_only()),
+            SourceCapabilities::read_only()
+        );
+        assert!(partial.supports(Capability::Create));
+        assert!(!partial.supports(Capability::Delete));
+
+        for bad in [
+            "",
+            "none",
+            "v1:",
+            "v1:unknown",
+            "v1:create,create",
+            "v2:create",
+        ] {
+            assert_eq!(SourceCapabilities::decode_token(bad), None, "{bad}");
+        }
     }
 }

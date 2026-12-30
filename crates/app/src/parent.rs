@@ -351,6 +351,7 @@ impl App {
     }
 
     fn parent_change_task(&self, key: &TaskKey) -> Result<Task, AppError> {
+        self.require_capability(Capability::ChangeParent)?;
         if !self.backend.supports_parent()? {
             return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
         }
@@ -440,6 +441,7 @@ impl App {
         drop(_parent_lock);
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
+        let task = self.authoritative_written_task(task);
         Ok(ParentChangeOutcome {
             task,
             parent_terminal,
@@ -475,7 +477,7 @@ impl App {
         )?;
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        Ok(task)
+        Ok(self.authoritative_written_task(task))
     }
 
     pub(crate) fn validate_parent_assignment(

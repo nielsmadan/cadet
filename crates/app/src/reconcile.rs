@@ -48,6 +48,7 @@ pub struct ReconcileReport {
     pub scan_rejected: Option<RejectReason>,
     // Set even when the scan was accepted.
     pub incomplete_scan: bool,
+    pub partial_reason: Option<String>,
     pub unreadable_paths: Vec<String>,
     pub unmaterialised_paths: Vec<String>,
     pub held_writes: Vec<HeldWrite>,
@@ -154,8 +155,13 @@ pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
                 ));
             }
             if report.unreadable_paths.is_empty() && report.unmaterialised_paths.is_empty() {
-                warnings
-                    .push("the server could not read every task file; its log names them".into());
+                if let Some(reason) = &report.partial_reason {
+                    warnings.push(format!("scan incomplete: {reason}"));
+                } else {
+                    warnings.push(
+                        "the server could not read every task file; its log names them".into(),
+                    );
+                }
             }
         }
         None => {}
@@ -361,7 +367,11 @@ impl AppError {
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
-            Self::Backend(BackendError::Unavailable(_) | BackendError::ProjectUnavailable(_))
+            Self::Backend(
+                BackendError::Unavailable(_)
+                    | BackendError::ProjectUnavailable(_)
+                    | BackendError::RateLimited { .. }
+            )
         )
     }
 
@@ -655,7 +665,10 @@ impl App {
         live_max: u32,
         persisted_hw: Option<u32>,
     ) -> Result<(), AppError> {
-        if effective_hw == 0 || persisted_hw.is_some_and(|p| p >= effective_hw) {
+        if effective_hw == 0
+            || persisted_hw.is_some_and(|p| p >= effective_hw)
+            || !self.backend.capabilities().any_write()
+        {
             return Ok(());
         }
         match self.backend.persist_high_water(effective_hw) {
@@ -796,6 +809,20 @@ impl App {
         }
     }
 
+    fn hold_back_readonly_rows(
+        &self,
+        parsed: &mut std::collections::BTreeMap<String, Task>,
+        ids: &std::collections::BTreeSet<&str>,
+        held_from_list: &mut usize,
+    ) {
+        for id in ids {
+            if let Some(task) = parsed.remove(*id) {
+                self.warn(readonly_duplicate_warning(&task.title));
+                *held_from_list += 1;
+            }
+        }
+    }
+
     fn report_unsettled(&self, resolved: &DuplicateResolution) {
         for copy in &resolved.copies {
             self.warn(duplicate_identity_warning(copy));
@@ -815,6 +842,20 @@ impl App {
 
     pub fn project(&self) -> &str {
         &self.project
+    }
+
+    pub fn capabilities(&self) -> SourceCapabilities {
+        self.backend.capabilities()
+    }
+
+    pub(crate) fn require_capability(&self, cap: Capability) -> Result<(), AppError> {
+        if !self.backend.capabilities().supports(cap) {
+            return Err(BackendError::Unsupported {
+                capability: cap.label().to_string(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     pub fn foreign_reader(&self) -> Option<&dyn crate::ForeignProjectReader> {
@@ -991,7 +1032,10 @@ impl App {
             &empty,
             preloaded_cfg,
         )?;
-        if self.backend.has_authoritative_snapshots() && report.scan_rejected.is_none() {
+        if self.backend.has_authoritative_snapshots()
+            && report.scan_rejected.is_none()
+            && !report.incomplete_scan
+        {
             self.index.record_sync(&self.project, now_ms)?;
         }
         Ok(report)
@@ -1148,7 +1192,28 @@ impl App {
                 deletes,
                 cursor,
             } => {
-                return self.apply_delta(upserts, deletes, cursor, now_ms, preloaded_cfg);
+                return self.apply_delta(
+                    upserts,
+                    deletes,
+                    Some(cursor),
+                    None,
+                    now_ms,
+                    preloaded_cfg,
+                );
+            }
+            ChangeSet::Partial {
+                upserts,
+                deletes,
+                reason,
+            } => {
+                return self.apply_delta(
+                    upserts,
+                    deletes,
+                    None,
+                    Some(reason),
+                    now_ms,
+                    preloaded_cfg,
+                );
             }
         };
         let owned_cfg;
@@ -1801,45 +1866,51 @@ impl App {
             std::collections::BTreeMap::new();
         let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         let mut high_water_warned = false;
-        for (i, change) in resolved.changes.iter().enumerate() {
-            let Some(task) = parsed.get_mut(&change.path) else {
-                continue;
-            };
-            match self.backend.allocate_key_number(cfg.prefix.clone()) {
-                Ok(Some(n)) => {
-                    task.key = TaskKey::new(cfg.prefix.clone(), n);
+        if !resolved.changes.is_empty() && !self.backend.capabilities().supports(Capability::Edit) {
+            let dropped: std::collections::BTreeSet<&str> =
+                resolved.changes.iter().map(|c| c.path.as_str()).collect();
+            self.hold_back_readonly_rows(&mut parsed, &dropped, &mut report.held_from_list);
+        } else {
+            for (i, change) in resolved.changes.iter().enumerate() {
+                let Some(task) = parsed.get_mut(&change.path) else {
+                    continue;
+                };
+                match self.backend.allocate_key_number(cfg.prefix.clone()) {
+                    Ok(Some(n)) => {
+                        task.key = TaskKey::new(cfg.prefix.clone(), n);
+                    }
+                    Ok(None) => {}
+                    Err(BackendError::KeySpaceExhausted) => {
+                        let dropped: std::collections::BTreeSet<&str> = resolved.changes[i..]
+                            .iter()
+                            .map(|c| c.path.as_str())
+                            .collect();
+                        self.hold_back_rows(
+                            &mut parsed,
+                            &dropped,
+                            u32::MAX,
+                            &mut report.held_from_list,
+                        );
+                        break;
+                    }
+                    Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
                 }
-                Ok(None) => {}
-                Err(BackendError::KeySpaceExhausted) => {
-                    let dropped: std::collections::BTreeSet<&str> = resolved.changes[i..]
-                        .iter()
-                        .map(|c| c.path.as_str())
-                        .collect();
-                    self.hold_back_rows(
-                        &mut parsed,
-                        &dropped,
-                        u32::MAX,
-                        &mut report.held_from_list,
-                    );
-                    break;
-                }
-                Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
+                let rev = self
+                    .backend
+                    .put(
+                        task.clone(),
+                        Some(change.on_disk.clone()),
+                        PutOptions::default(),
+                    )
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                renumbered_keys.push(task.key.clone());
+                self.persist_high_water_after_write(task.key.number, &mut high_water_warned);
+                self.index
+                    .bump_high_water(&self.project, task.key.number)
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                updated_revs.insert(task.uid.clone(), rev);
+                report.renumbered += 1;
             }
-            let rev = self
-                .backend
-                .put(
-                    task.clone(),
-                    Some(change.on_disk.clone()),
-                    PutOptions::default(),
-                )
-                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
-            renumbered_keys.push(task.key.clone());
-            self.persist_high_water_after_write(task.key.number, &mut high_water_warned);
-            self.index
-                .bump_high_water(&self.project, task.key.number)
-                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
-            updated_revs.insert(task.uid.clone(), rev);
-            report.renumbered += 1;
         }
 
         let entries: Vec<IndexEntry> = parsed
@@ -1925,10 +1996,12 @@ impl App {
         &self,
         upserts: Vec<Task>,
         deletes: Vec<TaskUid>,
-        cursor: Cursor,
+        cursor: Option<Cursor>,
+        partial_reason: Option<Option<String>>,
         now_ms: i64,
         preloaded_cfg: Option<&ProjectConfig>,
     ) -> Result<ReconcileReport, AppError> {
+        let is_partial = partial_reason.is_some();
         let owned_cfg;
         let cfg = match preloaded_cfg {
             Some(cfg) => cfg,
@@ -1947,7 +2020,11 @@ impl App {
         if floor_hw > 0 {
             self.index.bump_high_water(&self.project, floor_hw)?;
         }
-        if upserts.is_empty() && deletes.is_empty() {
+        if !is_partial
+            && upserts.is_empty()
+            && deletes.is_empty()
+            && let Some(cursor) = cursor.as_ref()
+        {
             let final_hw = self.index.high_water(&self.project)?.max(floor_hw);
             if !self.backend.is_remote()
                 && final_hw > 0
@@ -1976,7 +2053,7 @@ impl App {
             let hierarchy = self.hierarchy_for_cache(true)?;
             let needs_commit = self.index.cached_project_config(&self.project)?.as_deref()
                 != Some(cfg_toml.as_str())
-                || self.index.cursor(&self.project)?.as_ref() != Some(&cursor)
+                || self.index.cursor(&self.project)?.as_ref() != Some(cursor)
                 || self.index.cached_hierarchy(&self.project)? != hierarchy
                 || !self.index.view(&self.project)?.pending_deletions.is_empty();
             if needs_commit {
@@ -1991,7 +2068,7 @@ impl App {
                         forget_tasks: &[],
                         upsert_tasks: &[],
                         config_toml: &cfg_toml,
-                        cursor: Some(&cursor),
+                        cursor: Some(cursor),
                         hierarchy,
                     },
                 )?;
@@ -2005,8 +2082,14 @@ impl App {
         let mut high_water_warned = false;
         let mut report = ReconcileReport {
             deleted: deletes.len(),
+            incomplete_scan: is_partial,
+            partial_reason: partial_reason.flatten(),
             ..Default::default()
         };
+        if is_partial {
+            self.scan_incomplete
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
 
         // §5's duplicate-key sweep, reused rather than reimplemented (the
         // snapshot path's `cache_tasks` enforces the same `tasks_unique_key`
@@ -2057,7 +2140,10 @@ impl App {
                 .unwrap_or_default(),
         );
         let needed = colliding.len() as u64;
-        let held_back = needed > u64::from(u32::MAX - floor);
+        let can_renumber = self.backend.capabilities().supports(Capability::Edit);
+        let readonly_held =
+            !can_renumber && (!colliding.is_empty() || !resolved.changes.is_empty());
+        let held_back = needed > u64::from(u32::MAX - floor) || readonly_held;
 
         let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         if held_back {
@@ -2073,7 +2159,11 @@ impl App {
             dropped.extend(resolved.changes.iter().map(|c| c.path.clone()));
             for id in &dropped {
                 if let Some(task) = parsed.remove(id) {
-                    self.warn(held_back_warning(floor, needed, &task.title));
+                    if readonly_held {
+                        self.warn(readonly_duplicate_warning(&task.title));
+                    } else {
+                        self.warn(held_back_warning(floor, needed, &task.title));
+                    }
                     report.held_from_list += 1;
                 }
             }
@@ -2241,13 +2331,16 @@ impl App {
             .collect();
         // Advancing over a pass that held rows would consume the delta: the next
         // scan returns nothing and the row is silently missing from then on.
-        let next_cursor = if !held_back && !resolved.refused() && report.held_from_list == 0 {
-            Some(&cursor)
-        } else {
-            None
-        };
+        let next_cursor =
+            if !is_partial && !held_back && !resolved.refused() && report.held_from_list == 0 {
+                cursor.as_ref()
+            } else {
+                None
+            };
         let hierarchy = self
-            .hierarchy_for_cache(!held_back && !resolved.refused() && report.held_from_list == 0)
+            .hierarchy_for_cache(
+                !is_partial && !held_back && !resolved.refused() && report.held_from_list == 0,
+            )
             .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
         self.index
             .commit_delta(
@@ -2266,7 +2359,12 @@ impl App {
                 },
             )
             .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
-        if !held_back && !resolved.refused() && report.held_from_list == 0 && !high_water_warned {
+        if !is_partial
+            && !held_back
+            && !resolved.refused()
+            && report.held_from_list == 0
+            && !high_water_warned
+        {
             let live_max = swept
                 .iter()
                 .filter(|t| t.key.prefix == prefix)
@@ -2283,7 +2381,8 @@ impl App {
                 .map_err(|err| wrap_refresh_error(renumbered_keys, err))?;
         }
         self.cache_complete.store(
-            self.backend.has_authoritative_snapshots()
+            !is_partial
+                && self.backend.has_authoritative_snapshots()
                 && !held_back
                 && !resolved.refused()
                 && report.held_from_list == 0,
@@ -2447,6 +2546,9 @@ impl App {
         if resolved.changes.is_empty() {
             return Ok(rewritten);
         }
+        if !self.backend.capabilities().supports(Capability::Edit) {
+            return Ok(rewritten);
+        }
         let mut ready_changes = Vec::new();
         for change in &resolved.changes {
             let Some(task) = parsed.get(&change.path) else {
@@ -2596,6 +2698,9 @@ impl App {
         report: &mut ReconcileReport,
         high_water_warned: &mut bool,
     ) -> Result<AdoptOutcome, AppError> {
+        if !self.backend.capabilities().supports(Capability::Edit) {
+            return Ok(AdoptOutcome::Held);
+        }
         let cfg = self.backend.load_project()?;
         let floor = self.last_key_number_with_cfg(&cfg)?;
         let uid = TaskUid::generate();
@@ -2864,6 +2969,7 @@ impl App {
         accepted: &std::collections::BTreeSet<TaskUid>,
         now_ms: i64,
     ) -> Result<Vec<MissingTask>, AppError> {
+        self.require_capability(Capability::Delete)?;
         let (_, _, missing, _) = self.scan_for_accept_missing()?;
         let current_uids: std::collections::BTreeSet<TaskUid> =
             missing.iter().map(|m| m.uid.clone()).collect();
@@ -3030,7 +3136,7 @@ pub(crate) struct DuplicateResolution {
 }
 
 impl DuplicateResolution {
-    fn refused(&self) -> bool {
+    pub(crate) fn refused(&self) -> bool {
         !self.unresolved.is_empty()
     }
 
@@ -3061,6 +3167,13 @@ fn held_back_warning(floor: u32, needed: u64, title: &str) -> String {
     format!(
         "moving {needed} duplicate(s) needs more task key numbers than the {left} left above \
          {floor} — `{title}` is held back from the list until that is resolved"
+    )
+}
+
+fn readonly_duplicate_warning(title: &str) -> String {
+    format!(
+        "`{title}` shares a task key on a read-only source and cannot be renumbered — it is held \
+         back from the list until resolved on the source"
     )
 }
 

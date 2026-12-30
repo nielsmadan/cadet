@@ -3,7 +3,7 @@ use crate::place::{OpenPlace, Place};
 use crate::schema;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions, Revision,
-    Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
+    Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
     fieldcodec::{coerce_stored_field, encode_field},
     priority_from_legacy_i64, priority_to_legacy_i64, raw_stored_priority, resolve_stored_priority,
     revision,
@@ -880,6 +880,10 @@ fn parse_cursor(c: &Cursor) -> Option<i64> {
 }
 
 impl Backend for LocalDbBackend {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::full()
+    }
+
     fn snapshots_are_complete_truth(&self) -> bool {
         true
     }

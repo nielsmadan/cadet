@@ -1233,6 +1233,9 @@ struct IncompleteBackend {
 }
 
 impl cadet_core::Backend for IncompleteBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.inner.capabilities()
+    }
     fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
         self.inner.load_project()
     }
@@ -2949,6 +2952,10 @@ impl DeltaBackend {
 }
 
 impl cadet_core::Backend for DeltaBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.inner.capabilities()
+    }
+
     fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
         self.inner.load_project()
     }
@@ -3045,6 +3052,15 @@ impl cadet_core::Backend for DeltaBackend {
                 upserts: upserts.into_iter().map(Self::canonical).collect(),
                 deletes,
                 cursor,
+            },
+            cadet_core::ChangeSet::Partial {
+                upserts,
+                deletes,
+                reason,
+            } => cadet_core::ChangeSet::Partial {
+                upserts: upserts.into_iter().map(Self::canonical).collect(),
+                deletes,
+                reason,
             },
         })
     }
@@ -3564,7 +3580,7 @@ fn a_snapshot_hold_at_the_ceiling_is_reported_again_on_the_next_pass() {
             cursor.is_some(),
             "the fallback snapshot must carry the resume point this test is about"
         ),
-        cadet_core::ChangeSet::Delta { .. } => {
+        cadet_core::ChangeSet::Delta { .. } | cadet_core::ChangeSet::Partial { .. } => {
             panic!("a cursor below `prune_floor` must fall back to a full snapshot")
         }
     }
@@ -3930,6 +3946,10 @@ impl MockBackend {
 }
 
 impl cadet_core::Backend for MockBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        cadet_core::SourceCapabilities::full()
+    }
+
     fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
         let state = self.0.lock().unwrap();
         if let Some(msg) = &state.load_project_error {
@@ -5326,6 +5346,9 @@ fn unreachable_backend_error_during_adopt_still_fails() {
         inner: MarkdownBackend,
     }
     impl cadet_core::Backend for UnavailableAdoptBackend {
+        fn capabilities(&self) -> cadet_core::SourceCapabilities {
+            self.inner.capabilities()
+        }
         fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
             self.inner.load_project()
         }
@@ -5850,6 +5873,9 @@ fn copied_note_adoption_fault_injection_and_retry_preserves_identity_hint_and_pe
         fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl cadet_core::Backend for FailAdoptOnce {
+        fn capabilities(&self) -> cadet_core::SourceCapabilities {
+            self.inner.capabilities()
+        }
         fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
             self.inner.load_project()
         }
@@ -6196,6 +6222,9 @@ fn failed_add_after_durable_reservation_never_reuses_key_on_retry_or_rebuild() {
         fail_next_put: std::sync::atomic::AtomicBool,
     }
     impl cadet_core::Backend for FailFirstPutBackend {
+        fn capabilities(&self) -> cadet_core::SourceCapabilities {
+            self.inner.capabilities()
+        }
         fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
             self.inner.load_project()
         }
@@ -7074,4 +7103,1052 @@ fn app_add_fails_with_project_busy_when_markdown_dir_lock_is_held() {
     drop(held);
     let created = app.add("Unblocked").unwrap();
     assert_eq!(created.key, cadet_core::TaskKey::new("P", 1));
+}
+
+#[test]
+fn partial_refresh_preserves_cached_tasks_and_checkpoint_and_gates_readonly_writes() {
+    use cadet_core::{
+        Backend, BackendError, ChangeSet, Cursor, Observed, Priority, ProjectConfig, PutOptions,
+        Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, revision,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedReadOnlyBackend {
+        cfg: ProjectConfig,
+        next_scan: Arc<Mutex<ChangeSet>>,
+        seen_cursors: Arc<Mutex<Vec<Option<Cursor>>>>,
+        write_calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for ScriptedReadOnlyBackend {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::read_only()
+        }
+        fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+            Ok(self.cfg.clone())
+        }
+        fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "save project".into(),
+            })
+        }
+        fn get(&self, _uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            Ok(None)
+        }
+        fn put(
+            &self,
+            _task: Task,
+            _expected: Option<Revision>,
+            _options: PutOptions,
+        ) -> Result<Revision, BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "write".into(),
+            })
+        }
+        fn delete(&self, _uid: TaskUid, _expected: Option<Revision>) -> Result<(), BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "delete".into(),
+            })
+        }
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _key: TaskKey,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Task, BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "adopt".into(),
+            })
+        }
+        fn adopt_reserving_key(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _prefix: String,
+            _floor: u32,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Option<Task>, BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "adopt".into(),
+            })
+        }
+        fn persist_high_water(&self, _min_value: u32) -> Result<(), BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "persist high water".into(),
+            })
+        }
+        fn reserve_next_key_number(&self, _floor: u32) -> Result<Option<u32>, BackendError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(BackendError::Unsupported {
+                capability: "reserve key number".into(),
+            })
+        }
+        fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+            self.seen_cursors.lock().unwrap().push(since);
+            Ok(self.next_scan.lock().unwrap().clone())
+        }
+        fn has_authoritative_snapshots(&self) -> bool {
+            true
+        }
+        fn snapshots_are_complete_truth(&self) -> bool {
+            true
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ProjectConfig::parse(
+        "[project]\nid = \"ro\"\nname = \"Read Only\"\nprefix = \"RO\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let make_task = |num: u32, title: &str| Task {
+        uid: TaskUid::derived(&["ro", &num.to_string()]),
+        key: TaskKey::new("RO", num),
+        title: title.into(),
+        state: "todo".into(),
+        created: jiff::Timestamp::UNIX_EPOCH,
+        updated: jiff::Timestamp::UNIX_EPOCH,
+        due: None,
+        priority: Priority::Normal,
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        parent: None,
+        fields: BTreeMap::new(),
+        body: String::new(),
+    };
+    let t1 = make_task(1, "First");
+    let t2 = make_task(2, "Second");
+    let initial = ChangeSet::Snapshot {
+        snapshot: Snapshot {
+            observed: vec![&t1, &t2]
+                .into_iter()
+                .map(|t| Observed {
+                    path: t.uid.as_str().into(),
+                    uid: Some(t.uid.clone()),
+                    revision: revision(t),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                })
+                .collect(),
+            complete: true,
+            unreadable: Vec::new(),
+            non_tasks: Vec::new(),
+            unmaterialised: Vec::new(),
+            unreadable_keys: Vec::new(),
+            unidentified_parents: Vec::new(),
+            hidden_sub_task_uids: Default::default(),
+            sub_tasks_incomplete: false,
+            sub_task_projects: Vec::new(),
+            path_filter: None,
+        },
+        tasks: [
+            (t1.uid.as_str().to_string(), t1.clone()),
+            (t2.uid.as_str().to_string(), t2.clone()),
+        ]
+        .into_iter()
+        .collect(),
+        cursor: Some(Cursor(b"cp-1".to_vec())),
+    };
+
+    let next_scan = Arc::new(Mutex::new(initial));
+    let seen_cursors = Arc::new(Mutex::new(Vec::new()));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+    let app = App::new(
+        Box::new(ScriptedReadOnlyBackend {
+            cfg: cfg.clone(),
+            next_scan: Arc::clone(&next_scan),
+            seen_cursors: Arc::clone(&seen_cursors),
+            write_calls: Arc::clone(&write_calls),
+        }),
+        index,
+        None,
+        "ro".into(),
+    );
+
+    let first_report = app.reconcile(1_000).unwrap();
+    assert!(!first_report.incomplete_scan);
+    assert_eq!(first_report.partial_reason, None);
+    assert!(app.cache_refreshed());
+    assert_eq!(app.cached_list().unwrap().synced_ms, Some(1_000));
+
+    // Empty partial after a warm complete scan must not take the empty-delta shortcut.
+    *next_scan.lock().unwrap() = ChangeSet::Partial {
+        upserts: Vec::new(),
+        deletes: Vec::new(),
+        reason: Some("page 1 truncated".into()),
+    };
+    let empty_partial_report = app.reconcile(1_500).unwrap();
+    assert!(empty_partial_report.incomplete_scan);
+    assert_eq!(
+        empty_partial_report.partial_reason.as_deref(),
+        Some("page 1 truncated")
+    );
+    assert!(!app.cache_refreshed());
+    let cached_after_empty = app.cached_list().unwrap();
+    assert_eq!(cached_after_empty.synced_ms, Some(1_000));
+    let titles_after_empty: Vec<_> = cached_after_empty
+        .tasks
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(titles_after_empty, vec!["First", "Second"]);
+    assert_eq!(
+        SqliteIndex::open(&dir.path().join("index.db"))
+            .unwrap()
+            .cursor("ro")
+            .unwrap(),
+        Some(Cursor(b"cp-1".to_vec()))
+    );
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+    let t1_updated = make_task(1, "First updated");
+    *next_scan.lock().unwrap() = ChangeSet::Partial {
+        upserts: vec![t1_updated],
+        deletes: Vec::new(),
+        reason: Some("page 2 rate limited".into()),
+    };
+    let partial_report = app.reconcile(2_000).unwrap();
+    assert!(partial_report.incomplete_scan);
+    assert_eq!(
+        partial_report.partial_reason.as_deref(),
+        Some("page 2 rate limited")
+    );
+    assert!(!app.cache_refreshed());
+    let cached = app.cached_list().unwrap();
+    assert_eq!(cached.synced_ms, Some(1_000));
+    let titles: Vec<_> = cached.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, vec!["First updated", "Second"]);
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+    // Subsequent complete delta resumes from preserved `cp-1` and advances to `cp-2`.
+    let t2_resumed = make_task(2, "Second resumed");
+    *next_scan.lock().unwrap() = ChangeSet::Delta {
+        upserts: vec![t2_resumed],
+        deletes: Vec::new(),
+        cursor: Cursor(b"cp-2".to_vec()),
+    };
+    let resumed_report = app.reconcile(3_000).unwrap();
+    assert!(!resumed_report.incomplete_scan);
+    assert_eq!(resumed_report.partial_reason, None);
+    assert!(app.cache_refreshed());
+    let cached_resumed = app.cached_list().unwrap();
+    assert_eq!(cached_resumed.synced_ms, Some(3_000));
+    let resumed_titles: Vec<_> = cached_resumed
+        .tasks
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(resumed_titles, vec!["First updated", "Second resumed"]);
+
+    // Subsequent empty complete delta takes the shortcut cleanly with `cp-2`.
+    *next_scan.lock().unwrap() = ChangeSet::Delta {
+        upserts: Vec::new(),
+        deletes: Vec::new(),
+        cursor: Cursor(b"cp-2".to_vec()),
+    };
+    let steady_report = app.reconcile(4_000).unwrap();
+    assert!(!steady_report.incomplete_scan);
+    assert_eq!(steady_report.partial_reason, None);
+    assert!(app.cache_refreshed());
+    assert_eq!(app.cached_list().unwrap().synced_ms, Some(4_000));
+    {
+        let cursors = seen_cursors.lock().unwrap();
+        assert_eq!(cursors[0], Some(Cursor(b"0".to_vec())));
+        assert_eq!(cursors[1], Some(Cursor(b"cp-1".to_vec())));
+        assert_eq!(cursors[2], Some(Cursor(b"cp-1".to_vec())));
+        assert_eq!(cursors[3], Some(Cursor(b"cp-1".to_vec())));
+        assert_eq!(cursors[4], Some(Cursor(b"cp-2".to_vec())));
+    }
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+    let assert_unsupported =
+        |res: Result<(), cadet_app::AppError>, expected: cadet_core::Capability| match res {
+            Err(cadet_app::AppError::Backend(BackendError::Unsupported { capability })) => {
+                assert_eq!(capability, expected.label());
+            }
+            other => panic!("expected Unsupported({}), got {other:?}", expected.label()),
+        };
+    assert_unsupported(app.add("Nope").map(|_| ()), cadet_core::Capability::Create);
+    assert_unsupported(
+        app.update_with_expected_revision(
+            &t1.uid,
+            &revision(&t1),
+            cadet_app::TaskChanges {
+                title: Some("Edited".into()),
+                ..Default::default()
+            },
+        )
+        .map(|_| ()),
+        cadet_core::Capability::Edit,
+    );
+    assert_unsupported(
+        app.edit_body(&t1.key, cadet_app::BodyEdit::Append("new body".into()))
+            .map(|_| ()),
+        cadet_core::Capability::Edit,
+    );
+    assert_unsupported(
+        app.edit_text(&t1.key).map(|_| ()),
+        cadet_core::Capability::EditRawText,
+    );
+    assert_unsupported(
+        app.save_edit(
+            &t1.key,
+            cadet_core::TaskText {
+                uid: t1.uid.clone(),
+                path: t1.uid.as_str().into(),
+                text: String::new(),
+            },
+            "edited".into(),
+        )
+        .map(|_| ()),
+        cadet_core::Capability::EditRawText,
+    );
+    assert_unsupported(
+        app.move_task(&t1.key, "done", true).map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.move_task_with_force(&t1.key, "done", true, true)
+            .map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.move_tasks(std::slice::from_ref(&t1.key), "done")
+            .map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.complete_tasks_with_force(std::slice::from_ref(&t1.key), true, false)
+            .map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.complete_tasks_to_expected_with_force(
+            &[(t1.key.clone(), t1.uid.clone())],
+            "done",
+            true,
+            false,
+        )
+        .map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.complete_task_to_with_force(&t1.key, "done", true, false)
+            .map(|_| ()),
+        cadet_core::Capability::ChangeState,
+    );
+    assert_unsupported(
+        app.change_priorities(
+            std::slice::from_ref(&t1.key),
+            &Priority::Normal,
+            &Priority::High,
+        )
+        .map(|_| ()),
+        cadet_core::Capability::Edit,
+    );
+    assert_unsupported(
+        app.update_checked(
+            &t1.key,
+            cadet_app::TaskChanges::default(),
+            Some((&t1.uid, "owner", None)),
+        )
+        .map(|_| ()),
+        cadet_core::Capability::Claim,
+    );
+    assert_unsupported(
+        app.delete(&t1.key).map(|_| ()),
+        cadet_core::Capability::Delete,
+    );
+    assert_unsupported(
+        app.set_parent(&t2.key, &t1.uid).map(|_| ()),
+        cadet_core::Capability::ChangeParent,
+    );
+    assert_unsupported(
+        app.remove_parent(&t2.key).map(|_| ()),
+        cadet_core::Capability::ChangeParent,
+    );
+    assert_unsupported(
+        app.change_parent_if(&t2.key, &t2.uid, None, Some(&t1.uid))
+            .map(|_| ()),
+        cadet_core::Capability::ChangeParent,
+    );
+    assert_unsupported(
+        app.change_dependency(&t2.key, t1.uid.as_str(), true)
+            .map(|_| ()),
+        cadet_core::Capability::ChangeDependencies,
+    );
+    assert_unsupported(
+        app.accept_missing(&Default::default(), 5_000).map(|_| ()),
+        cadet_core::Capability::Delete,
+    );
+    assert_unsupported(
+        app.reserve_key("RO").map(|_| ()),
+        cadet_core::Capability::Create,
+    );
+    assert_unsupported(
+        app.apply_client_write(cadet_app::ClientWrite {
+            task: make_task(3, "Remote create"),
+            expected: None,
+            operation: Some(cadet_core::WriteOperation::Edit),
+            command: None,
+            normalize_due_spelling: false,
+            set: Default::default(),
+            transfer_from: None,
+            priority_from_client_name: false,
+            parent_aware: true,
+            allow_open_sub_tasks: false,
+        })
+        .map(|_| ()),
+        cadet_core::Capability::Create,
+    );
+    assert_unsupported(
+        app.delete_for_client(&t1.uid, None, None, false, true, None),
+        cadet_core::Capability::Delete,
+    );
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn authoritative_post_write_supports_in_place_recurring_advance_and_multi_row_ancestor_restore() {
+    use cadet_core::{
+        Backend, BackendError, ChangeSet, Cursor, Observed, Priority, ProjectConfig, PutOptions,
+        Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, revision,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    struct AuthoritativeSideEffectBackend {
+        cfg: ProjectConfig,
+        tasks: Arc<Mutex<BTreeMap<TaskUid, Task>>>,
+        recurring_uid: TaskUid,
+        child_uid: TaskUid,
+        parent_uid: TaskUid,
+        seq: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Backend for AuthoritativeSideEffectBackend {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::full()
+        }
+        fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+            Ok(self.cfg.clone())
+        }
+        fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            Ok(self.tasks.lock().unwrap().get(&uid).cloned())
+        }
+        fn put(
+            &self,
+            mut task: Task,
+            _expected: Option<Revision>,
+            _options: PutOptions,
+        ) -> Result<Revision, BackendError> {
+            let mut guard = self.tasks.lock().unwrap();
+            if task.uid == self.recurring_uid && task.state == "done" {
+                task.state = "todo".into();
+                task.due = Some("2026-09-01".into());
+            }
+            let reopen_parent = task.uid == self.child_uid && task.state == "todo";
+            let rev = revision(&task);
+            guard.insert(task.uid.clone(), task);
+            if reopen_parent && let Some(parent) = guard.get_mut(&self.parent_uid) {
+                parent.state = "todo".into();
+            }
+            Ok(rev)
+        }
+        fn delete(&self, _uid: TaskUid, _expected: Option<Revision>) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _key: TaskKey,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Task, BackendError> {
+            Err(BackendError::Unsupported {
+                capability: "adopt".into(),
+            })
+        }
+        fn scan(&self, _since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+            let guard = self.tasks.lock().unwrap();
+            let observed = guard
+                .values()
+                .map(|t| Observed {
+                    path: t.uid.as_str().into(),
+                    uid: Some(t.uid.clone()),
+                    revision: revision(t),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                })
+                .collect();
+            let tasks = guard
+                .values()
+                .map(|t| (t.uid.as_str().to_string(), t.clone()))
+                .collect();
+            let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(ChangeSet::Snapshot {
+                snapshot: Snapshot {
+                    observed,
+                    complete: true,
+                    unreadable: Vec::new(),
+                    non_tasks: Vec::new(),
+                    unmaterialised: Vec::new(),
+                    unreadable_keys: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: Default::default(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
+                    path_filter: None,
+                },
+                tasks,
+                cursor: Some(Cursor(format!("cp-{n}").into_bytes())),
+            })
+        }
+        fn has_authoritative_snapshots(&self) -> bool {
+            true
+        }
+        fn snapshots_are_complete_truth(&self) -> bool {
+            true
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+    }
+
+    let cfg = ProjectConfig::parse(
+        "[project]\nid = \"auth\"\nname = \"Auth\"\nprefix = \"AU\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let make = |num: u32,
+                title: &str,
+                state: &str,
+                due: Option<&str>,
+                parent: Option<TaskUid>,
+                depends: Vec<String>| Task {
+        uid: TaskUid::derived(&["auth", &num.to_string()]),
+        key: TaskKey::new("AU", num),
+        title: title.into(),
+        state: state.into(),
+        created: jiff::Timestamp::UNIX_EPOCH,
+        updated: jiff::Timestamp::UNIX_EPOCH,
+        due: due.map(str::to_string),
+        priority: Priority::Normal,
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: depends,
+        parent,
+        fields: BTreeMap::new(),
+        body: String::new(),
+    };
+    let recurring = make(1, "Recurring", "todo", Some("2026-08-01"), None, Vec::new());
+    let dependent = make(
+        2,
+        "Dependent",
+        "todo",
+        None,
+        None,
+        vec![recurring.uid.as_str().to_string()],
+    );
+    let closed_parent = make(3, "Closed parent", "done", None, None, Vec::new());
+    let closed_child = make(
+        4,
+        "Closed child",
+        "done",
+        None,
+        Some(closed_parent.uid.clone()),
+        Vec::new(),
+    );
+
+    let initial: BTreeMap<TaskUid, Task> = [
+        recurring.clone(),
+        dependent.clone(),
+        closed_parent.clone(),
+        closed_child.clone(),
+    ]
+    .into_iter()
+    .map(|t| (t.uid.clone(), t))
+    .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+    let app = App::new(
+        Box::new(AuthoritativeSideEffectBackend {
+            cfg,
+            tasks: Arc::new(Mutex::new(initial)),
+            recurring_uid: recurring.uid.clone(),
+            child_uid: closed_child.uid.clone(),
+            parent_uid: closed_parent.uid.clone(),
+            seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        index,
+        None,
+        "auth".into(),
+    );
+    app.reconcile(1_000).unwrap();
+
+    let report = app
+        .complete_tasks(std::slice::from_ref(&recurring.key), true)
+        .unwrap();
+    assert!(app.cache_refreshed());
+    assert_eq!(report.tasks.len(), 1);
+    assert_eq!(report.tasks[0].state, "todo");
+    assert_eq!(report.tasks[0].due.as_deref(), Some("2026-09-01"));
+    assert_eq!(report.unblocked.as_deref(), Some(&[][..]));
+    let cached_rec = app.get_cached_by_key(&recurring.key).unwrap();
+    assert_eq!(cached_rec.state, "todo");
+    assert_eq!(cached_rec.due.as_deref(), Some("2026-09-01"));
+
+    let moved_child = app.move_task(&closed_child.key, "todo", false).unwrap();
+    assert_eq!(moved_child.tasks[0].state, "todo");
+    let cached_parent = app.get_cached_by_key(&closed_parent.key).unwrap();
+    assert_eq!(cached_parent.state, "todo");
+}
+
+struct ConfigurableBackend {
+    cfg: cadet_core::ProjectConfig,
+    caps: cadet_core::SourceCapabilities,
+    tasks: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<cadet_core::TaskUid, cadet_core::Task>>,
+    >,
+    next_scan: std::sync::Arc<std::sync::Mutex<Option<cadet_core::ChangeSet>>>,
+    write_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl cadet_core::Backend for ConfigurableBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.caps
+    }
+    fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+        Ok(self.cfg.clone())
+    }
+    fn save_project(
+        &self,
+        _cfg: cadet_core::ProjectConfig,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(cadet_core::BackendError::Unsupported {
+            capability: "save project".into(),
+        })
+    }
+    fn get(
+        &self,
+        uid: cadet_core::TaskUid,
+    ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        Ok(self.tasks.lock().unwrap().get(&uid).cloned())
+    }
+    fn put(
+        &self,
+        task: cadet_core::Task,
+        _expected: Option<cadet_core::Revision>,
+        _options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rev = cadet_core::revision(&task);
+        self.tasks.lock().unwrap().insert(task.uid.clone(), task);
+        Ok(rev)
+    }
+    fn delete(
+        &self,
+        _uid: cadet_core::TaskUid,
+        _expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(cadet_core::BackendError::Unsupported {
+            capability: cadet_core::Capability::Delete.label().into(),
+        })
+    }
+    fn adopt(
+        &self,
+        _path: String,
+        _uid: cadet_core::TaskUid,
+        _key: cadet_core::TaskKey,
+        _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<cadet_core::TaskUid>,
+    ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(cadet_core::BackendError::Unsupported {
+            capability: cadet_core::Capability::Edit.label().into(),
+        })
+    }
+    fn scan(
+        &self,
+        _since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        if let Some(custom) = self.next_scan.lock().unwrap().take() {
+            return Ok(custom);
+        }
+        let guard = self.tasks.lock().unwrap();
+        let observed = guard
+            .values()
+            .map(|t| cadet_core::Observed {
+                path: t.uid.as_str().into(),
+                uid: Some(t.uid.clone()),
+                revision: cadet_core::revision(t),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            })
+            .collect();
+        let tasks = guard
+            .values()
+            .map(|t| (t.uid.as_str().to_string(), t.clone()))
+            .collect();
+        Ok(cadet_core::ChangeSet::Snapshot {
+            snapshot: cadet_core::Snapshot {
+                observed,
+                complete: true,
+                unreadable: Vec::new(),
+                non_tasks: Vec::new(),
+                unmaterialised: Vec::new(),
+                unreadable_keys: Vec::new(),
+                unidentified_parents: Vec::new(),
+                hidden_sub_task_uids: Default::default(),
+                sub_tasks_incomplete: false,
+                sub_task_projects: Vec::new(),
+                path_filter: None,
+            },
+            tasks,
+            cursor: Some(cadet_core::Cursor(b"cp-snap".to_vec())),
+        })
+    }
+    fn has_authoritative_snapshots(&self) -> bool {
+        true
+    }
+    fn snapshots_are_complete_truth(&self) -> bool {
+        true
+    }
+    fn is_remote(&self) -> bool {
+        true
+    }
+}
+
+struct ConfigurableFixture {
+    _dir: tempfile::TempDir,
+    index_path: std::path::PathBuf,
+    app: App,
+    task: cadet_core::Task,
+    tasks: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<cadet_core::TaskUid, cadet_core::Task>>,
+    >,
+    next_scan: std::sync::Arc<std::sync::Mutex<Option<cadet_core::ChangeSet>>>,
+    write_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn make_configurable_task(num: u32, title: &str, created_s: i64) -> cadet_core::Task {
+    cadet_core::Task {
+        uid: cadet_core::TaskUid::generate(),
+        key: cadet_core::TaskKey::new("PR", num),
+        title: title.into(),
+        state: "open".into(),
+        created: jiff::Timestamp::from_second(created_s).unwrap(),
+        updated: jiff::Timestamp::from_second(created_s).unwrap(),
+        due: None,
+        priority: cadet_core::Priority::Normal,
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        parent: None,
+        fields: std::collections::BTreeMap::new(),
+        body: String::new(),
+    }
+}
+
+fn setup_configurable_fixture(caps: cadet_core::SourceCapabilities) -> ConfigurableFixture {
+    let cfg = cadet_core::ProjectConfig::parse(
+        "[project]\nid = \"pr\"\nname = \"PR\"\nprefix = \"PR\"\n\
+         [workflow]\nstates = [\"open\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]\n",
+    )
+    .unwrap();
+    let task = make_configurable_task(1, "Original", 10);
+    let tasks = std::sync::Arc::new(std::sync::Mutex::new(
+        [(task.uid.clone(), task.clone())].into_iter().collect(),
+    ));
+    let next_scan = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let write_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    let index_path = dir.path().join("index.db");
+    let app = App::new(
+        Box::new(ConfigurableBackend {
+            cfg,
+            caps,
+            tasks: std::sync::Arc::clone(&tasks),
+            next_scan: std::sync::Arc::clone(&next_scan),
+            write_calls: std::sync::Arc::clone(&write_calls),
+        }),
+        SqliteIndex::open(&index_path).unwrap(),
+        None,
+        "pr".into(),
+    );
+    app.reconcile(1_000).unwrap();
+    ConfigurableFixture {
+        _dir: dir,
+        index_path,
+        app,
+        task,
+        tasks,
+        next_scan,
+        write_calls,
+    }
+}
+
+#[test]
+fn readonly_multi_terminal_completion_fails_closed_before_workflow_prompts() {
+    use cadet_core::{BackendError, Capability, SourceCapabilities};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities::read_only());
+    for res in [
+        f.app
+            .complete_tasks_with_force(std::slice::from_ref(&f.task.key), true, false)
+            .map(|_| ()),
+        f.app
+            .complete_tasks_to_expected_with_force(
+                &[(f.task.key.clone(), f.task.uid.clone())],
+                "shipped",
+                true,
+                false,
+            )
+            .map(|_| ()),
+        f.app
+            .complete_task_to_with_force(&f.task.key, "shipped", true, false)
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            res,
+            Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
+                if capability == Capability::ChangeState.label()
+        ));
+    }
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+    let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
+    assert_eq!(stored.state, "open");
+    assert_eq!(stored.title, "Original");
+    let cached = f.app.get_cached_by_key(&f.task.key).unwrap();
+    assert_eq!(cached.state, "open");
+    assert_eq!(cached.title, "Original");
+}
+
+#[test]
+fn readonly_duplicate_key_holdback_preserves_cursor_in_delta() {
+    use cadet_core::{ChangeSet, Cursor, SourceCapabilities};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities::read_only());
+    let dup = make_configurable_task(1, "Duplicate", 20);
+    *f.next_scan.lock().unwrap() = Some(ChangeSet::Delta {
+        upserts: vec![dup],
+        deletes: Vec::new(),
+        cursor: Cursor(b"cp-dup".to_vec()),
+    });
+    let report = f.app.reconcile(2_000).unwrap();
+    assert_eq!(report.held_from_list, 1);
+    let warnings = f.app.drain_warnings();
+    assert_eq!(
+        warnings,
+        vec![
+            "`Duplicate` shares a task key on a read-only source and cannot be renumbered — it is held back from the list until resolved on the source"
+        ]
+    );
+    let listed = f.app.cached_list().unwrap().tasks;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uid, f.task.uid.as_str());
+    assert_eq!(listed[0].title, "Original");
+    assert_eq!(
+        SqliteIndex::open(&f.index_path)
+            .unwrap()
+            .cursor("pr")
+            .unwrap(),
+        Some(Cursor(b"cp-snap".to_vec()))
+    );
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn readonly_duplicate_key_holdback_warns_in_authoritative_snapshot() {
+    use cadet_core::{ChangeSet, Cursor, Observed, Snapshot, SourceCapabilities, Task, revision};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities::read_only());
+    let dup = make_configurable_task(1, "Duplicate", 20);
+    let snap_tasks: BTreeMap<String, Task> = [
+        (f.task.uid.as_str().to_string(), f.task.clone()),
+        (dup.uid.as_str().to_string(), dup),
+    ]
+    .into_iter()
+    .collect();
+    let snap_observed = snap_tasks
+        .values()
+        .map(|t| Observed {
+            path: t.uid.as_str().into(),
+            uid: Some(t.uid.clone()),
+            revision: revision(t),
+            unsafe_dependency_target: false,
+            unidentified_dependencies: Vec::new(),
+        })
+        .collect();
+    *f.next_scan.lock().unwrap() = Some(ChangeSet::Snapshot {
+        snapshot: Snapshot {
+            observed: snap_observed,
+            complete: true,
+            unreadable: Vec::new(),
+            non_tasks: Vec::new(),
+            unmaterialised: Vec::new(),
+            unreadable_keys: Vec::new(),
+            unidentified_parents: Vec::new(),
+            hidden_sub_task_uids: Default::default(),
+            sub_tasks_incomplete: false,
+            sub_task_projects: Vec::new(),
+            path_filter: None,
+        },
+        tasks: snap_tasks,
+        cursor: Some(Cursor(b"cp-snap-dup".to_vec())),
+    });
+    let report = f.app.reconcile(3_000).unwrap();
+    assert_eq!(report.held_from_list, 1);
+    let warnings = f.app.drain_warnings();
+    assert_eq!(
+        warnings,
+        vec![
+            "`Duplicate` shares a task key on a read-only source and cannot be renumbered — it is held back from the list until resolved on the source"
+        ]
+    );
+    let listed = f.app.cached_list().unwrap().tasks;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uid, f.task.uid.as_str());
+    assert_eq!(listed[0].title, "Original");
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn state_only_backend_refuses_title_edits() {
+    use cadet_core::{BackendError, Capability, SourceCapabilities, WriteOperation, revision};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities {
+        change_state: true,
+        ..SourceCapabilities::read_only()
+    });
+    assert!(matches!(
+        f.app.update_with_expected_revision(
+            &f.task.uid,
+            &revision(&f.task),
+            cadet_app::TaskChanges {
+                title: Some("Blocked rename".into()),
+                ..Default::default()
+            },
+        ),
+        Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
+            if capability == Capability::Edit.label()
+    ));
+    let mut client_rename = f.task.clone();
+    client_rename.title = "Blocked client rename".into();
+    assert!(matches!(
+        f.app.apply_client_write(cadet_app::ClientWrite {
+            task: client_rename,
+            expected: Some(revision(&f.task)),
+            operation: Some(WriteOperation::Edit),
+            command: None,
+            normalize_due_spelling: false,
+            set: Default::default(),
+            transfer_from: None,
+            priority_from_client_name: false,
+            parent_aware: true,
+            allow_open_sub_tasks: false,
+        }),
+        Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
+            if capability == Capability::Edit.label()
+    ));
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+    let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
+    assert_eq!(stored.title, "Original");
+    assert_eq!(stored.state, "open");
+}
+
+#[test]
+fn state_only_backend_allows_completion() {
+    use cadet_core::SourceCapabilities;
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities {
+        change_state: true,
+        ..SourceCapabilities::read_only()
+    });
+    let completed = f
+        .app
+        .complete_task_to_with_force(&f.task.key, "shipped", true, false)
+        .unwrap();
+    assert_eq!(completed.tasks[0].state, "shipped");
+    assert_eq!(completed.tasks[0].title, "Original");
+    let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
+    assert_eq!(stored.state, "shipped");
+    assert_eq!(stored.title, "Original");
+    let cached = f.app.get_cached_by_key(&f.task.key).unwrap();
+    assert_eq!(cached.state, "shipped");
+    assert_eq!(cached.title, "Original");
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn transfer_in_only_client_write_persists_transferred_task() {
+    use cadet_core::{SourceCapabilities, WriteOperation, revision};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture(SourceCapabilities {
+        transfer_in: true,
+        ..SourceCapabilities::read_only()
+    });
+    let mut updated_transfer = f.task.clone();
+    updated_transfer.title = "Updated during transfer".into();
+    updated_transfer.state = "shipped".into();
+    let rev = f
+        .app
+        .apply_client_write(cadet_app::ClientWrite {
+            task: updated_transfer,
+            expected: Some(revision(&f.task)),
+            operation: Some(WriteOperation::Edit),
+            command: None,
+            normalize_due_spelling: false,
+            set: Default::default(),
+            transfer_from: Some("src/SRC-1".into()),
+            priority_from_client_name: false,
+            parent_aware: true,
+            allow_open_sub_tasks: false,
+        })
+        .unwrap();
+    let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
+    assert_eq!(stored.title, "Updated during transfer");
+    assert_eq!(stored.state, "shipped");
+    assert_eq!(rev, revision(&stored));
+    let cached = f.app.get_cached_by_key(&f.task.key).unwrap();
+    assert_eq!(cached.title, "Updated during transfer");
+    assert_eq!(cached.state, "shipped");
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 1);
 }

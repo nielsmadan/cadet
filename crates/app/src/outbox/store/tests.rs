@@ -281,3 +281,529 @@ fn edit_options_defaults_require_terminal_and_preserves_it_only_for_state_change
     ));
     assert!(!superseded.options.require_terminal);
 }
+
+#[test]
+fn outbox_project_for_binding_isolates_accounts_providers_and_canonicalizes_http() {
+    let legacy = OutboxProject::new("studio", "https://Example.Test:443/", "work").unwrap();
+    let cadet_default =
+        OutboxProject::for_binding("studio", "cadet", "https://example.test", None, "work")
+            .unwrap();
+    assert_eq!(cadet_default, legacy);
+    assert!(cadet_default.is_legacy_endpoint());
+
+    let acct_a = OutboxProject::for_binding(
+        "studio",
+        "fixture",
+        "HTTPS://Example.Test:443/",
+        Some("acct-a"),
+        "work",
+    )
+    .unwrap();
+    let acct_a_lower = OutboxProject::for_binding(
+        "studio",
+        "fixture",
+        "https://example.test",
+        Some("acct-a"),
+        "work",
+    )
+    .unwrap();
+    let acct_b = OutboxProject::for_binding(
+        "studio",
+        "fixture",
+        "https://example.test",
+        Some("acct-b"),
+        "work",
+    )
+    .unwrap();
+    let other_provider = OutboxProject::for_binding(
+        "studio",
+        "cadet",
+        "https://example.test",
+        Some("acct-a"),
+        "work",
+    )
+    .unwrap();
+    assert!(!acct_a.is_legacy_endpoint());
+    assert_eq!(acct_a, acct_a_lower);
+    assert_ne!(acct_a, acct_b);
+    assert_ne!(acct_a, other_provider);
+    assert_ne!(acct_a, legacy);
+
+    assert!(OutboxProject::for_binding("s", " ", "https://example.test", None, "work").is_err());
+    assert!(OutboxProject::for_binding("s", "fixture", " ", Some("a"), "work").is_err());
+    assert!(
+        OutboxProject::for_binding("s", "fixture", "https://example.test", Some(" "), "work")
+            .is_err()
+    );
+    assert!(
+        OutboxProject::for_binding("s", "fixture", " https://example.test ", Some("a"), "work")
+            .is_err()
+    );
+}
+
+struct OutboxStubBackend {
+    cfg: cadet_core::ProjectConfig,
+    caps: cadet_core::SourceCapabilities,
+    rechecks_claims: bool,
+    task: std::sync::Arc<std::sync::Mutex<Task>>,
+    put_result: std::sync::Arc<std::sync::Mutex<Option<cadet_core::BackendError>>>,
+    next_scan: std::sync::Arc<std::sync::Mutex<Option<cadet_core::ChangeSet>>>,
+    write_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl cadet_core::Backend for OutboxStubBackend {
+    fn capabilities(&self) -> cadet_core::SourceCapabilities {
+        self.caps
+    }
+    fn rechecks_claims(&self) -> bool {
+        self.rechecks_claims
+    }
+    fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+        Ok(self.cfg.clone())
+    }
+    fn save_project(
+        &self,
+        _cfg: cadet_core::ProjectConfig,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn get(&self, uid: TaskUid) -> Result<Option<Task>, cadet_core::BackendError> {
+        let guard = self.task.lock().unwrap();
+        Ok((guard.uid == uid).then(|| guard.clone()))
+    }
+    fn put(
+        &self,
+        task: Task,
+        _expected: Option<cadet_core::Revision>,
+        _options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(err) = self.put_result.lock().unwrap().take() {
+            return Err(err);
+        }
+        let rev = cadet_core::revision(&task);
+        *self.task.lock().unwrap() = task;
+        Ok(rev)
+    }
+    fn delete(
+        &self,
+        _uid: TaskUid,
+        _expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn adopt(
+        &self,
+        _path: String,
+        _uid: TaskUid,
+        _key: TaskKey,
+        _now: Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Task, cadet_core::BackendError> {
+        Err(cadet_core::BackendError::Unsupported {
+            capability: "adopt".into(),
+        })
+    }
+    fn scan(
+        &self,
+        _since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        if let Some(custom) = self.next_scan.lock().unwrap().take() {
+            return Ok(custom);
+        }
+        let t = self.task.lock().unwrap().clone();
+        let rev = cadet_core::revision(&t);
+        Ok(cadet_core::ChangeSet::Snapshot {
+            snapshot: cadet_core::Snapshot {
+                observed: vec![cadet_core::Observed {
+                    path: t.uid.as_str().into(),
+                    uid: Some(t.uid.clone()),
+                    revision: rev,
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                }],
+                complete: true,
+                unreadable: Vec::new(),
+                non_tasks: Vec::new(),
+                unmaterialised: Vec::new(),
+                unreadable_keys: Vec::new(),
+                unidentified_parents: Vec::new(),
+                hidden_sub_task_uids: Default::default(),
+                sub_tasks_incomplete: false,
+                sub_task_projects: Vec::new(),
+                path_filter: None,
+            },
+            tasks: [(t.uid.as_str().to_string(), t)].into_iter().collect(),
+            cursor: Some(cadet_core::Cursor(b"cp-1".to_vec())),
+        })
+    }
+    fn has_authoritative_snapshots(&self) -> bool {
+        true
+    }
+    fn snapshots_are_complete_truth(&self) -> bool {
+        true
+    }
+    fn is_remote(&self) -> bool {
+        true
+    }
+}
+
+struct OutboxTestFixture {
+    cfg: cadet_core::ProjectConfig,
+    base: Task,
+    complete_edit: TaskChange,
+    task: std::sync::Arc<std::sync::Mutex<Task>>,
+}
+
+impl OutboxTestFixture {
+    fn new() -> Self {
+        let cfg = cadet_core::ProjectConfig::parse(
+            "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"TASK\"\n\
+             [workflow]\nstates = [\"todo\", \"shipped\"]\ninitial = \"todo\"\nterminal = [\"shipped\"]\n",
+        )
+        .unwrap();
+        let mut base = change().task().clone();
+        base.key = TaskKey::new("TASK", 1);
+        let mut shipped = base.clone();
+        shipped.state = "shipped".into();
+        let complete_edit = TaskChange::edit(
+            base.clone(),
+            shipped,
+            crate::outbox::EditOptions {
+                require_terminal: true,
+                ..Default::default()
+            },
+        );
+        let task = std::sync::Arc::new(std::sync::Mutex::new(base.clone()));
+        Self {
+            cfg,
+            base,
+            complete_edit,
+            task,
+        }
+    }
+
+    fn backend(&self, caps: cadet_core::SourceCapabilities) -> OutboxStubBackend {
+        OutboxStubBackend {
+            cfg: self.cfg.clone(),
+            caps,
+            rechecks_claims: true,
+            task: std::sync::Arc::clone(&self.task),
+            put_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            next_scan: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            write_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[test]
+fn supports_queued_writes_enforces_prerequisites() {
+    use crate::App;
+    use cadet_core::SourceCapabilities;
+    use cadet_store_sqlite::SqliteIndex;
+
+    let f = OutboxTestFixture::new();
+    let app_for = |backend: OutboxStubBackend| {
+        App::new(
+            Box::new(backend),
+            SqliteIndex::open_in_memory().unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+    assert!(
+        !app_for(OutboxStubBackend {
+            rechecks_claims: false,
+            ..f.backend(SourceCapabilities::full())
+        })
+        .supports_queued_writes()
+    );
+    assert!(
+        !app_for(f.backend(SourceCapabilities {
+            outbox: false,
+            ..SourceCapabilities::full()
+        }))
+        .supports_queued_writes()
+    );
+    assert!(
+        !app_for(f.backend(SourceCapabilities {
+            outbox: true,
+            ..SourceCapabilities::read_only()
+        }))
+        .supports_queued_writes()
+    );
+    assert!(app_for(f.backend(SourceCapabilities::full())).supports_queued_writes());
+}
+
+#[test]
+fn task_change_required_capabilities_maps_each_mutation_kind() {
+    use crate::outbox::EditOptions;
+    use cadet_core::Capability;
+
+    let f = OutboxTestFixture::new();
+    let mut created = f.base.clone();
+    created.parent = Some(TaskUid::generate());
+    created.depends_on = vec![TaskUid::generate().as_str().to_string()];
+    assert_eq!(
+        TaskChange::create(created).required_capabilities(),
+        vec![
+            Capability::Outbox,
+            Capability::Create,
+            Capability::ChangeParent,
+            Capability::ChangeDependencies,
+        ]
+    );
+    let mut state_edit = f.base.clone();
+    state_edit.state = "shipped".into();
+    assert_eq!(
+        TaskChange::edit(f.base.clone(), state_edit, EditOptions::default())
+            .required_capabilities(),
+        vec![Capability::Outbox, Capability::ChangeState]
+    );
+    assert_eq!(
+        TaskChange::delete(f.base.clone()).required_capabilities(),
+        vec![Capability::Outbox, Capability::Delete]
+    );
+}
+
+fn assert_outbox_prepare_refused(
+    caps: cadet_core::SourceCapabilities,
+    expected: cadet_core::Capability,
+) {
+    use crate::outbox::SyncStep;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = OutboxTestFixture::new();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    outbox.enqueue(&proj, f.complete_edit.clone()).unwrap();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    write_calls: Arc::clone(&writes),
+                    ..f.backend(caps)
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(step, SyncStep::Progress);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(f.task.lock().unwrap().state, "todo");
+    let entries = project_entries(&outbox.db, &proj).unwrap();
+    assert!(matches!(
+        &entries[0].phase,
+        Phase::Problem(issue) if issue.kind == ProblemKind::Refusal
+            && issue.reason.contains(expected.label())
+    ));
+}
+
+#[test]
+fn outbox_prepare_fails_closed_without_outbox_capability() {
+    assert_outbox_prepare_refused(
+        cadet_core::SourceCapabilities::read_only(),
+        cadet_core::Capability::Outbox,
+    );
+}
+
+#[test]
+fn outbox_prepare_fails_closed_without_change_state_capability() {
+    assert_outbox_prepare_refused(
+        cadet_core::SourceCapabilities {
+            outbox: true,
+            edit: true,
+            change_state: false,
+            ..cadet_core::SourceCapabilities::read_only()
+        },
+        cadet_core::Capability::ChangeState,
+    );
+}
+
+#[test]
+fn outbox_rate_limited_send_defers_project_with_retry_after_floor() {
+    use crate::outbox::SyncStep;
+    use cadet_core::{BackendError, SourceCapabilities};
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::new();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    outbox.enqueue(&proj, f.complete_edit.clone()).unwrap();
+    let put_err = Arc::new(Mutex::new(Some(BackendError::RateLimited {
+        reason: "too many requests".into(),
+        retry_after_ms: Some(12_000),
+    })));
+    let step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    put_result: Arc::clone(&put_err),
+                    ..f.backend(SourceCapabilities::full())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert!(matches!(
+        step,
+        SyncStep::Blocked { retry_at, .. } if retry_at >= 14_000
+    ));
+    let entries = project_entries(&outbox.db, &proj).unwrap();
+    assert!(matches!(entries[0].phase, Phase::Sending(_)));
+    assert_eq!(f.task.lock().unwrap().state, "todo");
+}
+
+#[test]
+fn outbox_recover_fails_closed_on_sending_entry_when_capability_lost() {
+    use crate::outbox::SyncStep;
+    use cadet_core::{BackendError, Capability, SourceCapabilities};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::new();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    let entry_id = outbox.enqueue(&proj, f.complete_edit.clone()).unwrap();
+    let put_err = Arc::new(Mutex::new(Some(BackendError::RateLimited {
+        reason: "too many requests".into(),
+        retry_after_ms: Some(12_000),
+    })));
+    let _ = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    put_result: Arc::clone(&put_err),
+                    ..f.backend(SourceCapabilities::full())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert!(matches!(
+        project_entries(&outbox.db, &proj).unwrap()[0].phase,
+        Phase::Sending(_)
+    ));
+
+    let recover_writes = Arc::new(AtomicUsize::new(0));
+    let rec_step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(20_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    write_calls: Arc::clone(&recover_writes),
+                    ..f.backend(SourceCapabilities {
+                        outbox: true,
+                        edit: true,
+                        change_state: false,
+                        ..SourceCapabilities::read_only()
+                    })
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(rec_step, SyncStep::Progress);
+    assert_eq!(recover_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(f.task.lock().unwrap().state, "todo");
+    let after_recover = project_entries(&outbox.db, &proj).unwrap();
+    assert_eq!(after_recover[0].id, entry_id);
+    assert!(matches!(
+        &after_recover[0].phase,
+        Phase::Problem(issue) if issue.kind == ProblemKind::Refusal
+            && issue.reason.contains(Capability::ChangeState.label())
+    ));
+}
+
+#[test]
+fn outbox_partial_cache_refresh_defers_without_advancing_sync_state() {
+    use crate::App;
+    use crate::outbox::SyncStep;
+    use cadet_core::{BackendError, ChangeSet, SourceCapabilities};
+    use cadet_store_sqlite::SqliteIndex;
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::new();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    let index_path = home.path().join("index.db");
+    let next_scan = Arc::new(Mutex::new(None));
+    let warm_app = App::new(
+        Box::new(OutboxStubBackend {
+            next_scan: Arc::clone(&next_scan),
+            ..f.backend(SourceCapabilities::full())
+        }),
+        SqliteIndex::open(&index_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    warm_app.reconcile(1_000).unwrap();
+    assert_eq!(warm_app.cached_list().unwrap().synced_ms, Some(1_000));
+
+    *next_scan.lock().unwrap() = Some(ChangeSet::Partial {
+        upserts: Vec::new(),
+        deletes: Vec::new(),
+        reason: Some("truncated page".into()),
+    });
+    outbox.enqueue(&proj, f.complete_edit.clone()).unwrap();
+    let partial_step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(3_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    next_scan: Arc::clone(&next_scan),
+                    ..f.backend(SourceCapabilities::full())
+                })
+            },
+            |backend| {
+                let app = App::new(
+                    Box::new(OutboxStubBackend {
+                        cfg: backend.cfg.clone(),
+                        caps: backend.caps,
+                        rechecks_claims: backend.rechecks_claims,
+                        task: Arc::clone(&backend.task),
+                        put_result: Arc::clone(&backend.put_result),
+                        next_scan: Arc::clone(&backend.next_scan),
+                        write_calls: Arc::clone(&backend.write_calls),
+                    }),
+                    SqliteIndex::open(&index_path).unwrap(),
+                    None,
+                    "p".into(),
+                );
+                app.refresh_outbox_cache(3_000).map_err(|err| match err {
+                    crate::AppError::Backend(b) => b,
+                    other => BackendError::Io(other.to_string()),
+                })
+            },
+            &|_| {},
+        )
+        .unwrap();
+    assert!(matches!(partial_step, SyncStep::RetryAt(_)));
+    assert_eq!(warm_app.cached_list().unwrap().synced_ms, Some(1_000));
+    let retained = project_entries(&outbox.db, &proj).unwrap();
+    assert_eq!(retained.len(), 1);
+    assert!(matches!(retained[0].phase, Phase::Refresh(None)));
+}

@@ -152,7 +152,9 @@ impl Outbox {
                         if project_failure(&error)
                             && !matches!(
                                 error,
-                                BackendError::ProjectBusy | BackendError::TokenRejected
+                                BackendError::ProjectBusy
+                                    | BackendError::TokenRejected
+                                    | BackendError::RateLimited { .. }
                             )
                         {
                             return self.failed_write(entry, now_ms, attempt, error, unsent_force);
@@ -204,7 +206,7 @@ impl Outbox {
                 return Ok(SyncStep::RetryAt(next));
             }
             Err(error) if project_failure(&error) => {
-                return self.defer_project(project, now_ms, project_reason(error));
+                return self.defer_project_for_error(project, now_ms, error);
             }
             Err(error) => Some(error),
         };
@@ -329,7 +331,7 @@ impl Outbox {
         sent: Option<Box<Attempt>>,
     ) -> Result<SyncStep, OutboxError> {
         if project_failure(&error) {
-            return self.defer_project(&entry.project, now_ms, project_reason(error));
+            return self.defer_project_for_error(&entry.project, now_ms, error);
         }
         self.clear_project_retry(&entry.project)?;
         if matches!(error, BackendError::RevisionMismatch) {
@@ -407,6 +409,23 @@ impl Outbox {
             None => SyncStep::RetryAt(retry_at),
         })
     }
+
+    fn defer_project_for_error(
+        &self,
+        project: &OutboxProject,
+        now_ms: i64,
+        error: BackendError,
+    ) -> Result<SyncStep, OutboxError> {
+        let min_delay_ms = match &error {
+            BackendError::RateLimited { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        };
+        let retry_at = self.retry_project_with_floor(project, now_ms, min_delay_ms)?;
+        Ok(match project_reason(error) {
+            Some(reason) => SyncStep::Blocked { reason, retry_at },
+            None => SyncStep::RetryAt(retry_at),
+        })
+    }
 }
 
 fn project_failure(error: &BackendError) -> bool {
@@ -417,6 +436,7 @@ fn project_failure(error: &BackendError) -> bool {
             | BackendError::WriteUncertain(_)
             | BackendError::ProjectBusy
             | BackendError::ProjectUnavailable(_)
+            | BackendError::RateLimited { .. }
             | BackendError::TokenRejected
             | BackendError::Io(_)
             | BackendError::Malformed { .. }
@@ -472,12 +492,28 @@ fn link_cycle(entry: &Entry, links: &[&Entry], creates: &BTreeMap<String, Entry>
     false
 }
 
+fn check_change_capabilities(
+    backend: &impl Backend,
+    change: &TaskChange,
+) -> Result<(), BackendError> {
+    let caps = backend.capabilities();
+    for required in change.required_capabilities() {
+        if !caps.supports(required) {
+            return Err(BackendError::Unsupported {
+                capability: required.label().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn prepare(
     entry: &Entry,
     backend: &impl Backend,
     now: Timestamp,
     force: bool,
 ) -> Result<Plan, BackendError> {
+    check_change_capabilities(backend, &entry.change)?;
     let config = writable_project(backend)?;
     let change = &entry.change;
     let current = read_task(backend, &change.task().uid)?;
@@ -660,6 +696,7 @@ fn recover(
     backend: &impl Backend,
     now: Timestamp,
 ) -> Result<Plan, BackendError> {
+    check_change_capabilities(backend, &entry.change)?;
     if let Some(force) = attempt.unsent_force
         && !attempt.sent.is_create()
     {

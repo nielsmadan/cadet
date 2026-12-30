@@ -5,7 +5,7 @@ use cadet_core::merge::{
     TaskField, apply_task_edit, merge_task, remaining_task_edit, select_task_fields,
 };
 use cadet_core::{
-    FieldValue, Priorities, Task, TaskKey, TaskUid, WriteOperation, canonical_due_date,
+    Capability, FieldValue, Priorities, Task, TaskKey, TaskUid, WriteOperation, canonical_due_date,
     validate_priority_name,
 };
 use cadet_remote_protocol::{TaskDto, normalize_base_url, validate_project_id};
@@ -19,11 +19,44 @@ pub use sync::SyncStep;
 
 impl App {
     pub fn supports_queued_writes(&self) -> bool {
-        self.backend.rechecks_claims()
+        let caps = self.backend.capabilities();
+        self.backend.rechecks_claims() && caps.supports(Capability::Outbox) && caps.any_write()
     }
 
     pub fn refresh_outbox_cache(&self, now_ms: i64) -> Result<(), AppError> {
-        self.reconcile_completely(now_ms)?;
+        let empty = std::collections::BTreeSet::new();
+        let report = self.reconcile_with_options(now_ms, false, false, false, &empty)?;
+        if report.incomplete_scan {
+            let detail = report
+                .partial_reason
+                .unwrap_or_else(|| "source returned a partial task listing".into());
+            return Err(cadet_core::BackendError::Unavailable(detail).into());
+        }
+        if report.held_from_list > 0 {
+            return Err(AppError::Incomplete(
+                "tasks with conflicting keys or identities are held back".into(),
+            ));
+        }
+        if matches!(
+            report.scan_rejected,
+            Some(crate::RejectReason::SuspectedIncompleteScan)
+        ) {
+            return Err(AppError::Incomplete(
+                crate::reconcile::format_mass_missing_message(
+                    &report.missing_tasks,
+                    &report.damaged_tasks,
+                    report.known_tasks,
+                    true,
+                ),
+            ));
+        }
+        *self
+            .incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (
+            report.unreadable_paths.clone(),
+            report.unmaterialised_paths.clone(),
+        );
         self.index.record_sync(&self.project, now_ms)?;
         Ok(())
     }
@@ -59,21 +92,81 @@ pub struct OutboxProject {
 }
 
 impl OutboxProject {
-    pub fn new(source: &str, address: &str, project: &str) -> Result<Self, OutboxError> {
-        validate_project_id(project).map_err(OutboxError::Change)?;
+    fn canonical_url(address: &str) -> Result<String, OutboxError> {
         let address = normalize_base_url(address).map_err(OutboxError::Change)?;
         let (scheme, address) = address.split_once("://").expect("normalized scheme");
         let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
         let port = if scheme == "https" { ":443" } else { ":80" };
-        let address = format!(
+        Ok(format!(
             "{scheme}://{}{path}",
             host.strip_suffix(port).unwrap_or(host)
-        );
+        ))
+    }
+
+    pub fn new(source: &str, address: &str, project: &str) -> Result<Self, OutboxError> {
+        validate_project_id(project).map_err(OutboxError::Change)?;
+        let address = Self::canonical_url(address)?;
         Ok(Self {
             source: source.into(),
             endpoint: blake3::hash(address.as_bytes()).to_hex().to_string(),
             project: project.into(),
         })
+    }
+
+    pub fn for_binding(
+        source: &str,
+        provider: &str,
+        endpoint: &str,
+        account_id: Option<&str>,
+        project: &str,
+    ) -> Result<Self, OutboxError> {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return Err(OutboxError::Change("missing source provider type".into()));
+        }
+        let account = match account_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(OutboxError::Change(
+                        "source account identity must not be blank".into(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if provider == "cadet" && account.is_none() {
+            return Self::new(source, endpoint, project);
+        }
+        validate_project_id(project).map_err(OutboxError::Change)?;
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() {
+            return Err(OutboxError::Change("missing source endpoint".into()));
+        }
+        let is_http = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        });
+        let canonical = if is_http {
+            Self::canonical_url(endpoint)?
+        } else {
+            trimmed.to_string()
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cadet-outbox-binding-v1\0");
+        for part in [provider, canonical.as_str(), account.unwrap_or("")] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        Ok(Self {
+            source: source.into(),
+            endpoint: format!("v1:{}", hasher.finalize().to_hex()),
+            project: project.into(),
+        })
+    }
+
+    pub fn is_legacy_endpoint(&self) -> bool {
+        !self.endpoint.starts_with("v1:")
     }
 
     pub fn source(&self) -> &str {
@@ -186,6 +279,42 @@ impl TaskChange {
             (Some(before), Some(after)) => merge_task(before, after, before).changed,
             _ => BTreeSet::new(),
         }
+    }
+
+    pub fn required_capabilities(&self) -> Vec<Capability> {
+        let mut caps = vec![Capability::Outbox];
+        match (self.before(), self.after()) {
+            (None, Some(after)) => {
+                caps.push(Capability::Create);
+                if after.parent.is_some() {
+                    caps.push(Capability::ChangeParent);
+                }
+                if !after.depends_on.is_empty() {
+                    caps.push(Capability::ChangeDependencies);
+                }
+            }
+            (Some(_), None) => caps.push(Capability::Delete),
+            (Some(_), Some(_)) => {
+                if self.options.operation != EditOperation::Edit {
+                    caps.push(Capability::Claim);
+                }
+                let fields = self.fields();
+                let mut needs_edit = false;
+                for field in fields {
+                    match field {
+                        TaskField::State => caps.push(Capability::ChangeState),
+                        TaskField::Parent => caps.push(Capability::ChangeParent),
+                        TaskField::Prerequisites => caps.push(Capability::ChangeDependencies),
+                        _ => needs_edit = true,
+                    }
+                }
+                if needs_edit || caps.len() == 1 {
+                    caps.push(Capability::Edit);
+                }
+            }
+            (None, None) => caps.push(Capability::Edit),
+        }
+        caps
     }
 
     fn restrict(&self, fields: &BTreeSet<TaskField>) -> Self {
@@ -333,6 +462,14 @@ pub struct ProjectedTask {
 }
 
 impl ProjectedTask {
+    pub fn cached(task: Task) -> Self {
+        Self {
+            task,
+            waiting: false,
+            temporary: false,
+        }
+    }
+
     pub fn key(&self) -> Option<&TaskKey> {
         (!self.temporary).then_some(&self.task.key)
     }

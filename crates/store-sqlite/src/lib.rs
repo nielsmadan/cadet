@@ -1,8 +1,8 @@
 pub mod schema;
 
 use cadet_core::{
-    Cursor, FieldValue, IndexEntry, IndexView, Priorities, Priority, ProjectConfig, Revision, Task,
-    TaskKey, TaskUid,
+    Cursor, FieldValue, IndexEntry, IndexView, Priorities, Priority, ProjectConfig, Revision,
+    SourceCapabilities, Task, TaskKey, TaskUid,
     fieldcodec::{decode_field, encode_field},
     priority_from_legacy_i64, priority_to_legacy_i64, resolve_stored_priority,
 };
@@ -26,6 +26,24 @@ const TASK_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
     ("updated", "TEXT"),
     ("renumbered_from", "TEXT"),
     ("possible_duplicate_of", "TEXT"),
+];
+
+const SOURCE_LISTING_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
+    ("server_version", "TEXT"),
+    ("provider", "TEXT NOT NULL DEFAULT 'cadet'"),
+    ("account_id", "TEXT"),
+    ("completeness", "TEXT NOT NULL DEFAULT 'complete'"),
+    ("partial_reason", "TEXT"),
+    ("checkpoint", "BLOB"),
+    ("capabilities", "TEXT NOT NULL DEFAULT ''"),
+];
+
+const SOURCE_PROJECT_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
+    ("storage", "TEXT"),
+    ("status", "TEXT NOT NULL DEFAULT 'listed'"),
+    ("provider_id", "TEXT"),
+    ("display_name", "TEXT"),
+    ("capabilities", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 const MISSING_UPDATED_INDEX: &str =
@@ -123,10 +141,67 @@ pub struct SqliteIndex {
     conn: Connection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedProjectStatus {
+    Listed,
+    Unlisted,
+    LostAccess,
+    Deleted,
+}
+
+impl SavedProjectStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Listed => "listed",
+            Self::Unlisted => "unlisted",
+            Self::LostAccess => "lost_access",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "listed" => Self::Listed,
+            "unlisted" => Self::Unlisted,
+            "lost_access" => Self::LostAccess,
+            "deleted" => Self::Deleted,
+            _ => Self::Unlisted,
+        }
+    }
+
+    pub fn is_listed(&self) -> bool {
+        *self == Self::Listed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedListingCompleteness {
+    Complete,
+    Partial { reason: Option<String> },
+}
+
+impl SavedListingCompleteness {
+    pub fn is_partial(&self) -> bool {
+        matches!(self, Self::Partial { .. })
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Complete => None,
+            Self::Partial { reason } => reason.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedListing {
     pub synced_ms: i64,
     pub server_version: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub completeness: SavedListingCompleteness,
+    pub checkpoint: Option<Vec<u8>>,
+    pub capabilities: SourceCapabilities,
     pub projects: Vec<SavedProject>,
 }
 
@@ -135,6 +210,33 @@ pub struct SavedProject {
     pub id: String,
     pub listed: bool,
     pub storage: Option<String>,
+    pub status: SavedProjectStatus,
+    pub provider_id: Option<String>,
+    pub display_name: Option<String>,
+    pub capabilities: SourceCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredProjectRecord {
+    pub id: String,
+    pub storage: Option<String>,
+    pub status: SavedProjectStatus,
+    pub provider_id: Option<String>,
+    pub display_name: Option<String>,
+    pub capabilities: SourceCapabilities,
+}
+
+pub struct DiscoveryRecord<'a> {
+    pub source: &'a str,
+    pub provider: &'a str,
+    pub url: &'a str,
+    pub account_id: Option<&'a str>,
+    pub server_version: Option<&'a str>,
+    pub capabilities: SourceCapabilities,
+    pub completeness: SavedListingCompleteness,
+    pub checkpoint: Option<&'a [u8]>,
+    pub projects: &'a [DiscoveredProjectRecord],
+    pub now_ms: i64,
 }
 
 fn priorities_from_toml(toml: &str) -> Priorities {
@@ -240,12 +342,16 @@ fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
     }
     let columns = table_columns(conn, "tasks")?;
     let listing_columns = table_columns(conn, "source_listings")?;
-    let source_project_columns = table_columns(conn, "source_projects")?;
+    let project_columns = table_columns(conn, "source_projects")?;
     Ok(TASK_COLUMN_MIGRATIONS
         .iter()
         .all(|(name, _)| columns.contains(*name))
-        && listing_columns.contains("server_version")
-        && source_project_columns.contains("storage"))
+        && SOURCE_LISTING_COLUMN_MIGRATIONS
+            .iter()
+            .all(|(name, _)| listing_columns.contains(*name))
+        && SOURCE_PROJECT_COLUMN_MIGRATIONS
+            .iter()
+            .all(|(name, _)| project_columns.contains(*name)))
 }
 
 fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
@@ -381,32 +487,23 @@ impl SqliteIndex {
             [],
             |row| row.get(0),
         )?;
-        let had_source_listings_table: bool = tx.query_row(
+        let had_source_listings: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_listings')",
             [],
             |row| row.get(0),
         )?;
-        let had_source_projects_table: bool = tx.query_row(
+        let had_source_projects: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_projects')",
             [],
             |row| row.get(0),
         )?;
         let existing_task_cols = table_columns(&tx, "tasks")?;
         let existing_listing_cols = table_columns(&tx, "source_listings")?;
-        let existing_source_project_cols = table_columns(&tx, "source_projects")?;
+        let existing_project_cols = table_columns(&tx, "source_projects")?;
         tx.execute_batch(schema::DDL)?;
         create_digest_invalidation_triggers(&tx)?;
         if !had_dependency_table || !had_priorities_table || !had_parents_table {
             tx.execute("DELETE FROM cursors", [])?;
-        }
-        if had_source_listings_table && !existing_listing_cols.contains("server_version") {
-            tx.execute(
-                "ALTER TABLE source_listings ADD COLUMN server_version TEXT",
-                [],
-            )?;
-        }
-        if had_source_projects_table && !existing_source_project_cols.contains("storage") {
-            tx.execute("ALTER TABLE source_projects ADD COLUMN storage TEXT", [])?;
         }
         if had_tasks_table {
             let mut migrated = false;
@@ -424,6 +521,60 @@ impl SqliteIndex {
                 tx.execute("DELETE FROM task_dependencies", [])?;
                 tx.execute("DELETE FROM task_parents", [])?;
                 tx.execute("DELETE FROM cursors", [])?;
+            }
+        }
+        if had_source_listings {
+            let mut migrated_listings = false;
+            for &(col, spec) in SOURCE_LISTING_COLUMN_MIGRATIONS {
+                if !existing_listing_cols.contains(col) {
+                    tx.execute(
+                        &format!("ALTER TABLE source_listings ADD COLUMN {col} {spec}"),
+                        [],
+                    )?;
+                    migrated_listings = true;
+                }
+            }
+            if migrated_listings && !existing_listing_cols.contains("capabilities") {
+                let full_token = SourceCapabilities::full().encode_token();
+                tx.execute(
+                    "UPDATE source_listings SET capabilities = ?1 WHERE capabilities = '' AND provider = 'cadet'",
+                    params![full_token],
+                )?;
+            }
+        }
+        if had_source_projects {
+            let mut migrated_projects = false;
+            for &(col, spec) in SOURCE_PROJECT_COLUMN_MIGRATIONS {
+                if !existing_project_cols.contains(col) {
+                    tx.execute(
+                        &format!("ALTER TABLE source_projects ADD COLUMN {col} {spec}"),
+                        [],
+                    )?;
+                    migrated_projects = true;
+                }
+            }
+            if migrated_projects {
+                if !existing_project_cols.contains("status") {
+                    tx.execute(
+                        "UPDATE source_projects SET status = CASE WHEN listed = 1 THEN 'listed' ELSE 'unlisted' END",
+                        [],
+                    )?;
+                }
+                if !existing_project_cols.contains("capabilities") {
+                    let full_token = SourceCapabilities::full().encode_token();
+                    tx.execute(
+                        "UPDATE source_projects
+                            SET capabilities = CASE
+                                WHEN EXISTS (
+                                    SELECT 1 FROM source_listings l
+                                     WHERE l.source = source_projects.source AND l.provider = 'cadet'
+                                ) THEN ?1
+                                ELSE ''
+                            END
+                          WHERE capabilities = ''",
+                        params![full_token],
+                    )?;
+                }
             }
         }
         tx.execute(MISSING_UPDATED_INDEX, [])?;
@@ -988,69 +1139,277 @@ impl SqliteIndex {
         projects: &[(&str, Option<&str>)],
         now_ms: i64,
     ) -> Result<(), IndexError> {
+        let discovered: Vec<DiscoveredProjectRecord> = projects
+            .iter()
+            .map(|(id, storage)| DiscoveredProjectRecord {
+                id: (*id).to_string(),
+                storage: storage.map(str::to_string),
+                status: SavedProjectStatus::Listed,
+                provider_id: Some((*id).to_string()),
+                display_name: None,
+                capabilities: SourceCapabilities::full(),
+            })
+            .collect();
+        self.record_discovery(DiscoveryRecord {
+            source,
+            provider: "cadet",
+            url,
+            account_id: None,
+            server_version,
+            capabilities: SourceCapabilities::full(),
+            completeness: SavedListingCompleteness::Complete,
+            checkpoint: None,
+            projects: &discovered,
+            now_ms,
+        })
+    }
+
+    pub fn record_discovery(&self, record: DiscoveryRecord<'_>) -> Result<(), IndexError> {
+        struct ExistingListing {
+            provider: String,
+            url: String,
+            account_id: Option<String>,
+            synced_ms: i64,
+            server_version: Option<String>,
+            checkpoint: Option<Vec<u8>>,
+        }
         let tx = begin_immediate(&self.conn)?;
-        let same_server: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM source_listings WHERE source = ?1 AND url = ?2)",
-            params![source, url],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            if same_server {
-                "UPDATE source_projects SET listed = 0 WHERE source = ?1"
-            } else {
-                "DELETE FROM source_projects WHERE source = ?1"
-            },
-            params![source],
-        )?;
-        if !same_server {
+        let existing: Option<ExistingListing> = tx
+            .query_row(
+                "SELECT provider, url, account_id, synced_ms, server_version, checkpoint FROM source_listings WHERE source = ?1",
+                params![record.source],
+                |r| {
+                    Ok(ExistingListing {
+                        provider: r.get(0)?,
+                        url: r.get(1)?,
+                        account_id: r.get(2)?,
+                        synced_ms: r.get(3)?,
+                        server_version: r.get(4)?,
+                        checkpoint: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let same_binding = existing.as_ref().is_some_and(|prev| {
+            prev.provider == record.provider
+                && prev.url == record.url
+                && prev.account_id.as_deref() == record.account_id
+        });
+        let is_complete = matches!(record.completeness, SavedListingCompleteness::Complete);
+        if !same_binding {
+            tx.execute(
+                "DELETE FROM source_projects WHERE source = ?1",
+                params![record.source],
+            )?;
             tx.execute(
                 "DELETE FROM syncs WHERE substr(project, 1, length(?1)) = ?1",
-                params![format!("{source}/")],
+                params![format!("{}/", record.source)],
             )?;
-        }
-        for (project, storage) in projects {
+        } else if is_complete {
             tx.execute(
-                "INSERT OR REPLACE INTO source_projects (source, project, listed, storage) VALUES (?1, ?2, 1, ?3)",
-                params![source, project, storage],
+                "UPDATE source_projects SET listed = 0, status = 'unlisted' WHERE source = ?1 AND status = 'listed'",
+                params![record.source],
             )?;
         }
+        for project in record.projects {
+            let caps = project.capabilities.encode_token();
+            let authoritative_metadata = is_complete && project.status.is_listed();
+            let sql = if authoritative_metadata {
+                "INSERT INTO source_projects
+                 (source, project, listed, storage, status, provider_id, display_name, capabilities)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(source, project) DO UPDATE SET
+                   listed = excluded.listed,
+                   storage = excluded.storage,
+                   status = excluded.status,
+                   provider_id = excluded.provider_id,
+                   display_name = excluded.display_name,
+                   capabilities = excluded.capabilities"
+            } else {
+                "INSERT INTO source_projects
+                 (source, project, listed, storage, status, provider_id, display_name, capabilities)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(source, project) DO UPDATE SET
+                   listed = excluded.listed,
+                   storage = COALESCE(excluded.storage, source_projects.storage),
+                   status = excluded.status,
+                   provider_id = COALESCE(excluded.provider_id, source_projects.provider_id),
+                   display_name = COALESCE(excluded.display_name, source_projects.display_name),
+                   capabilities = excluded.capabilities"
+            };
+            tx.execute(
+                sql,
+                params![
+                    record.source,
+                    project.id,
+                    i64::from(project.status.is_listed()),
+                    project.storage,
+                    project.status.as_str(),
+                    project.provider_id,
+                    project.display_name,
+                    caps,
+                ],
+            )?;
+        }
+        let (synced_ms, server_version, checkpoint) = if is_complete {
+            (
+                record.now_ms,
+                record.server_version.map(str::to_string),
+                record.checkpoint.map(Vec::from),
+            )
+        } else if same_binding {
+            let prev = existing.expect("same_binding implies existing");
+            (
+                prev.synced_ms,
+                record
+                    .server_version
+                    .map(str::to_string)
+                    .or(prev.server_version),
+                prev.checkpoint,
+            )
+        } else {
+            (
+                record.now_ms,
+                record.server_version.map(str::to_string),
+                None,
+            )
+        };
+        let (completeness_str, partial_reason) = match &record.completeness {
+            SavedListingCompleteness::Complete => ("complete", None),
+            SavedListingCompleteness::Partial { reason } => ("partial", reason.as_deref()),
+        };
+        let caps_token = record.capabilities.encode_token();
         tx.execute(
-            "INSERT OR REPLACE INTO source_listings (source, url, synced_ms, server_version) VALUES (?1, ?2, ?3, ?4)",
-            params![source, url, now_ms, server_version],
+            "INSERT INTO source_listings
+             (source, url, synced_ms, server_version, provider, account_id, completeness, partial_reason, checkpoint, capabilities)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(source) DO UPDATE SET
+               url = excluded.url,
+               synced_ms = excluded.synced_ms,
+               server_version = excluded.server_version,
+               provider = excluded.provider,
+               account_id = excluded.account_id,
+               completeness = excluded.completeness,
+               partial_reason = excluded.partial_reason,
+               checkpoint = excluded.checkpoint,
+               capabilities = excluded.capabilities",
+            params![
+                record.source,
+                record.url,
+                synced_ms,
+                server_version,
+                record.provider,
+                record.account_id,
+                completeness_str,
+                partial_reason,
+                checkpoint,
+                caps_token,
+            ],
         )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn listing(&self, source: &str, url: &str) -> Result<Option<SavedListing>, IndexError> {
-        let Some((synced_ms, server_version)) = self
-            .conn
-            .query_row(
-                "SELECT synced_ms, server_version FROM source_listings WHERE source = ?1 AND url = ?2",
-                params![source, url],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let mut st = self.conn.prepare(
-            "SELECT project, listed, storage FROM source_projects WHERE source = ?1 ORDER BY project",
-        )?;
-        let projects = st
-            .query_map(params![source], |r| {
-                Ok(SavedProject {
-                    id: r.get(0)?,
-                    listed: r.get(1)?,
-                    storage: r.get(2)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(Some(SavedListing {
-            synced_ms,
-            server_version,
-            projects,
-        }))
+        self.listing_for_binding(source, "cadet", url, None)
+    }
+
+    pub fn listing_for_binding(
+        &self,
+        source: &str,
+        provider: &str,
+        url: &str,
+        expected_account: Option<&str>,
+    ) -> Result<Option<SavedListing>, IndexError> {
+        self.read_together(|| {
+            let Some((
+                synced_ms,
+                server_version,
+                stored_provider,
+                account_id,
+                completeness_raw,
+                partial_reason,
+                checkpoint,
+                caps_raw,
+            )) = self
+                .conn
+                .query_row(
+                    "SELECT synced_ms, server_version, provider, account_id, completeness, partial_reason, checkpoint, capabilities
+                       FROM source_listings
+                      WHERE source = ?1 AND provider = ?2 AND url = ?3",
+                    params![source, provider, url],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<Vec<u8>>>(6)?,
+                            r.get::<_, String>(7)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            if account_id.as_deref() != expected_account {
+                return Ok(None);
+            }
+            let completeness = match completeness_raw.as_str() {
+                "complete" => SavedListingCompleteness::Complete,
+                "partial" => SavedListingCompleteness::Partial {
+                    reason: partial_reason,
+                },
+                _ => SavedListingCompleteness::Partial {
+                    reason: Some("unrecognized listing state".into()),
+                },
+            };
+            let capabilities = SourceCapabilities::decode_token(&caps_raw)
+                .unwrap_or_else(SourceCapabilities::read_only);
+            let mut st = self.conn.prepare(
+                "SELECT project, listed, storage, status, provider_id, display_name, capabilities
+                   FROM source_projects
+                  WHERE source = ?1
+                  ORDER BY project",
+            )?;
+            let projects = st
+                .query_map(params![source], |r| {
+                    let id: String = r.get(0)?;
+                    let listed: bool = r.get(1)?;
+                    let storage: Option<String> = r.get(2)?;
+                    let status_raw: String = r.get(3)?;
+                    let provider_id: Option<String> = r.get(4)?;
+                    let display_name: Option<String> = r.get(5)?;
+                    let project_caps_raw: String = r.get(6)?;
+                    let status = SavedProjectStatus::parse(&status_raw);
+                    let project_caps = SourceCapabilities::decode_token(&project_caps_raw)
+                        .unwrap_or_else(SourceCapabilities::read_only)
+                        .intersect(&capabilities);
+                    Ok(SavedProject {
+                        id,
+                        listed: listed && status.is_listed(),
+                        storage,
+                        status,
+                        provider_id,
+                        display_name,
+                        capabilities: project_caps,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(Some(SavedListing {
+                synced_ms,
+                server_version,
+                provider: stored_provider,
+                account_id,
+                completeness,
+                checkpoint,
+                capabilities,
+                projects,
+            }))
+        })
     }
 
     pub fn source_project_storage(
@@ -1059,20 +1418,34 @@ impl SqliteIndex {
         url: &str,
         project: &str,
     ) -> Result<Option<String>, IndexError> {
-        let Some(storage): Option<Option<String>> = self
+        self.source_project_storage_for_binding(source, "cadet", url, None, project)
+    }
+
+    pub fn source_project_storage_for_binding(
+        &self,
+        source: &str,
+        provider: &str,
+        url: &str,
+        expected_account: Option<&str>,
+        project: &str,
+    ) -> Result<Option<String>, IndexError> {
+        let Some((account_id, storage)): Option<(Option<String>, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT sp.storage
+                "SELECT sl.account_id, sp.storage
                  FROM source_projects sp
                  JOIN source_listings sl ON sl.source = sp.source
-                 WHERE sp.source = ?1 AND sl.url = ?2 AND sp.project = ?3",
-                params![source, url, project],
-                |r| r.get(0),
+                 WHERE sp.source = ?1 AND sl.provider = ?2 AND sl.url = ?3 AND sp.project = ?4",
+                params![source, provider, url, project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
         else {
             return Ok(None);
         };
+        if account_id.as_deref() != expected_account {
+            return Ok(None);
+        }
         Ok(storage)
     }
 
@@ -1082,7 +1455,8 @@ impl SqliteIndex {
         storage: Option<&str>,
     ) -> Result<(), IndexError> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO remote_project_meta (project, storage) VALUES (?1, ?2)",
+            "INSERT INTO remote_project_meta (project, storage) VALUES (?1, ?2)
+             ON CONFLICT(project) DO UPDATE SET storage = excluded.storage",
             params![project, storage],
         )?;
         Ok(())
@@ -1101,6 +1475,88 @@ impl SqliteIndex {
             return Ok(None);
         };
         Ok(storage)
+    }
+
+    pub fn resolve_source_task_keys(
+        &self,
+        source_binding: &str,
+        project: &str,
+        items: &[(String, TaskUid)],
+    ) -> Result<BTreeMap<String, u32>, IndexError> {
+        let tx = begin_immediate(&self.conn)?;
+        let mut existing = BTreeMap::new();
+        {
+            let mut st = tx.prepare(
+                "SELECT provider_id, key_num FROM source_task_keys
+                  WHERE source_binding = ?1 AND project = ?2",
+            )?;
+            let rows = st.query_map(params![source_binding, project], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (provider_id, key_num) = row?;
+                let num = u32::try_from(key_num)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        IndexError::Malformed(format!("invalid source task key number {key_num}"))
+                    })?;
+                existing.insert(provider_id, num);
+            }
+        }
+        let mut next_num = existing.values().copied().max().unwrap_or(0);
+        let mut unseen: Vec<(&String, &TaskUid)> = items
+            .iter()
+            .filter(|(provider_id, _)| !existing.contains_key(provider_id))
+            .map(|(provider_id, uid)| (provider_id, uid))
+            .collect();
+        unseen.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+        unseen.dedup_by(|a, b| a.0 == b.0);
+        for (provider_id, uid) in unseen {
+            next_num = next_num
+                .checked_add(1)
+                .ok_or_else(|| IndexError::Malformed("source task key space exhausted".into()))?;
+            tx.execute(
+                "INSERT INTO source_task_keys (source_binding, project, provider_id, uid, key_num)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    source_binding,
+                    project,
+                    provider_id,
+                    uid.as_str(),
+                    next_num as i64
+                ],
+            )?;
+            existing.insert(provider_id.clone(), next_num);
+        }
+        let mut assigned = BTreeMap::new();
+        for (provider_id, _) in items {
+            if let Some(&num) = existing.get(provider_id) {
+                assigned.insert(provider_id.clone(), num);
+            }
+        }
+        tx.commit()?;
+        Ok(assigned)
+    }
+
+    pub fn forget_source_task_keys(&self, source_binding: &str) -> Result<(), IndexError> {
+        self.conn.execute(
+            "DELETE FROM source_task_keys WHERE source_binding = ?1",
+            params![source_binding],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_source_project_task_keys(
+        &self,
+        source_binding: &str,
+        project: &str,
+    ) -> Result<(), IndexError> {
+        self.conn.execute(
+            "DELETE FROM source_task_keys WHERE source_binding = ?1 AND project = ?2",
+            params![source_binding, project],
+        )?;
+        Ok(())
     }
 
     // Every id with rows here under `<source>/`, also those from an address it had before.
@@ -3668,6 +4124,14 @@ mod tests {
             id: id.into(),
             listed,
             storage: None,
+            status: if listed {
+                SavedProjectStatus::Listed
+            } else {
+                SavedProjectStatus::Unlisted
+            },
+            provider_id: Some(id.into()),
+            display_name: None,
+            capabilities: SourceCapabilities::full(),
         };
         assert_eq!(index.listing("studio", "http://a").unwrap(), None);
 
@@ -3685,6 +4149,11 @@ mod tests {
             Some(SavedListing {
                 synced_ms: 2,
                 server_version: None,
+                provider: "cadet".into(),
+                account_id: None,
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                capabilities: SourceCapabilities::full(),
                 projects: vec![saved("fleet", true), saved("notes", false)],
             })
         );
@@ -3741,10 +4210,19 @@ mod tests {
             Some(SavedListing {
                 synced_ms: 10,
                 server_version: None,
+                provider: "cadet".into(),
+                account_id: None,
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                capabilities: SourceCapabilities::full(),
                 projects: vec![SavedProject {
                     id: "work".into(),
                     listed: true,
                     storage: None,
+                    status: SavedProjectStatus::Listed,
+                    provider_id: None,
+                    display_name: None,
+                    capabilities: SourceCapabilities::full(),
                 }],
             })
         );
@@ -3772,16 +4250,29 @@ mod tests {
             Some(SavedListing {
                 synced_ms: 30,
                 server_version: Some("0.1.0+abc1234".into()),
+                provider: "cadet".into(),
+                account_id: None,
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                capabilities: SourceCapabilities::full(),
                 projects: vec![
                     SavedProject {
                         id: "base".into(),
                         listed: true,
                         storage: Some("sqlite".into()),
+                        status: SavedProjectStatus::Listed,
+                        provider_id: Some("base".into()),
+                        display_name: None,
+                        capabilities: SourceCapabilities::full(),
                     },
                     SavedProject {
                         id: "work".into(),
                         listed: false,
                         storage: Some("markdown".into()),
+                        status: SavedProjectStatus::Unlisted,
+                        provider_id: Some("work".into()),
+                        display_name: None,
+                        capabilities: SourceCapabilities::full(),
                     },
                 ],
             })
@@ -3795,10 +4286,19 @@ mod tests {
             Some(SavedListing {
                 synced_ms: 40,
                 server_version: None,
+                provider: "cadet".into(),
+                account_id: None,
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                capabilities: SourceCapabilities::full(),
                 projects: vec![SavedProject {
                     id: "solo".into(),
                     listed: true,
                     storage: None,
+                    status: SavedProjectStatus::Listed,
+                    provider_id: Some("solo".into()),
+                    display_name: None,
+                    capabilities: SourceCapabilities::full(),
                 }],
             })
         );
@@ -4194,6 +4694,804 @@ default = "p1"
                 .unwrap(),
             1,
             "the failed attempt must not drop the index that was there before"
+        );
+    }
+
+    #[test]
+    fn migration_backfills_legacy_cadet_capabilities_and_fails_closed_on_corrupt_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE source_listings (
+                     source TEXT PRIMARY KEY,
+                     url TEXT NOT NULL,
+                     synced_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE source_projects (
+                     source TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     listed INTEGER NOT NULL,
+                     PRIMARY KEY (source, project)
+                 );
+                 INSERT INTO source_listings (source, url, synced_ms)
+                     VALUES ('studio', 'https://studio.example', 1234);
+                 INSERT INTO source_projects (source, project, listed)
+                     VALUES ('studio', 'work', 1);",
+            )
+            .unwrap();
+        }
+
+        let index = SqliteIndex::open(&db_path).unwrap();
+        let saved = index
+            .listing_for_binding("studio", "cadet", "https://studio.example", None)
+            .unwrap()
+            .expect("legacy cadet listing migrated");
+        assert_eq!(saved.capabilities, SourceCapabilities::full());
+        assert_eq!(saved.projects.len(), 1);
+        assert_eq!(saved.projects[0].status, SavedProjectStatus::Listed);
+        assert_eq!(saved.projects[0].capabilities, SourceCapabilities::full());
+        drop(index);
+
+        for corrupt in ["", "bogus", "create,unknown_bit", "create,create"] {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE source_listings SET capabilities = ?1 WHERE source = 'studio'",
+                params![corrupt],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE source_projects SET capabilities = ?1 WHERE source = 'studio'",
+                params![corrupt],
+            )
+            .unwrap();
+            drop(conn);
+
+            let reopened = SqliteIndex::open(&db_path).unwrap();
+            let saved = reopened
+                .listing_for_binding("studio", "cadet", "https://studio.example", None)
+                .unwrap()
+                .expect("listing readable");
+            assert_eq!(
+                saved.capabilities,
+                SourceCapabilities::read_only(),
+                "corrupt listing token `{corrupt}` must fail closed"
+            );
+            assert_eq!(
+                saved.projects[0].capabilities,
+                SourceCapabilities::read_only(),
+                "corrupt project token `{corrupt}` must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_discovery_preserves_cached_projects_checkpoint_and_distinct_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+
+        let initial = [
+            DiscoveredProjectRecord {
+                id: "alpha".into(),
+                storage: None,
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("p-alpha".into()),
+                display_name: Some("Alpha".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+            DiscoveredProjectRecord {
+                id: "beta".into(),
+                storage: None,
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("p-beta".into()),
+                display_name: Some("Beta".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+            DiscoveredProjectRecord {
+                id: "gamma".into(),
+                storage: None,
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("p-gamma".into()),
+                display_name: Some("Gamma".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+        ];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "ext",
+                provider: "fixture",
+                url: "http://127.0.0.1:9000",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-1"),
+                projects: &initial,
+                now_ms: 100,
+            })
+            .unwrap();
+
+        let partial = [DiscoveredProjectRecord {
+            id: "alpha".into(),
+            storage: None,
+            status: SavedProjectStatus::Listed,
+            provider_id: Some("p-alpha".into()),
+            display_name: Some("Alpha".into()),
+            capabilities: SourceCapabilities::read_only(),
+        }];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "ext",
+                provider: "fixture",
+                url: "http://127.0.0.1:9000",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Partial {
+                    reason: Some("page 2 truncated".into()),
+                },
+                checkpoint: Some(b"cp-2"),
+                projects: &partial,
+                now_ms: 200,
+            })
+            .unwrap();
+
+        let saved = index
+            .listing_for_binding("ext", "fixture", "http://127.0.0.1:9000", Some("acct-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.server_version, None);
+        assert_eq!(saved.checkpoint.as_deref(), Some(b"cp-1".as_slice()));
+        assert_eq!(
+            saved.completeness,
+            SavedListingCompleteness::Partial {
+                reason: Some("page 2 truncated".into()),
+            }
+        );
+        assert_eq!(saved.projects.len(), 3);
+        assert!(
+            saved
+                .projects
+                .iter()
+                .all(|p| p.listed && p.storage.is_none())
+        );
+
+        let next = [
+            DiscoveredProjectRecord {
+                id: "alpha".into(),
+                storage: None,
+                status: SavedProjectStatus::LostAccess,
+                provider_id: Some("p-alpha".into()),
+                display_name: Some("Alpha".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+            DiscoveredProjectRecord {
+                id: "beta".into(),
+                storage: None,
+                status: SavedProjectStatus::Deleted,
+                provider_id: Some("p-beta".into()),
+                display_name: Some("Beta".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+        ];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "ext",
+                provider: "fixture",
+                url: "http://127.0.0.1:9000",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-3"),
+                projects: &next,
+                now_ms: 300,
+            })
+            .unwrap();
+
+        let saved = index
+            .listing_for_binding("ext", "fixture", "http://127.0.0.1:9000", Some("acct-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.checkpoint.as_deref(), Some(b"cp-3".as_slice()));
+        let statuses: BTreeMap<_, _> = saved
+            .projects
+            .iter()
+            .map(|p| (p.id.as_str(), p.status))
+            .collect();
+        assert_eq!(statuses.get("alpha"), Some(&SavedProjectStatus::LostAccess));
+        assert_eq!(statuses.get("beta"), Some(&SavedProjectStatus::Deleted));
+        assert_eq!(statuses.get("gamma"), Some(&SavedProjectStatus::Unlisted));
+    }
+
+    #[test]
+    fn source_task_keys_are_stable_and_isolated_by_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let u1 = TaskUid::derived(&["b1", "alpha", "item-1"]);
+        let u2 = TaskUid::derived(&["b1", "alpha", "item-2"]);
+        let u3 = TaskUid::derived(&["b2", "alpha", "item-1"]);
+
+        let first = index
+            .resolve_source_task_keys(
+                "b1",
+                "alpha",
+                &[("item-1".into(), u1.clone()), ("item-2".into(), u2.clone())],
+            )
+            .unwrap();
+        assert_eq!(first.get("item-1"), Some(&1));
+        assert_eq!(first.get("item-2"), Some(&2));
+
+        let second = index
+            .resolve_source_task_keys("b1", "alpha", &[("item-2".into(), u2.clone())])
+            .unwrap();
+        assert_eq!(second.get("item-2"), Some(&2));
+
+        let other_binding = index
+            .resolve_source_task_keys("b2", "alpha", &[("item-1".into(), u3.clone())])
+            .unwrap();
+        assert_eq!(other_binding.get("item-1"), Some(&1));
+
+        for bad_num in [0_i64, -1_i64, i64::from(u32::MAX) + 1] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_index = SqliteIndex::open(&bad_dir.path().join("index.db")).unwrap();
+            bad_index
+                .conn
+                .execute(
+                    "INSERT INTO source_task_keys (source_binding, project, provider_id, uid, key_num)
+                     VALUES ('b1', 'alpha', 'corrupt', ?1, ?2)",
+                    params![u1.as_str(), bad_num],
+                )
+                .unwrap();
+            let err = bad_index
+                .resolve_source_task_keys("b1", "alpha", &[("item-2".into(), u2.clone())])
+                .unwrap_err();
+            assert!(matches!(err, IndexError::Malformed(_)), "{bad_num}: {err}");
+        }
+    }
+
+    #[test]
+    fn migration_handles_storage_only_and_adapter_only_source_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let storage_only_path = dir.path().join("storage-only.db");
+        {
+            let conn = Connection::open(&storage_only_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE source_listings (
+                     source TEXT PRIMARY KEY,
+                     url TEXT NOT NULL,
+                     synced_ms INTEGER NOT NULL,
+                     server_version TEXT
+                 );
+                 CREATE TABLE source_projects (
+                     source TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     listed INTEGER NOT NULL,
+                     storage TEXT,
+                     PRIMARY KEY (source, project)
+                 );
+                 INSERT INTO source_listings (source, url, synced_ms, server_version)
+                     VALUES ('studio', 'http://a', 11, '0.2.0+abc');
+                 INSERT INTO source_projects (source, project, listed, storage)
+                     VALUES ('studio', 'work', 1, 'markdown'),
+                            ('studio', 'old', 0, 'sqlite');",
+            )
+            .unwrap();
+        }
+        let storage_only = SqliteIndex::open(&storage_only_path).unwrap();
+        let saved = storage_only
+            .listing("studio", "http://a")
+            .unwrap()
+            .expect("storage-only schema migrated");
+        assert_eq!(saved.server_version.as_deref(), Some("0.2.0+abc"));
+        assert_eq!(saved.provider, "cadet");
+        assert_eq!(saved.capabilities, SourceCapabilities::full());
+        assert_eq!(saved.projects.len(), 2);
+        assert_eq!(saved.projects[0].id, "old");
+        assert_eq!(saved.projects[0].status, SavedProjectStatus::Unlisted);
+        assert_eq!(saved.projects[0].storage.as_deref(), Some("sqlite"));
+        assert_eq!(saved.projects[0].capabilities, SourceCapabilities::full());
+        assert_eq!(saved.projects[1].id, "work");
+        assert_eq!(saved.projects[1].status, SavedProjectStatus::Listed);
+        assert_eq!(saved.projects[1].storage.as_deref(), Some("markdown"));
+        assert_eq!(saved.projects[1].capabilities, SourceCapabilities::full());
+
+        let adapter_only_path = dir.path().join("adapter-only.db");
+        {
+            let conn = Connection::open(&adapter_only_path).unwrap();
+            let ro_token = SourceCapabilities::read_only().encode_token();
+            conn.execute_batch(
+                "CREATE TABLE source_listings (
+                     source TEXT PRIMARY KEY,
+                     url TEXT NOT NULL,
+                     synced_ms INTEGER NOT NULL,
+                     provider TEXT NOT NULL DEFAULT 'cadet',
+                     account_id TEXT,
+                     completeness TEXT NOT NULL DEFAULT 'complete',
+                     partial_reason TEXT,
+                     checkpoint BLOB,
+                     capabilities TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE source_projects (
+                     source TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     listed INTEGER NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'listed',
+                     provider_id TEXT,
+                     display_name TEXT,
+                     capabilities TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (source, project)
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_listings (source, url, synced_ms, provider, account_id, completeness, checkpoint, capabilities)
+                 VALUES ('ext', 'http://ext', 22, 'fixture', 'acct-a', 'complete', X'7631', ?1)",
+                params![ro_token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_projects (source, project, listed, status, provider_id, display_name, capabilities)
+                 VALUES ('ext', 'backlog', 1, 'listed', 'p-1', 'Backlog', ?1)",
+                params![ro_token],
+            )
+            .unwrap();
+        }
+        let adapter_only = SqliteIndex::open(&adapter_only_path).unwrap();
+        let saved = adapter_only
+            .listing_for_binding("ext", "fixture", "http://ext", Some("acct-a"))
+            .unwrap()
+            .expect("adapter-only schema migrated");
+        assert_eq!(saved.server_version, None);
+        assert_eq!(saved.capabilities, SourceCapabilities::read_only());
+        assert_eq!(saved.checkpoint.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(saved.projects.len(), 1);
+        assert_eq!(saved.projects[0].storage, None);
+        assert_eq!(
+            saved.projects[0].capabilities,
+            SourceCapabilities::read_only()
+        );
+    }
+
+    #[test]
+    fn discovery_preserves_storage_and_version_across_partial_refresh_and_updates_on_change() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let initial = [
+            DiscoveredProjectRecord {
+                id: "work".into(),
+                storage: Some("markdown".into()),
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("work".into()),
+                display_name: Some("Work".into()),
+                capabilities: SourceCapabilities::full(),
+            },
+            DiscoveredProjectRecord {
+                id: "base".into(),
+                storage: Some("sqlite".into()),
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("base".into()),
+                display_name: Some("Base".into()),
+                capabilities: SourceCapabilities::full(),
+            },
+        ];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "http://a",
+                account_id: Some("acct-1"),
+                server_version: Some("0.1.0+1111111"),
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-1"),
+                projects: &initial,
+                now_ms: 100,
+            })
+            .unwrap();
+
+        let partial = [DiscoveredProjectRecord {
+            id: "work".into(),
+            storage: None,
+            status: SavedProjectStatus::Listed,
+            provider_id: None,
+            display_name: None,
+            capabilities: SourceCapabilities::full(),
+        }];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "http://a",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Partial {
+                    reason: Some("truncated".into()),
+                },
+                checkpoint: Some(b"cp-2"),
+                projects: &partial,
+                now_ms: 200,
+            })
+            .unwrap();
+
+        let after_partial = index
+            .listing_for_binding("studio", "cadet", "http://a", Some("acct-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_partial.synced_ms, 100);
+        assert_eq!(
+            after_partial.checkpoint.as_deref(),
+            Some(b"cp-1".as_slice())
+        );
+        assert_eq!(
+            after_partial.server_version.as_deref(),
+            Some("0.1.0+1111111")
+        );
+        assert_eq!(after_partial.projects.len(), 2);
+        assert_eq!(after_partial.projects[0].id, "base");
+        assert_eq!(after_partial.projects[0].storage.as_deref(), Some("sqlite"));
+        assert_eq!(after_partial.projects[0].status, SavedProjectStatus::Listed);
+        assert_eq!(after_partial.projects[1].id, "work");
+        assert_eq!(
+            after_partial.projects[1].storage.as_deref(),
+            Some("markdown")
+        );
+        assert_eq!(
+            after_partial.projects[1].display_name.as_deref(),
+            Some("Work")
+        );
+
+        let changed = [
+            DiscoveredProjectRecord {
+                id: "work".into(),
+                storage: Some("sqlite".into()),
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("work".into()),
+                display_name: Some("Work".into()),
+                capabilities: SourceCapabilities::full(),
+            },
+            DiscoveredProjectRecord {
+                id: "base".into(),
+                storage: None,
+                status: SavedProjectStatus::LostAccess,
+                provider_id: Some("base".into()),
+                display_name: Some("Base".into()),
+                capabilities: SourceCapabilities::read_only(),
+            },
+        ];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "http://a",
+                account_id: Some("acct-1"),
+                server_version: Some("0.2.0+2222222"),
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-3"),
+                projects: &changed,
+                now_ms: 300,
+            })
+            .unwrap();
+        let after_change = index
+            .listing_for_binding("studio", "cadet", "http://a", Some("acct-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_change.server_version.as_deref(),
+            Some("0.2.0+2222222")
+        );
+        assert_eq!(after_change.checkpoint.as_deref(), Some(b"cp-3".as_slice()));
+        assert_eq!(after_change.projects[0].id, "base");
+        assert_eq!(
+            after_change.projects[0].status,
+            SavedProjectStatus::LostAccess
+        );
+        assert_eq!(after_change.projects[0].storage.as_deref(), Some("sqlite"));
+        assert_eq!(after_change.projects[1].id, "work");
+        assert_eq!(after_change.projects[1].storage.as_deref(), Some("sqlite"));
+
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "studio",
+                    "cadet",
+                    "http://a",
+                    Some("acct-1"),
+                    "work"
+                )
+                .unwrap()
+                .as_deref(),
+            Some("sqlite")
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "studio",
+                    "cadet",
+                    "http://a",
+                    Some("acct-2"),
+                    "work"
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "studio",
+                    "fixture",
+                    "http://a",
+                    Some("acct-1"),
+                    "work"
+                )
+                .unwrap(),
+            None
+        );
+
+        let cleared = [DiscoveredProjectRecord {
+            id: "work".into(),
+            storage: None,
+            status: SavedProjectStatus::Listed,
+            provider_id: Some("work".into()),
+            display_name: None,
+            capabilities: SourceCapabilities::full(),
+        }];
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "http://a",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-4"),
+                projects: &cleared,
+                now_ms: 400,
+            })
+            .unwrap();
+        let after_clear = index
+            .listing_for_binding("studio", "cadet", "http://a", Some("acct-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear.server_version, None);
+        assert_eq!(after_clear.projects[1].id, "work");
+        assert_eq!(after_clear.projects[1].storage, None);
+
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "http://a",
+                account_id: Some("acct-2"),
+                server_version: None,
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                projects: &[],
+                now_ms: 500,
+            })
+            .unwrap();
+        assert_eq!(
+            index
+                .listing_for_binding("studio", "cadet", "http://a", Some("acct-1"))
+                .unwrap(),
+            None
+        );
+        let rebound = index
+            .listing_for_binding("studio", "cadet", "http://a", Some("acct-2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound.server_version, None);
+        assert!(rebound.projects.is_empty());
+        assert_eq!(
+            index
+                .listing_for_binding("studio", "cadet", "http://a", None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(index.listing("studio", "http://a").unwrap(), None);
+        assert_eq!(
+            index
+                .source_project_storage_for_binding("studio", "cadet", "http://a", None, "work")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn readonly_open_rejects_pre_migration_source_columns_until_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        drop(SqliteIndex::open(&db_path).unwrap());
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE source_projects;
+             DROP TABLE source_listings;
+             CREATE TABLE source_listings (
+                 source TEXT PRIMARY KEY,
+                 url TEXT NOT NULL,
+                 synced_ms INTEGER NOT NULL
+             );
+             CREATE TABLE source_projects (
+                 source TEXT NOT NULL,
+                 project TEXT NOT NULL,
+                 listed INTEGER NOT NULL,
+                 PRIMARY KEY (source, project)
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(
+            SqliteIndex::open_read_only_if_current(&db_path)
+                .unwrap()
+                .is_none()
+        );
+
+        let migrated = SqliteIndex::open(&db_path).unwrap();
+        migrated
+            .record_discovery(DiscoveryRecord {
+                source: "ext",
+                provider: "fixture",
+                url: "https://example.test",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-1"),
+                projects: &[DiscoveredProjectRecord {
+                    id: "alpha".into(),
+                    storage: Some("sqlite".into()),
+                    status: SavedProjectStatus::Listed,
+                    provider_id: Some("p-alpha".into()),
+                    display_name: Some("Alpha".into()),
+                    capabilities: SourceCapabilities::read_only(),
+                }],
+                now_ms: 100,
+            })
+            .unwrap();
+        drop(migrated);
+
+        let ro = SqliteIndex::open_read_only_if_current(&db_path)
+            .unwrap()
+            .expect("migrated index should open read-only");
+        let saved = ro
+            .listing_for_binding("ext", "fixture", "https://example.test", Some("acct-1"))
+            .unwrap()
+            .expect("migrated listing should be readable");
+        assert_eq!(saved.projects.len(), 1);
+        assert_eq!(saved.projects[0].id, "alpha");
+    }
+
+    #[test]
+    fn binding_reads_require_exact_account_match() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "ext",
+                provider: "fixture",
+                url: "https://example.test",
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-1"),
+                projects: &[DiscoveredProjectRecord {
+                    id: "alpha".into(),
+                    storage: Some("sqlite".into()),
+                    status: SavedProjectStatus::Listed,
+                    provider_id: Some("p-alpha".into()),
+                    display_name: Some("Alpha".into()),
+                    capabilities: SourceCapabilities::read_only(),
+                }],
+                now_ms: 100,
+            })
+            .unwrap();
+        assert!(
+            index
+                .listing_for_binding("ext", "fixture", "https://example.test", Some("acct-1"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            index
+                .listing_for_binding("ext", "fixture", "https://example.test", None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            index
+                .listing_for_binding("ext", "fixture", "https://example.test", Some("acct-2"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "ext",
+                    "fixture",
+                    "https://example.test",
+                    Some("acct-1"),
+                    "alpha",
+                )
+                .unwrap()
+                .as_deref(),
+            Some("sqlite")
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "ext",
+                    "fixture",
+                    "https://example.test",
+                    None,
+                    "alpha",
+                )
+                .unwrap(),
+            None
+        );
+
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "legacy",
+                provider: "cadet",
+                url: "https://legacy.test",
+                account_id: None,
+                server_version: Some("0.2.0"),
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                projects: &[DiscoveredProjectRecord {
+                    id: "work".into(),
+                    storage: Some("markdown".into()),
+                    status: SavedProjectStatus::Listed,
+                    provider_id: Some("work".into()),
+                    display_name: None,
+                    capabilities: SourceCapabilities::full(),
+                }],
+                now_ms: 200,
+            })
+            .unwrap();
+        assert!(
+            index
+                .listing_for_binding("legacy", "cadet", "https://legacy.test", None)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            index
+                .listing_for_binding("legacy", "cadet", "https://legacy.test", Some("acct-1"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "legacy",
+                    "cadet",
+                    "https://legacy.test",
+                    None,
+                    "work",
+                )
+                .unwrap()
+                .as_deref(),
+            Some("markdown")
+        );
+        assert_eq!(
+            index
+                .source_project_storage_for_binding(
+                    "legacy",
+                    "cadet",
+                    "https://legacy.test",
+                    Some("acct-1"),
+                    "work",
+                )
+                .unwrap(),
+            None
         );
     }
 }

@@ -17,6 +17,10 @@ impl Rounds {
 }
 
 impl Backend for Rounds {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::full()
+    }
+
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         Ok(ProjectConfig::parse(&format!(
             "[project]\nid = \"p\"\nname = \"round {}\"\nprefix = \"P\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
