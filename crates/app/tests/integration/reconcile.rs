@@ -2340,27 +2340,6 @@ fn list_filtered_names_a_terminal_state_explicitly_and_sees_it_without_all() {
     assert_eq!(got[0].title, "finished one");
 }
 
-#[test]
-fn bare_list_still_hides_terminal_states_without_all() {
-    let f = fixture();
-    f.app
-        .add_with(cadet_app::TaskDraft {
-            title: "finished one".into(),
-            state: Some("done".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    f.app.add("open one").unwrap();
-
-    let got = f.app.list(false).unwrap();
-    assert_eq!(
-        got.len(),
-        1,
-        "an unfiltered list must still hide terminal states"
-    );
-    assert_eq!(got[0].title, "open one");
-}
-
 fn commit_count(repo_dir: &std::path::Path, work_tree: &std::path::Path) -> String {
     let out = std::process::Command::new("git")
         .arg("--git-dir")

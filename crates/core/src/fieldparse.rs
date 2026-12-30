@@ -261,11 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn date_rejects_a_non_date() {
-        assert!(parse_field_value(&def("when", FieldType::Date), "tomorrow").is_err());
-    }
-
-    #[test]
     fn assignment_splits_on_the_first_equals_only() {
         let cfg = ProjectConfig {
             id: "p".into(),

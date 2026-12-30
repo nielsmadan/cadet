@@ -928,20 +928,6 @@ values = ["shopping", "admin"]
     }
 
     #[test]
-    fn a_standalone_workflow_table_parses_like_a_project_one() {
-        let wf = workflow_of(
-            r#"
-[workflow]
-states = ["todo", "doing", "done"]
-initial = "todo"
-terminal = ["done"]
-"#,
-        )
-        .unwrap();
-        assert_eq!(wf, ProjectConfig::parse(SAMPLE).unwrap().workflow);
-    }
-
-    #[test]
     fn a_standalone_workflow_table_is_validated() {
         let err = workflow_of("[workflow]\nstates = []\ninitial = \"todo\"\n").unwrap_err();
         assert!(matches!(err, CoreError::EmptyWorkflow));

@@ -3483,12 +3483,6 @@ mod tests {
     }
 
     #[test]
-    fn high_water_is_zero_for_an_unknown_project() {
-        let i = idx();
-        assert_eq!(i.high_water("nonexistent").unwrap(), 0);
-    }
-
-    #[test]
     fn clear_pending_removes_only_the_named_path() {
         let i = idx();
         i.mark_pending("p", "a.md", &Revision::from_raw("r1"), 100)

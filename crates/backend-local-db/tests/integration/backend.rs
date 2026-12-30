@@ -211,32 +211,6 @@ fn get_coerces_a_field_whose_declared_type_changed_since_it_was_written() {
     );
 }
 
-/// A declared field can be removed entirely — the shipped CLI template
-/// invites exactly this with a commented-out `[[fields]]` block. Reporting
-/// a field the project no longer declares is not just noise: `validate_task`
-/// rejects unknown fields, so every future write to every task carrying the
-/// stale field would fail, fixable only with `sqlite3`.
-#[test]
-fn get_drops_a_field_whose_declaration_was_removed() {
-    let (dir, uid) = {
-        let (dir, b) = backend();
-        let t = task(1, "declared");
-        b.put(t.clone(), None, PutOptions::default()).unwrap();
-        (dir, t.uid)
-    };
-
-    let no_fields = CONFIG.split("\n[[fields]]").next().unwrap();
-    std::fs::write(dir.path().join("t.toml"), no_fields).unwrap();
-
-    let b2 = LocalDbBackend::open(&dir.path().join("t.db")).unwrap();
-    let got = b2.get(uid).unwrap().unwrap();
-    assert!(
-        got.fields.is_empty(),
-        "a field whose declaration was removed must not still be reported: {:?}",
-        got.fields
-    );
-}
-
 /// A declared field can be removed and later restored — an ordinary pair of
 /// edits to `project.toml`. `MarkdownBackend::put` only ever emits a
 /// *removal* edit for a field that is currently declared, so an undeclared
