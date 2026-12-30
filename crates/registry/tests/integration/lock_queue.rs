@@ -704,40 +704,47 @@ fn contiguous_queued_readers_wake_together_ahead_of_next_writer() {
 
 #[test]
 fn shared_to_exclusive_fallback_honors_one_total_deadline() {
-    let home = tempfile::tempdir().unwrap();
+    let zero_home = tempfile::tempdir().unwrap();
     let shared_holder =
-        lock_project_shared_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
-
-    let total_limit = Duration::from_millis(120);
-    let start = Instant::now();
-    let deadline = start + total_limit;
-
-    let first = lock_project_shared_for(
-        home.path(),
-        "p",
-        deadline.saturating_duration_since(Instant::now()),
-        |_| {},
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+        lock_project_shared_for(zero_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let first =
+        lock_project_shared_for(zero_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
     drop(first);
 
-    let err = lock_project_for(
-        home.path(),
-        "p",
-        deadline.saturating_duration_since(Instant::now()),
-        |_| {},
-    )
+    let mut zero_waited = false;
+    let zero_err = lock_project_for(zero_home.path(), "p", Duration::ZERO, |_| {
+        zero_waited = true;
+    })
+    .unwrap_err();
+    assert_eq!(zero_err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!zero_waited);
+    assert!(!queue_dir(zero_home.path(), "p").exists());
+    drop(shared_holder);
+
+    let pos_home = tempfile::tempdir().unwrap();
+    let shared_holder =
+        lock_project_shared_for(pos_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let first =
+        lock_project_shared_for(pos_home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    drop(first);
+
+    let remaining = Duration::from_millis(80);
+    let mut observed_limit = None;
+    let start = Instant::now();
+    let pos_err = lock_project_for(pos_home.path(), "p", remaining, |limit| {
+        observed_limit = Some(limit);
+    })
     .unwrap_err();
     let elapsed = start.elapsed();
 
-    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(pos_err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(observed_limit, Some(remaining));
     assert!(
-        elapsed >= total_limit && elapsed < Duration::from_millis(400),
-        "fallback exceeded single deadline: {elapsed:?}"
+        elapsed >= remaining,
+        "fallback timed out before remaining budget: {elapsed:?}"
     );
     drop(shared_holder);
-    assert_locks_dir_clean(home.path(), "p");
+    assert_locks_dir_clean(pos_home.path(), "p");
 }
 
 #[test]

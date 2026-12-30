@@ -5755,11 +5755,13 @@ pub(crate) fn format_body_file_text(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_project_config, task_rows, trim_blank_lines};
+    use super::{lock_project_until, parse_project_config, task_rows, trim_blank_lines};
     use cadet_core::{BackendError, FieldValue, Priority, TaskKey};
+    use cadet_registry::{BackendKind, Project, Registry};
     use cadet_store_sqlite::TaskSummary;
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     fn task(key: &str, state: &str, priority: Priority, title: &str) -> TaskSummary {
         TaskSummary {
@@ -5784,6 +5786,67 @@ mod tests {
 
     fn char_column(row: &str, value: &str) -> usize {
         row[..byte_column(row, value)].chars().count()
+    }
+
+    #[test]
+    fn lock_project_until_honors_expired_and_short_deadlines_without_resetting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let project = Project {
+            id: "p".into(),
+            path: Some(proj),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        };
+        let mut reg = Registry::load_from(home).unwrap();
+        reg.projects.push(project.clone());
+        reg.save().unwrap();
+
+        let shared_holder = reg.lock_tasks_shared(&project, |_| {}).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let start = Instant::now();
+        let err = lock_project_until(&reg, &project, expired, true).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expired deadline started a fresh wait: {elapsed:?}"
+        );
+        let expired_entries: Vec<String> = std::fs::read_dir(reg.root.join("locks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !expired_entries.iter().any(|name| name.ends_with(".queue")),
+            "expired deadline created a lock queue: {expired_entries:?}"
+        );
+
+        let remaining = Duration::from_millis(80);
+        let start = Instant::now();
+        let err = lock_project_until(&reg, &project, start + remaining, true).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= remaining && elapsed < Duration::from_secs(2),
+            "short deadline did not match remaining budget: {elapsed:?}"
+        );
+        drop(shared_holder);
+        for entry in std::fs::read_dir(reg.root.join("locks")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "{path:?}");
+            }
+        }
     }
 
     #[test]
