@@ -291,7 +291,7 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
         AppError::Busy => unavailable(
             project,
             "the project is busy — try again",
-            "parent-links lock timed out",
+            "parent-links lock timed out or peer project busy",
         ),
         AppError::Backend(BackendError::ProjectBusy) => unavailable(
             project,

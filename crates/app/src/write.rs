@@ -1674,7 +1674,7 @@ impl App {
             self.check_no_open_transfer(&task.uid)?;
         }
         let _parent_lock = self.acquire_parent_links_lock()?;
-        let preloaded_peers = self.check_deletion_dependencies(tasks)?;
+        let preloaded_peers = self.check_deletion_dependencies(tasks, on_server)?;
         self.check_deletion_sub_tasks(tasks, on_server, preloaded_peers.as_deref())?;
         let ordered = self.order_tasks_children_before_parents(tasks.to_vec());
         let tasks = ordered.as_slice();
