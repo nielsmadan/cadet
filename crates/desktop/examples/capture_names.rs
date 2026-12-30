@@ -1,5 +1,5 @@
 #[allow(dead_code)]
-#[path = "../tests/support/mod.rs"]
+#[path = "../tests/integration/support/mod.rs"]
 mod support;
 use cadet_desktop::{
     DesktopConfig, assets::CadetAssets, service::CadetService, state::NavTarget,

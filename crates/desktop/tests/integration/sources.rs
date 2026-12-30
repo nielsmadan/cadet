@@ -1,0 +1,888 @@
+use crate::support::desk::{BASE, Desk, WORK, draft, find, form, state_of, today};
+use crate::support::preferences::Preferences;
+use crate::support::{self, Machines, Mode, TOKEN};
+use cadet_app::{TaskChanges, outbox::Outbox};
+use cadet_desktop::remote::ProblemKind;
+use cadet_desktop::service::CadetService;
+use cadet_desktop::shortcuts::WindowCommand;
+use cadet_desktop::state::{NavTarget, Route, SmartView};
+use cadet_registry::{ProjectRename, Registry};
+use gpui::TestAppContext;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[gpui::test]
+fn a_source_is_added_repaired_and_removed_in_preferences(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&machines.url());
+    prefs.keys("enter");
+    assert_eq!(
+        prefs.form_error().unwrap(),
+        "Enter the token of its server."
+    );
+    prefs.keys("tab tab");
+    prefs.type_text("not-the-token");
+    prefs.keys("enter");
+    prefs.wait("the rejection", |p| p.form_error().is_some());
+    assert_eq!(
+        prefs.form_error().unwrap(),
+        "The server rejected this token."
+    );
+    let config = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(!config.contains("studio"), "{config}");
+
+    prefs.keys("cmd-a");
+    prefs.type_text(TOKEN);
+    prefs.keys("enter");
+    prefs.wait("the source to be saved", |p| !p.is_editing());
+    desk.wait_synced();
+    assert_eq!(
+        desk.read(|w| w.model().sources[0].source.config.clone())
+            .unwrap()
+            .url,
+        machines.url()
+    );
+    let kept: Vec<String> = ["config.toml", "desktop.toml"]
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(machines.mac().join(name)).ok())
+        .collect();
+    assert!(kept.iter().all(|text| !text.contains(TOKEN)), "{kept:?}");
+
+    prefs.keys("tab tab tab");
+    prefs.press_enter();
+    prefs.keys("tab");
+    prefs.press_enter();
+    desk.wait("the source to go", |w| {
+        w.model().sources.is_empty() && w.model().snapshot.projects.len() == 1
+    });
+    let config = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(!config.contains("studio"), "{config}");
+    let credentials = std::fs::read_to_string(machines.mac().join("credentials.toml"));
+    assert!(!credentials.unwrap_or_default().contains(TOKEN));
+}
+
+#[gpui::test]
+fn a_source_cancelled_while_connecting_is_not_kept(cx: &mut TestAppContext) {
+    is_not_kept_after(cx, |mut prefs| prefs.keys("escape"));
+}
+
+#[gpui::test]
+fn a_source_is_not_kept_when_preferences_close_while_connecting(cx: &mut TestAppContext) {
+    is_not_kept_after(cx, |Preferences { view, mut cx }| {
+        drop(view);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    });
+}
+
+fn is_not_kept_after(cx: &mut TestAppContext, leave: impl FnOnce(Preferences)) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    machines.set_mode(Mode::Held);
+    prefs.keys("enter");
+    assert_eq!(prefs.form_error(), None);
+    assert!(desk.read(|w| w.active_requests() > 0));
+
+    leave(prefs);
+    machines.set_mode(Mode::Serve);
+    desk.wait("the answer", |w| w.active_requests() == 0);
+
+    let config = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(!config.contains("studio"), "{config}");
+    let credentials = std::fs::read_to_string(machines.mac().join("credentials.toml"));
+    assert!(!credentials.unwrap_or_default().contains(TOKEN));
+    assert!(desk.read(|w| w.model().sources.is_empty()));
+}
+
+#[gpui::test]
+fn a_token_goes_over_plain_http_only_when_asked_to(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    prefs.type_text("away");
+    prefs.keys("tab");
+    prefs.type_text("http://cadet.invalid:7485");
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    prefs.keys("enter");
+    assert_eq!(
+        prefs.form_error().unwrap(),
+        "Press “Send Token over HTTP” if you want to go on."
+    );
+    assert!(desk.read(|w| w.active_requests() == 0));
+
+    prefs.keys("tab tab tab tab");
+    prefs.press_enter();
+    prefs.wait("the unknown host to fail", |p| {
+        p.form_error()
+            .is_some_and(|err| err.contains("source `away` is unreachable"))
+    });
+    assert!(prefs.is_editing());
+    assert!(!prefs.form_error().unwrap().contains(TOKEN));
+    prefs.keys("shift-tab escape");
+    assert!(!prefs.is_editing());
+}
+
+#[gpui::test]
+fn a_variable_that_is_not_set_says_why(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    let config = machines.mac().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace(
+            "type = \"cadet\"",
+            "type = \"cadet\"\ntoken_env = \"CADET_TEST_VARIABLE_NOT_SET\"",
+        ),
+    )
+    .unwrap();
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait("the missing variable", |w| {
+        w.model().sources[0].problem.is_some()
+    });
+    assert_eq!(
+        desk.read(|w| w.model().sources[0].advice()).unwrap(),
+        "studio reads its token from $CADET_TEST_VARIABLE_NOT_SET, which is not set in this app. Apps opened from the Dock or Finder do not see variables set in your shell: start cadet-desktop from a terminal, or store a token instead."
+    );
+}
+
+#[gpui::test]
+fn an_older_source_cannot_save_while_it_is_gone(cx: &mut TestAppContext) {
+    let mut machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the stop", |w| w.model().remote_problem(WORK).is_some());
+
+    desk.type_title("typed while it is gone");
+    assert_eq!(desk.typed_title(), "first of work");
+    desk.wait("the answers", |w| w.active_requests() == 0);
+    desk.act(|w, window, cx| w.open_state_picker(window, cx));
+    desk.act(|w, window, cx| w.open_delete_confirm(None, window, cx));
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.act(|w, _, cx| w.request_complete_task(task.clone(), cx));
+    assert!(!desk.cx.update(gpui_component::WindowExt::has_active_dialog));
+    assert_eq!(desk.read(|w| w.active_requests()), 0);
+}
+
+#[gpui::test]
+fn an_older_sources_controls_wait_for_its_return(cx: &mut TestAppContext) {
+    let mut machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    let circle = format!("task-status-{}-{}", task.project_id, task.uid);
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the stop", |w| w.model().remote_problem(WORK).is_some());
+    let toast = desk.toast();
+    desk.click(&circle);
+    assert_eq!(
+        desk.read(|w| w.model().selected_task().cloned()),
+        Some(task.clone())
+    );
+    desk.open_task(&task);
+    desk.click("detail-delete-btn");
+    assert_eq!(desk.toast(), toast);
+    assert!(!desk.cx.update(gpui_component::WindowExt::has_active_dialog));
+
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the restart", |w| w.model().remote_problem(WORK).is_none());
+    desk.click("detail-delete-btn");
+    assert!(desk.cx.update(gpui_component::WindowExt::has_active_dialog));
+}
+
+#[gpui::test]
+fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    desk.wait("both projects to support background saving", |w| {
+        [WORK, BASE].into_iter().all(|project| {
+            w.model()
+                .project_snapshot(project)
+                .and_then(|p| p.remote.as_ref())
+                .is_some_and(|remote| remote.queue.enabled())
+        })
+    });
+    let order: Vec<String> = desk.read(|w| {
+        let projects = &w.model().snapshot.projects;
+        projects.iter().map(|p| p.project.id.clone()).collect()
+    });
+    assert_eq!(order, ["own", BASE, WORK]);
+
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    let wait_for_delivery = |desk: &mut Desk| {
+        desk.wait("the queued changes to reach the server", |w| {
+            w.active_requests() == 0 && queue.waiting_changes().unwrap().is_empty()
+        });
+        assert!(queue.problems().unwrap().is_empty());
+    };
+
+    for project in [WORK, BASE] {
+        desk.act(|w, _, cx| {
+            w.request_create_task(project.into(), draft("made on the mac"), cx);
+        });
+        let task = desk.wait_task(project, "made on the mac");
+        let edited = TaskChanges {
+            title: Some("edited on the mac".into()),
+            ..Default::default()
+        };
+        desk.act(|w, _, cx| w.request_triage_update(task.clone(), edited, cx));
+        desk.wait_task(project, "edited on the mac");
+        desk.act(|w, _, cx| w.request_move_task(task.clone(), "doing".into(), cx));
+        desk.wait("the move", |w| {
+            state_of(w, project, "edited on the mac").as_deref() == Some("doing")
+        });
+        if project == WORK {
+            wait_for_delivery(&mut desk);
+            let files = machines.work_files();
+            let file = files.iter().find(|f| f.contains("edited on the mac"));
+            assert!(file.unwrap().contains("state: doing"), "{file:?}");
+        }
+        desk.act(|w, _, cx| w.request_complete_task(task.clone(), cx));
+        desk.wait("the completion", |w| {
+            state_of(w, project, "edited on the mac").as_deref() == Some("done")
+        });
+        desk.act(|w, _, cx| {
+            w.request_delete_task(task.clone(), cx);
+        });
+        desk.wait("the deletion", |w| {
+            find(w, project, "edited on the mac").is_none()
+        });
+    }
+    wait_for_delivery(&mut desk);
+    let files = machines.work_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        desk.read(|w| w.model().smart_view_count(SmartView::Active)),
+        1
+    );
+
+    desk.act(|w, _, cx| w.request_undo_project(WORK.into(), cx));
+    assert_eq!(
+        desk.toast(),
+        "Undo is unavailable for server projects. Use Take back in Task sync for changes waiting to be sent."
+    );
+}
+
+#[gpui::test]
+fn a_source_rename_updates_an_open_page_and_the_prerequisite_picker(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.mac());
+    let first = desk.task(WORK, "first of work");
+    let alternative = service
+        .create_task(WORK, draft("another task"), today())
+        .unwrap();
+    let second = service
+        .create_task(WORK, draft("second of work"), today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_project(WORK, cx));
+    desk.wait_task(WORK, "second of work");
+    desk.open_task(&first);
+    let revision = desk.read(|w| w.detail_editor().unwrap().detail.revision.clone());
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    reg.update(|reg| {
+        reg.put_rename(
+            WORK,
+            &ProjectRename {
+                prefix: Some("DESK".into()),
+                name: Some("Day work".into()),
+            },
+        )
+    })
+    .unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the changed settings", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.task.key.to_string() == "DESK-1")
+            && w.model()
+                .project_snapshot(WORK)
+                .is_some_and(|p| p.short_name() == "Day work")
+    });
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.revision.clone()),
+        revision
+    );
+    assert_eq!(desk.task(WORK, "second of work").key.to_string(), "DESK-3");
+    let matches = desk
+        .read(|w| cadet_desktop::shortcuts::CommandContext::from_model(w.model(), "DESK-3").tasks);
+    assert_eq!(matches[0].task_ref.uid, second.created.uid);
+    assert_eq!(matches[0].project_name, "Day work · studio");
+    desk.click("detail-copy-key-btn");
+    assert_eq!(
+        desk.cx
+            .update(|_, cx| cx.read_from_clipboard().unwrap().text()),
+        Some("DESK-1".into())
+    );
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.cx.simulate_input("DESK-3");
+    desk.keys("enter");
+    desk.wait("the prerequisite", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail
+                .dependencies
+                .iter()
+                .any(|dep| dep.uid == second.created.uid && dep.key.as_deref() == Some("DESK-3"))
+        })
+    });
+    desk.wait("the prerequisite in the server cache", |_| {
+        service.load_cached_eligibility(WORK).unwrap()[&first.uid]
+            .eligibility
+            .waits
+            .iter()
+            .any(|dep| dep.key.as_deref() == Some("DESK-3"))
+    });
+    let server = CadetService::new(machines.studio())
+        .load_task_detail("work", &first.uid)
+        .unwrap();
+    assert_eq!(server.task.key.to_string(), "WRK-1");
+    assert_eq!(server.dependencies[0].key.as_deref(), Some("WRK-3"));
+    for key in ["DESK-2", "studio/work/WRK-2"] {
+        let changed = service
+            .add_dependency(WORK, &second.created.uid, key, today())
+            .unwrap();
+        assert_eq!(
+            changed.written.depends_on.as_slice(),
+            std::slice::from_ref(&alternative.created.uid)
+        );
+        service
+            .remove_dependency(WORK, &second.created.uid, key, today())
+            .unwrap();
+    }
+    reg.update(|reg| reg.put_rename(WORK, &ProjectRename::default()))
+        .unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the original keys", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.task.key.to_string() == "WRK-1"
+                && e.detail.dependencies[0].key.as_deref() == Some("WRK-3")
+        }) && find(w, WORK, "second of work").is_some_and(|task| task.key.to_string() == "WRK-3")
+    });
+}
+
+#[gpui::test]
+fn saving_a_source_in_preferences_preserves_its_project_rename(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    let renamed = ProjectRename {
+        prefix: Some("DAY".into()),
+        name: Some("Day work".into()),
+    };
+    reg.update(|reg| reg.put_rename(WORK, &renamed)).unwrap();
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait_synced();
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    prefs.cx.update(|window, cx| {
+        prefs
+            .view
+            .update(cx, |s, cx| s.open_source("studio", window, cx))
+    });
+    prefs.cx.update(|window, cx| {
+        let exclude = prefs.view.read(cx).editor().unwrap().exclude.clone();
+        exclude.update(cx, |input, cx| input.focus(window, cx));
+    });
+    prefs.type_text("private-*");
+    prefs.keys("enter");
+    prefs.wait("the source to be saved", |p| !p.is_editing());
+    desk.wait_synced();
+    let saved = Registry::load_from(machines.mac()).unwrap();
+    assert_eq!(saved.source("studio").unwrap().exclude, ["private-*"]);
+    assert_eq!(saved.project_rename(WORK), Some(&renamed));
+    assert_eq!(
+        desk.read(|w| w
+            .model()
+            .project_snapshot(WORK)
+            .unwrap()
+            .prefix()
+            .unwrap()
+            .to_string()),
+        "DAY"
+    );
+}
+
+#[gpui::test]
+fn a_change_on_the_serving_side_appears_by_itself(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+
+    machines.edit_work_file("first of work", "renamed on the studio");
+    desk.act(|_, window, _| window.activate_window());
+    desk.pass(Duration::from_secs(62));
+    desk.wait_task(WORK, "renamed on the studio");
+    desk.wait("the open task to follow", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.task.title == "renamed on the studio")
+    });
+
+    let studio = CadetService::new(machines.studio());
+    let task = desk.task(WORK, "renamed on the studio");
+    studio.delete_task("work", &task.uid, today()).unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the deleted task to close", |w| {
+        w.model().route == Route::List && find(w, WORK, "renamed on the studio").is_none()
+    });
+}
+
+#[gpui::test]
+fn a_page_whose_task_was_deleted_on_the_server_does_not_pass_its_keys_on(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.studio());
+    service
+        .create_task("work", draft("second of work"), today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    let second = desk.wait_task(WORK, "second of work");
+    let first = desk.task(WORK, "first of work");
+    desk.act(|w, window, cx| {
+        w.select_nav(NavTarget::Project(WORK.into()), window, cx);
+    });
+    desk.open_task(&second);
+
+    service.delete_task("work", &second.uid, today()).unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the page to close", |w| w.model().route == Route::List);
+    assert_eq!(desk.toast(), "This task is no longer on its server.");
+    assert!(desk.read(|w| w.model().selected_task().unwrap().is_same_task(&first)));
+
+    desk.cx.simulate_keystrokes("x");
+    assert_eq!(
+        desk.toast(),
+        format!(
+            "{} is no longer in this list. Select a task first.",
+            second.key
+        )
+    );
+}
+
+#[gpui::test]
+fn unsaved_text_meets_a_change_from_the_server_as_a_conflict(cx: &mut TestAppContext) {
+    let machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("typed on the mac");
+    machines.edit_work_file("first of work", "renamed on the studio");
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("the conflict", |w| {
+        let editor = w.detail_editor().unwrap();
+        editor
+            .conflict
+            .as_ref()
+            .is_some_and(|c| c.latest_detail.is_some())
+    });
+    assert_eq!(desk.typed_title(), "typed on the mac");
+    assert!(machines.work_files()[0].contains("renamed on the studio"));
+
+    desk.act(|w, window, cx| w.keep_mine_detail_edits(window, cx));
+    desk.wait_task(WORK, "typed on the mac");
+    assert!(machines.work_files()[0].contains("typed on the mac"));
+}
+
+#[gpui::test]
+fn a_silent_source_delays_nothing_else_and_keeps_its_tasks_readable(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("typed while it was up");
+
+    machines.set_mode(Mode::Silent);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    let asked = Instant::now();
+    desk.act(|w, _, cx| {
+        w.request_create_task("own".into(), draft("local"), cx);
+    });
+    desk.wait_task("own", "local");
+    assert!(desk.read(|w| w.model().sources[0].asking));
+
+    desk.wait("the source to count as unreachable", |w| {
+        w.model().remote_problem(WORK).is_some()
+    });
+    println!("called unreachable after {:?}", asked.elapsed());
+    assert_eq!(desk.problem(WORK), Some(ProblemKind::Unreachable));
+    assert_eq!(desk.problem(BASE), Some(ProblemKind::Unreachable));
+    assert!(desk.read(|w| find(w, WORK, "first of work").is_some()));
+    assert!(desk.read(|w| {
+        let project = w.model().project_snapshot(WORK).unwrap();
+        project.remote.as_ref().unwrap().synced_ms.is_some()
+    }));
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait_task(WORK, "typed while it was up");
+    assert_eq!(desk.typed_title(), "typed while it was up");
+
+    machines.set_mode(Mode::Serve);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the source to answer again", |w| {
+        w.model().remote_problem(WORK).is_none()
+    });
+    desk.wait("the queued title to reach the server", |_| {
+        machines.work_files()[0].contains("typed while it was up")
+    });
+}
+
+#[gpui::test]
+fn a_stopped_source_and_a_rejected_token_are_told_apart(cx: &mut TestAppContext) {
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    desk.wait("background saving support", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .unwrap()
+            .remote
+            .as_ref()
+            .unwrap()
+            .queue
+            .enabled()
+    });
+
+    machines.set_mode(Mode::Reject);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the rejection", |w| {
+        w.model().remote_problem(WORK).is_some()
+    });
+    assert_eq!(desk.problem(WORK), Some(ProblemKind::TokenRejected));
+    assert_eq!(desk.read(|w| w.model().edit_block(WORK)), None);
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the stop", |w| {
+        w.model()
+            .remote_problem(WORK)
+            .is_some_and(|p| p.kind == ProblemKind::Unreachable)
+    });
+
+    machines.set_mode(Mode::Serve);
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the restart", |w| w.model().remote_problem(WORK).is_none());
+}
+
+#[gpui::test]
+fn the_last_known_tasks_are_drawn_before_the_source_answers(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    service
+        .create_task(WORK, draft("first of work"), today())
+        .unwrap();
+    machines.set_mode(Mode::Silent);
+    let started = Instant::now();
+    let desk = Desk::open(&machines, cx);
+    let drawn = started.elapsed();
+    desk.task(WORK, "first of work");
+    assert!(desk.read(|w| w.model().sources[0].asking));
+    println!("drawn from the last known state after {drawn:?}");
+    assert!(drawn < Duration::from_secs(3), "{drawn:?}");
+}
+
+#[gpui::test]
+fn text_survives_a_save_that_did_not_arrive(cx: &mut TestAppContext) {
+    let mut machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("saved too late");
+    machines.stop();
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("the save to fail", |w| {
+        w.model().remote_problem(WORK).is_some() && w.detail_editor().unwrap().title_dirty
+    });
+    assert_eq!(desk.typed_title(), "saved too late");
+
+    machines.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the restart", |w| w.model().remote_problem(WORK).is_none());
+    assert_eq!(desk.typed_title(), "saved too late");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait_task(WORK, "saved too late");
+    assert!(machines.work_files()[0].contains("saved too late"));
+}
+
+#[gpui::test]
+fn one_project_that_is_not_available_leaves_the_others_editable(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    machines.set_mode(Mode::WorkBusy);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the project to be marked", |w| {
+        w.model().remote_problem(WORK).is_some()
+    });
+    assert_eq!(desk.problem(WORK), Some(ProblemKind::ProjectUnavailable));
+    assert_eq!(desk.problem(BASE), None);
+    assert!(desk.read(|w| w.model().sources[0].problem.is_none()));
+
+    desk.act(|w, _, cx| {
+        w.request_create_task(BASE.into(), draft("still editable"), cx);
+    });
+    desk.wait_task(BASE, "still editable");
+}
+
+#[gpui::test]
+fn a_save_answered_with_cadet_503_says_not_saved(cx: &mut TestAppContext) {
+    let machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("typed while refused");
+    machines.set_mode(Mode::WorkBusy);
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait_for("the save refusal toast", Duration::from_secs(10), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Not saved"))
+    });
+    assert_eq!(desk.toast(), "Not saved, not available: project is busy");
+    assert_eq!(desk.typed_title(), "typed while refused");
+    assert!(desk.read(|w| w.detail_editor().unwrap().title_dirty));
+}
+
+#[gpui::test]
+fn a_create_without_an_answer_is_sent_once(cx: &mut TestAppContext) {
+    let machines = Machines::legacy();
+    let mut desk = Desk::with_source(&machines, cx);
+    let before = machines.creates.load(Ordering::SeqCst);
+    machines.set_mode(Mode::CreateUnanswered);
+    desk.act(|w, _, cx| {
+        w.request_create_task(WORK.into(), draft("answer lost"), cx);
+    });
+    desk.wait_for("confirmation via read-back", Duration::from_secs(45), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Created "))
+    });
+    assert!(desk.toast().contains("Created "), "{}", desk.toast());
+    assert_eq!(machines.creates.load(Ordering::SeqCst), before + 1);
+    let landed = machines.work_files();
+    assert_eq!(
+        landed.iter().filter(|f| f.contains("answer lost")).count(),
+        1
+    );
+
+    machines.set_mode(Mode::CreateAndReadbackUnanswered);
+    desk.act(|w, _, cx| {
+        w.request_create_task(WORK.into(), draft("readback lost"), cx);
+    });
+    desk.wait_for("the unconfirmed failure", Duration::from_secs(20), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("may or may not have been saved"))
+    });
+    assert!(
+        desk.toast().contains("may or may not have been saved"),
+        "{}",
+        desk.toast()
+    );
+
+    machines.set_mode(Mode::Serve);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait_task(WORK, "readback lost");
+    assert_eq!(machines.creates.load(Ordering::SeqCst), before + 2);
+    let landed = machines.work_files();
+    assert_eq!(
+        landed
+            .iter()
+            .filter(|f| f.contains("readback lost"))
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+fn settings_changed_outside_the_app_show_up(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    assert!(desk.read(|w| w.model().sources.is_empty()));
+
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    service
+        .create_task(WORK, draft("first of work"), today())
+        .unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait_synced();
+    let task = desk.task(WORK, "first of work");
+
+    let config = machines.mac().join("config.toml");
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, "[sources.studio\n").unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the broken file", |w| {
+        w.model().snapshot.registry_error.is_some()
+    });
+    assert_eq!(desk.read(|w| w.model().snapshot.projects.len()), 3);
+
+    std::fs::write(&config, good.replace("type = \"cadet\"", "type = \"odd\"")).unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the bad source", |w| {
+        w.model()
+            .remote_problem(WORK)
+            .is_some_and(|p| p.kind == ProblemKind::Config)
+    });
+    assert!(desk.read(|w| find(w, WORK, "first of work").is_some()));
+
+    std::fs::write(&config, &good).unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the repaired source", |w| {
+        w.model().snapshot.registry_error.is_none() && w.model().remote_problem(WORK).is_none()
+    });
+
+    desk.open_task(&task);
+    desk.type_title("not saved yet");
+    service.remove_source("studio").unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the removal", |w| w.model().sources.is_empty());
+    assert_eq!(desk.typed_title(), "not saved yet");
+    assert!(desk.read(|w| w.model().edit_block(WORK)).is_some());
+
+    desk.act(|w, window, cx| w.discard_detail_title(window, cx));
+    desk.act(|w, window, cx| w.pop_detail(window, cx));
+    desk.wait("the project to go", |w| {
+        w.model().project_snapshot(WORK).is_none()
+    });
+}
+
+#[gpui::test]
+fn a_remote_project_with_its_own_entry_works_too(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let config = machines.mac().join("config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[projects.legacy]\nbackend = \"remote\"\nurl = \"{}\"\nremote_project = \"work\"\n",
+        machines.url()
+    ));
+    std::fs::write(&config, text).unwrap();
+    std::fs::write(
+        machines.mac().join("credentials.toml"),
+        format!("[projects.legacy]\ntoken = \"{TOKEN}\"\n"),
+    )
+    .unwrap();
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait("the project to be read", |w| {
+        w.model()
+            .project_snapshot("legacy")
+            .is_some_and(|p| p.config.is_some())
+    });
+    desk.act(|w, _, cx| {
+        w.request_create_task("legacy".into(), draft("through the old entry"), cx);
+    });
+    desk.wait_task("legacy", "through the old entry");
+    desk.wait("the new task to arrive", |_| {
+        machines
+            .work_files()
+            .iter()
+            .any(|text| text.contains("through the old entry"))
+    });
+
+    machines.set_mode(Mode::Reject);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the rejection", |w| {
+        w.model()
+            .remote_problem("legacy")
+            .is_some_and(|p| p.kind == ProblemKind::TokenRejected)
+    });
+    assert!(desk.read(|w| find(w, "legacy", "through the old entry").is_some()));
+}
+
+#[gpui::test]
+fn source_form_filters_with_wildcards_and_exclusions_and_discovers_new_server_projects(
+    cx: &mut TestAppContext,
+) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    prefs.keys("tab");
+    prefs.type_text("*");
+    prefs.keys("tab");
+    prefs.type_text("base, private-*");
+    prefs.keys("enter");
+    prefs.wait("the source to be saved", |p| !p.is_editing());
+
+    desk.wait("studio/work to sync", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .is_some_and(|p| p.remote.as_ref().unwrap().synced_ms.is_some())
+            && w.model().sources.iter().all(|s| !s.asking)
+    });
+    assert!(desk.read(|w| w.model().project_snapshot(BASE).is_none()));
+
+    let cfg = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(cfg.contains("projects = [\"*\"]"), "{cfg}");
+    assert!(cfg.contains("exclude = [\"base\", \"private-*\"]"), "{cfg}");
+
+    let extra_dir = machines.studio().join("../extra");
+    let priv_dir = machines.studio().join("../private-secret");
+    support::write_project(
+        &machines.studio(),
+        "extra",
+        "EXT",
+        cadet_registry::BackendKind::Markdown,
+        &extra_dir,
+    );
+    support::write_project(
+        &machines.studio(),
+        "private-secret",
+        "PRV",
+        cadet_registry::BackendKind::Markdown,
+        &priv_dir,
+    );
+
+    desk.act(|w, _, cx| w.request_refresh_source("studio", cx));
+    desk.wait("studio/extra to appear after refresh", |w| {
+        w.model()
+            .project_snapshot("studio/extra")
+            .is_some_and(|p| p.remote.as_ref().unwrap().synced_ms.is_some())
+            && w.model().sources.iter().all(|s| !s.asking)
+    });
+    assert!(desk.read(|w| {
+        w.model()
+            .project_snapshot("studio/private-secret")
+            .is_none()
+    }));
+    assert!(desk.read(|w| w.model().project_snapshot(BASE).is_none()));
+
+    let (projects_val, exclude_val) = prefs.cx.update(|window, cx| {
+        prefs.view.update(cx, |s, cx| {
+            s.open_source("studio", window, cx);
+            let ed = s.editor().unwrap();
+            (
+                ed.projects.read(cx).value().to_string(),
+                ed.exclude.read(cx).value().to_string(),
+            )
+        })
+    });
+    assert_eq!(projects_val, "*");
+    assert_eq!(exclude_val, "base, private-*");
+}

@@ -24,7 +24,7 @@ edit and sync. Cadet still needs fast listing, filtering and key lookup across t
 
 - Every task command reconciles the index with the backend before it runs
   ([reconcile.md](../reconcile.md)).
-- `crates/app/tests/properties.rs` checks that a rebuild returns the same tasks and keys.
+- `crates/app/tests/integration/properties.rs` checks that a rebuild returns the same tasks and keys.
 - The key high-water mark lives in the index and is recovered from the highest live key on
   rebuild, so a deleted task's number above every live key can be reused after a rebuild.
 - The registry is saved atomically and refuses to load when malformed, instead of degrading to
