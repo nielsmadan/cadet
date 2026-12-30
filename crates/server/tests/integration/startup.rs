@@ -58,15 +58,16 @@ impl Machine {
     }
 
     fn started(&self, args: &[&str], env: &[(&str, &Path)]) -> String {
-        let mut child = self
-            .command()
-            .args(args)
-            .envs(env.iter().copied())
-            .spawn()
-            .unwrap();
-        let log = log_until_listening(&mut child);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let mut child = ChildGuard(
+            self.command()
+                .args(args)
+                .envs(env.iter().copied())
+                .spawn()
+                .unwrap(),
+        );
+        let log = log_until_listening(&mut child.0);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         log
     }
 
@@ -306,12 +307,14 @@ fn projects_of_a_source_are_not_served_onward() {
 fn a_server_whose_launch_directory_was_removed_still_records_writes() {
     use std::io::Write;
     let machine = Machine::with_project();
-    let mut child = machine
-        .command()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .spawn()
-        .unwrap();
-    let address = listening_address(&log_until_listening(&mut child));
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let address = listening_address(&log_until_listening(&mut child.0));
     std::fs::remove_dir(machine.path("cwd")).unwrap();
     let send = |method: &str, path: &str, body: &str| {
         let mut stream = std::net::TcpStream::connect(address).unwrap();
@@ -340,8 +343,8 @@ fn a_server_whose_launch_directory_was_removed_still_records_writes() {
         assert!(!answer.contains("x-cadet-unrecorded"), "{answer}");
         heads.push(std::fs::read_to_string(&head).unwrap());
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
     assert_ne!(heads[0], heads[1], "the second write is not in the history");
 }
 
@@ -420,10 +423,8 @@ fn wildcards_and_exclusions_in_server_config_control_startup() {
     }
 }
 
-#[cfg(unix)]
 struct ChildGuard(Child);
 
-#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
@@ -737,14 +738,16 @@ fn server_warns_at_startup_on_short_token() {
         "{clean}"
     );
 
-    let mut child = machine
-        .command()
-        .env("CADET_SERVER_TOKEN", "x")
-        .spawn()
-        .unwrap();
-    let short_log = log_until_listening(&mut child);
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .env("CADET_SERVER_TOKEN", "x")
+            .spawn()
+            .unwrap(),
+    );
+    let short_log = log_until_listening(&mut child.0);
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
     assert!(
         short_log.contains("shorter than 16 characters"),
         "{short_log}"
