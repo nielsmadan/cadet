@@ -443,7 +443,7 @@ To back `cadet-server` with PostgreSQL:
 
 1. Implement `cadet_server::storage::Storage` (`crates/server/src/storage/mod.rs`) in a new
    module under `crates/server/src/storage/`.
-2. Reuse the backend-agnostic contract suite in `crates/server/tests/storage.rs` against the
+2. Reuse the backend-agnostic contract suite in `crates/server/tests/integration/storage.rs` against the
    Postgres implementation.
 3. Select the storage backend in `crates/server/src/main.rs` and pass it as `Arc<dyn Storage>`
    into `AppState::new`. No HTTP handler, protocol DTO, or auth code needs to change.

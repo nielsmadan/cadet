@@ -60,7 +60,7 @@ otherwise stays a thin caller of `App`. The server applies client writes through
 
 - **`core` performs no I/O.** Time comes in as arguments (`ScanClock`, a `today` date), and
   config parsing takes a string someone else read. No filesystem, SQLite or network
-  orchestration lives there. `crates/app/tests/purity.rs` enforces this with an allow-list of
+  orchestration lives there. `crates/app/tests/integration/purity.rs` enforces this with an allow-list of
   `core` dependencies and a scan of its source for `std` I/O.
 - **All task-file I/O goes through the backend.** `App` never touches a project folder.
   `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
@@ -288,14 +288,14 @@ at least once, so command latency grows with the folder size.
 - `crates/core/src/conformance.rs`: the contract every backend must pass (round-trip of every
   persisted field, a default `put` carrying a task forward unchanged, stale-revision rejection,
   scans seeing external changes, complete `scan(None)`, deletion, deltas reconstructing the
-  snapshot). All three backends' `tests/backend.rs` run it (`backend-remote` over real HTTP
+  snapshot). All three backends' `backend.rs` integration suites run it (`backend-remote` over real HTTP
   against a live `cadet-server`), and `crates/core/tests/conformance.rs` proves it fails a
   deliberately broken backend.
-- `crates/app/tests/properties.rs`: deleting the index and reconciling again yields the same
+- `crates/app/tests/integration/properties.rs`: deleting the index and reconciling again yields the same
   tasks with the same keys.
-- `crates/app/tests/reconcile.rs` and `crates/cli/tests/cli.rs`: end-to-end behaviour of
+- `crates/app/tests/integration/reconcile.rs` and `crates/cli/tests/integration/cli.rs`: end-to-end behaviour of
   reconciliation and of each command.
-- `crates/desktop/tests/e2e.rs`, `crates/desktop/tests/worker_resilience.rs`, and
+- `crates/desktop/tests/integration/e2e.rs`, `crates/desktop/tests/integration/worker_resilience.rs`, and
   `crates/desktop/src/`: headless GPUI (`#[gpui::test]`) coverage for `gpui-shortcutkit` bindings
   (`CTX_LIST` / `CTX_DETAIL` mutual exclusion, `shift+/` legend, `shift+cmd+backspace` delete,
   `WindowKeyboardOwnership`, `FocusGateConfig`, rebind persistence), full-pane

@@ -1,0 +1,1054 @@
+use crate::support::desk::{BASE, Desk, WORK, draft, find, today};
+use crate::support::{Machines, Mode, TOKEN};
+use cadet_app::{
+    TaskChanges,
+    outbox::{Outbox, ProblemResolution},
+};
+use cadet_core::{FieldValue, Priority, TaskUid};
+use cadet_desktop::service::{CadetService, TagChange, TaskQueue};
+use cadet_desktop::state::{NavTarget, Route};
+use cadet_desktop::views::leave::Leave;
+use cadet_registry::{BackendKind, Project, Registry};
+use gpui::TestAppContext;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+fn ready(desk: &mut Desk) {
+    desk.wait("the server’s workflow support", |window| {
+        [WORK, BASE].iter().all(|id| {
+            window
+                .model()
+                .project_snapshot(id)
+                .and_then(|p| p.remote.as_ref())
+                .is_some_and(|remote| matches!(remote.queue, TaskQueue::Ready(_)))
+        })
+    });
+}
+
+fn wait_saved(desk: &mut Desk, machines: &Machines, count: usize) {
+    desk.wait("the changes saved on this machine", |window| {
+        window.active_requests() == 0
+            && Outbox::open(&machines.mac())
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .len()
+                == count
+    });
+}
+
+fn point_orders_at(home: &Path, url: &str) {
+    let mut registry = Registry::load_from(home.to_path_buf()).unwrap();
+    registry.upsert_project(Project {
+        id: "orders".into(),
+        backend: BackendKind::Remote,
+        url: Some(url.into()),
+        remote_project: Some("work".into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    registry.save().unwrap();
+    cadet_sources::credentials::save_project_token(home, "orders", url, TOKEN).unwrap();
+}
+
+#[gpui::test]
+fn an_explicit_remote_saves_offline_edits_and_binds_them_to_the_original_target(
+    cx: &mut TestAppContext,
+) {
+    let mut machines = Machines::new();
+    point_orders_at(&machines.mac(), &machines.url());
+    let server = CadetService::new(machines.studio());
+    let original = server
+        .create_task("work", draft("Check orders"), today())
+        .unwrap()
+        .created;
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait("the explicit entry to support background saving", |view| {
+        view.model()
+            .project_snapshot("orders")
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| r.queue.enabled())
+    });
+    let task = desk.wait_task("orders", "Check orders");
+    desk.open_task(&task);
+    machines.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Check orders by Friday", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+        assert!(find(view, "orders", "Check orders by Friday").is_some());
+    });
+    wait_saved(&mut desk, &machines, 1);
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    assert!(desk.cx.windows().is_empty());
+    drop(desk);
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait_task("orders", "Check orders by Friday");
+    desk.open_task(&task);
+    assert_eq!(
+        desk.read(|view| view.detail_editor().unwrap().detail.task.title.clone()),
+        "Check orders by Friday"
+    );
+
+    machines.restart();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    wait_saved(&mut desk, &machines, 0);
+    assert_eq!(
+        server
+            .load_task_detail("work", &original.uid)
+            .unwrap()
+            .task
+            .title,
+        "Check orders by Friday"
+    );
+    assert_eq!(machines.creates.load(Ordering::SeqCst), 1);
+
+    machines.stop();
+    desk.act(|view, _, cx| view.request_move_task(task.clone(), "doing".into(), cx));
+    wait_saved(&mut desk, &machines, 1);
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    let waiting = queue.waiting_changes().unwrap().remove(0);
+    desk.type_title("Unsent draft for original orders");
+    assert!(desk.read(|view| view.detail_has_unsaved_edits()));
+    let replacement = Machines::new();
+    let replacement_server = CadetService::new(replacement.studio());
+    std::fs::write(
+        replacement.root().join("work/WRK-1.md"),
+        machines.work_files()[0].replace("Check orders by Friday", "Different orders"),
+    )
+    .unwrap();
+    point_orders_at(&machines.mac(), &replacement.url());
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait_task("orders", "Different orders");
+    desk.wait("the old target problem", |_| {
+        queue.problems().unwrap().iter().any(|issue| {
+            issue.project == waiting.project && issue.reason.contains("has changed its target")
+        })
+    });
+    assert_eq!(desk.task("orders", "Different orders").uid, original.uid);
+    assert_eq!(desk.typed_title(), "Unsent draft for original orders");
+    desk.act(|view, window, cx| view.commit_detail_title(window, cx));
+    desk.wait("the stale draft to be refused", |view| {
+        view.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("changed its target"))
+    });
+    assert_eq!(desk.typed_title(), "Unsent draft for original orders");
+    assert_eq!(
+        replacement_server
+            .load_task_detail("work", &original.uid)
+            .unwrap()
+            .task
+            .state,
+        "todo"
+    );
+    assert_eq!(replacement.creates.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn a_direct_save_checks_the_entry_even_before_the_window_refreshes(cx: &mut TestAppContext) {
+    let original = Machines::legacy();
+    let replacement = Machines::new();
+    let old_server = CadetService::new(original.studio());
+    let new_server = CadetService::new(replacement.studio());
+    let task = old_server
+        .create_task("work", draft("Check orders"), today())
+        .unwrap()
+        .created;
+    std::fs::write(
+        replacement.root().join("work/WRK-1.md"),
+        &original.work_files()[0],
+    )
+    .unwrap();
+    point_orders_at(&original.mac(), &original.url());
+
+    let mut desk = Desk::open(&original, cx);
+    desk.wait("the explicit entry to require direct writes", |view| {
+        view.model()
+            .project_snapshot("orders")
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|remote| matches!(remote.queue, TaskQueue::Unsupported))
+    });
+    let row = desk.wait_task("orders", "Check orders");
+    assert_eq!(row.uid, task.uid);
+    desk.open_task(&row);
+    desk.type_title("Draft for the original server");
+    point_orders_at(&original.mac(), &replacement.url());
+    desk.act(|view, window, cx| view.commit_detail_title(window, cx));
+    desk.wait("the direct save to settle", |view| {
+        view.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    assert_eq!(desk.typed_title(), "Draft for the original server");
+    assert_eq!(
+        new_server
+            .load_task_detail("work", &task.uid)
+            .unwrap()
+            .task
+            .title,
+        "Check orders"
+    );
+    assert_eq!(replacement.creates.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn a_local_save_failure_restores_the_row_and_keeps_the_typed_title(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service
+        .create_task("own", draft("Pick up samples"), today())
+        .unwrap();
+    let mut desk = Desk::open(&machines, cx);
+    let task = desk.wait_task("own", "Pick up samples");
+    desk.open_task(&task);
+    let directory = machines.root().join("own");
+    let permissions = std::fs::metadata(&directory).unwrap().permissions();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut shown = false;
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Pick up chilled samples", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+        shown = find(view, "own", "Pick up chilled samples").is_some();
+    });
+    desk.wait("the local failure", |view| view.active_requests() == 0);
+    std::fs::set_permissions(&directory, permissions).unwrap();
+    assert!(shown);
+    assert_eq!(desk.task("own", "Pick up samples").uid, task.uid);
+    assert_eq!(desk.typed_title(), "Pick up chilled samples");
+    assert!(desk.read(|view| {
+        view.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Permission denied"))
+    }));
+}
+
+#[gpui::test]
+fn offline_window_changes_survive_closing_and_use_the_same_task_identity(cx: &mut TestAppContext) {
+    let mut machines = Machines::new();
+    let file = machines.root().join("work/project.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{config}\n[[fields]]\nname = \"packed\"\ntype = \"bool\"\n"),
+    )
+    .unwrap();
+    machines.stop();
+    machines.restart();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let existing = desk.task(WORK, "first of work");
+    let server = CadetService::new(machines.studio());
+    let to_delete = server
+        .create_task("work", draft("delete from the list"), today())
+        .unwrap();
+    desk.act(|window, _, cx| window.request_refresh_workspace(cx));
+    desk.wait_task(WORK, "delete from the list");
+    let delete = desk.task(WORK, "delete from the list");
+    machines.stop();
+
+    let mut created = None;
+    desk.act(|view, window, cx| {
+        view.select_nav(NavTarget::Project(WORK.into()), window, cx);
+        view.request_create_task(WORK.into(), draft("pack lunch"), cx);
+        let task = find(view, WORK, "pack lunch").expect("visible in the request turn");
+        assert_eq!(task.key.number, 0);
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                priority: Some(Priority::High),
+                due: Some(Some("2026-08-12".into())),
+                ..Default::default()
+            },
+            cx,
+        );
+        view.request_tag_change(
+            task.clone(),
+            TagChange {
+                add: vec!["trip".into()],
+                remove: Vec::new(),
+            },
+            cx,
+        );
+        view.request_move_task(task.clone(), "doing".into(), cx);
+        view.request_delete_task(delete, cx);
+        let row = view.model().detail_row(&task).unwrap();
+        assert_eq!(
+            (
+                row.summary.state.as_str(),
+                row.summary.priority,
+                row.summary.due.as_deref()
+            ),
+            ("doing", Priority::High, Some("2026-08-12"))
+        );
+        assert_eq!(row.summary.tags, ["trip"]);
+        assert!(find(view, WORK, "delete from the list").is_none());
+        created = Some(task);
+    });
+    let created = created.unwrap();
+    desk.open_task(&created);
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("pack lunch and water", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+        view.set_detail_body_editing(true, window, cx);
+    });
+    desk.cx.simulate_input("Bring a reusable bottle.");
+    desk.act(|view, window, cx| {
+        view.commit_detail_body(true, window, cx);
+        view.set_detail_bool_field("packed", true, window, cx);
+        view.request_add_prerequisite(existing.uid.clone(), cx);
+        view.request_parent_change(created.clone(), None, Some(existing.uid.clone()), cx);
+    });
+    wait_saved(&mut desk, &machines, 10);
+    assert!(desk.read(|view| {
+        let row = view.model().detail_row(&created).unwrap();
+        !row.is_eligible && row.waits[0].uid == existing.uid
+    }));
+    desk.click("detail-add-sub-task");
+    desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
+    let form = desk.read(|view| view.quick_create_view().unwrap());
+    desk.cx.update(|window, cx| {
+        form.update(cx, |form, cx| {
+            form.title_input().update(cx, |input, cx| {
+                input.set_value("Wash the bottle", window, cx);
+            })
+        });
+    });
+    desk.keys("cmd-enter");
+    let child = desk.wait_task(WORK, "Wash the bottle");
+    desk.wait("the new sub-task form to close", |view| {
+        view.quick_create_view().is_none()
+    });
+    desk.act(|view, _, cx| {
+        let row = view.model().detail_row(&child).unwrap();
+        assert_eq!(row.summary.parent, TaskUid::parse(&created.uid));
+        view.request_complete_task(child.clone(), cx);
+        assert!(view.model().detail_row(&child).unwrap().is_terminal);
+    });
+    wait_saved(&mut desk, &machines, 12);
+
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    assert!(
+        desk.cx.windows().is_empty(),
+        "dirty editor: {}; leave dialog: {:?}; {}",
+        desk.read(|view| view.detail_has_unsaved_edits()),
+        desk.view.read_with(&desk.cx, |view, cx| view
+            .leave_dialog()
+            .map(|dialog| dialog.read(cx).step().clone())),
+        desk.describe()
+    );
+    drop(desk);
+    let mut reopened = Desk::open(&machines, cx);
+    let shown = reopened.wait_task(WORK, "pack lunch and water");
+    assert_eq!(
+        (shown.uid.as_str(), shown.key.number),
+        (created.uid.as_str(), 0)
+    );
+    reopened.open_task(&shown);
+    assert!(reopened.read(|view| {
+        let row = view.model().detail_row(&child).unwrap();
+        row.is_terminal && row.summary.parent == TaskUid::parse(&created.uid)
+    }));
+    assert_eq!(
+        reopened.read(|view| {
+            let task = &view.detail_editor().unwrap().detail.task;
+            (
+                task.depends_on.clone(),
+                task.parent.clone(),
+                task.body.clone(),
+                task.fields.get("packed").cloned(),
+            )
+        }),
+        (
+            vec![existing.uid.clone()],
+            TaskUid::parse(&existing.uid),
+            "Bring a reusable bottle.".into(),
+            Some(FieldValue::Bool(true))
+        )
+    );
+    machines.restart();
+    reopened.act(|view, _, cx| view.request_refresh_workspace(cx));
+    wait_saved(&mut reopened, &machines, 0);
+    reopened.wait("the assigned number on the open page", |view| {
+        matches!(&view.model().route, Route::Detail(task) if task.uid == created.uid && task.key.number > 0)
+    });
+    let tasks = server.load_project("work", today()).unwrap().tasks;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|row| row.summary.uid.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            created.uid.as_str(),
+            existing.uid.as_str(),
+            child.uid.as_str()
+        ]
+        .into()
+    );
+    assert_ne!(created.uid, to_delete.created.uid);
+    assert_eq!(machines.work_files().len(), 3);
+    let written = server.load_task_detail("work", &created.uid).unwrap().task;
+    assert_eq!(written.title, "pack lunch and water");
+    assert_eq!(written.body.trim(), "Bring a reusable bottle.");
+    assert_eq!(written.fields.get("packed"), Some(&FieldValue::Bool(true)));
+    assert_eq!(written.priority, Priority::High);
+    assert_eq!(written.due.as_deref(), Some("2026-08-12"));
+    assert_eq!(written.tags, ["trip"]);
+    assert_eq!(written.state, "doing");
+    assert_eq!(written.parent, TaskUid::parse(&existing.uid));
+    assert_eq!(written.depends_on, [existing.uid]);
+    let written_child = server.load_task_detail("work", &child.uid).unwrap().task;
+    assert_eq!(written_child.state, "done");
+    assert_eq!(written_child.parent, Some(written.uid));
+    assert_eq!(machines.creates.load(Ordering::SeqCst), 12);
+}
+
+#[gpui::test]
+fn a_silent_project_does_not_delay_other_projects_or_window_actions(cx: &mut TestAppContext) {
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    for mode in [Mode::Serve, Mode::Delayed] {
+        let (title, state) = if mode == Mode::Serve {
+            ("quick", "doing")
+        } else {
+            ("slow", "done")
+        };
+        machines.set_mode(mode);
+        if mode == Mode::Delayed {
+            let requests = machines.requests.load(Ordering::SeqCst);
+            desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+            desk.wait_for(
+                "a request at the delayed server",
+                Duration::from_secs(2),
+                |_| machines.requests.load(Ordering::SeqCst) > requests,
+            );
+        }
+        let started = Instant::now();
+        let task = desk.task(WORK, "first of work");
+        desk.act(|view, _, cx| {
+            view.request_move_task(task.clone(), state.into(), cx);
+            assert_eq!(view.model().detail_row(&task).unwrap().summary.state, state);
+        });
+        let elapsed = started.elapsed();
+        eprintln!("{title} server: state shown in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2));
+        if mode == Mode::Serve {
+            wait_saved(&mut desk, &machines, 0);
+        }
+    }
+
+    machines.set_mode(Mode::WorkPutHeld);
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait("the silent project to accept a write", |_| {
+        machines.faults.silent.load(Ordering::SeqCst) > 0
+    });
+    desk.act(|view, _, cx| {
+        view.request_create_task(BASE.into(), draft("independent project"), cx);
+        assert!(find(view, BASE, "independent project").is_some());
+        view.request_refresh_workspace(cx);
+    });
+    desk.wait_for(
+        "the independent project to receive its number",
+        Duration::from_secs(8),
+        |view| find(view, BASE, "independent project").is_some_and(|task| task.key.number > 0),
+    );
+    machines.stop();
+    assert_eq!(machines.creates.load(Ordering::SeqCst), 3);
+}
+
+#[gpui::test]
+fn a_foreground_refresh_cannot_hide_a_number_assigned_afterwards(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    machines.set_mode(Mode::WorkPutHeld);
+    desk.act(|view, _, cx| {
+        view.request_create_task(WORK.into(), draft("Print shipping labels"), cx);
+    });
+    let task = desk.wait_task(WORK, "Print shipping labels");
+    assert_eq!(task.key.number, 0);
+    desk.open_task(&task);
+    desk.wait("the pending create request to reach the gateway", |_| {
+        machines.faults.silent.load(Ordering::SeqCst) == 1
+    });
+    let cached_at = |view: &cadet_desktop::window::CadetWindow| {
+        view.model()
+            .project_snapshot(WORK)
+            .and_then(|p| p.remote.as_ref()?.synced_ms)
+    };
+    let previous = desk.read(cached_at);
+    desk.act(|view, _, cx| view.request_refresh_project(WORK, cx));
+    desk.wait(
+        "the foreground read to finish while the write waits",
+        |view| cached_at(view) > previous,
+    );
+    machines.set_mode(Mode::Serve);
+    desk.wait_for("the assigned number without another refresh", Duration::from_secs(3), |view| {
+        matches!(&view.model().route, Route::Detail(open) if open.uid == task.uid && open.key.number > 0)
+    });
+    assert_eq!(machines.creates.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
+fn a_dirty_editor_keeps_its_original_base_across_project_refresh(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("my draft");
+    machines.edit_work_file("first of work", "written by someone else");
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait("the external change in the dirty editor", |view| {
+        view.detail_editor()
+            .is_some_and(|editor| editor.conflict.is_some())
+    });
+    desk.act(|view, window, cx| view.commit_detail_title(window, cx));
+    desk.wait("the saved draft behind the conflict icon", |_| {
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue
+                    .change
+                    .after()
+                    .is_some_and(|task| task.title == "my draft")
+            })
+    });
+    assert!(machines.work_files()[0].contains("written by someone else"));
+}
+
+#[gpui::test]
+fn task_sync_can_take_back_a_change_and_wake_a_paused_project(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    machines.set_mode(Mode::WorkBusy);
+    desk.act(|view, _, cx| {
+        view.request_create_task(WORK.into(), draft("withdraw this order"), cx);
+        view.request_create_task(WORK.into(), draft("send this order"), cx);
+    });
+    wait_saved(&mut desk, &machines, 2);
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    let change = queue
+        .waiting_changes()
+        .unwrap()
+        .into_iter()
+        .find(|change| change.change.task().title == "withdraw this order")
+        .unwrap();
+    assert!(change.can_take_back);
+    let future =
+        jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() + 30_000)
+            .unwrap();
+    desk.wait("the long artificial pause", |_| {
+        cadet_sources::outbox::sync_project(&queue, &change.project, future, &|_| {})
+            .is_ok_and(|step| matches!(step, cadet_app::outbox::SyncStep::Blocked { .. }))
+    });
+    desk.click("titlebar-sync-status");
+    desk.click(&format!("take-back-{}", change.id.as_str()));
+    desk.wait("a withdrawal to leave the workspace", |view| {
+        find(view, WORK, "withdraw this order").is_none()
+    });
+    machines.set_mode(Mode::Serve);
+    desk.click("sync-try-studio/work");
+    desk.wait_for(
+        "the paused edit to settle",
+        Duration::from_secs(5),
+        |view| find(view, WORK, "send this order").is_some_and(|task| task.key.number > 0),
+    );
+    assert_eq!(machines.work_files().len(), 2);
+}
+
+#[gpui::test]
+fn using_mine_while_refreshing_keeps_the_other_fields(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let task = desk.task(WORK, "first of work");
+    let server = CadetService::new(machines.studio());
+    server
+        .change_task(
+            "work",
+            &task.uid,
+            TaskChanges {
+                title: Some("fresh title".into()),
+                priority: Some(Priority::Low),
+                ..Default::default()
+            },
+            &Default::default(),
+            today(),
+        )
+        .unwrap();
+
+    desk.act(|view, _, cx| {
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                priority: Some(Priority::High),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    desk.wait("the conflict to be projected", |view| {
+        view.model()
+            .detail_row(&task)
+            .is_some_and(|row| row.summary.priority == Priority::Low)
+            && Outbox::open(&machines.mac())
+                .unwrap()
+                .problems()
+                .unwrap()
+                .len()
+                == 1
+    });
+    let issue = Outbox::open(&machines.mac())
+        .unwrap()
+        .problems()
+        .unwrap()
+        .remove(0);
+    desk.click("titlebar-sync-status");
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.click(&format!("sync-retry-{}", issue.id.as_str()));
+    wait_saved(&mut desk, &machines, 0);
+    desk.wait("both edits", |view| {
+        view.model().detail_row(&task).is_some_and(|row| {
+            row.summary.priority == Priority::High && row.summary.title == "fresh title"
+        })
+    });
+    let written = server.load_task_detail("work", &task.uid).unwrap().task;
+    assert_eq!(
+        (written.title.as_str(), written.priority),
+        ("fresh title", Priority::High)
+    );
+}
+
+#[gpui::test]
+fn use_mine_checks_the_value_shown_in_the_comparison(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let task = desk.task(WORK, "first of work");
+    let server = CadetService::new(machines.studio());
+    let set_title = |title: &str| {
+        server
+            .change_task(
+                "work",
+                &task.uid,
+                TaskChanges {
+                    title: Some(title.into()),
+                    ..Default::default()
+                },
+                &Default::default(),
+                today(),
+            )
+            .unwrap()
+    };
+    set_title("First server title");
+    desk.act(|view, _, cx| {
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                title: Some("My title".into()),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    desk.wait_task(WORK, "First server title");
+    let issue = queue.problems().unwrap().remove(0);
+    desk.click("titlebar-sync-status");
+    set_title("Newer server title");
+    desk.click(&format!("sync-retry-{}", issue.id.as_str()));
+    desk.wait_task(WORK, "Newer server title");
+    let next = queue.problems().unwrap().remove(0);
+    assert_ne!(next.id, issue.id);
+    assert_eq!(next.retry_action, Some(ProblemResolution::UseMine));
+    assert_eq!(
+        server
+            .load_task_detail("work", &task.uid)
+            .unwrap()
+            .task
+            .title,
+        "Newer server title"
+    );
+}
+
+#[gpui::test]
+fn when_the_server_knows_of_a_new_child_the_problem_offers_close_anyway(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let parent = desk.task(WORK, "first of work");
+    let server = CadetService::new(machines.studio());
+    let mut child = draft("unseen child");
+    child.parent = TaskUid::parse(&parent.uid);
+    server.create_task("work", child, today()).unwrap();
+
+    desk.act(|view, _, cx| {
+        view.request_complete_task(parent.clone(), cx);
+        assert_eq!(
+            view.model().detail_row(&parent).unwrap().summary.state,
+            "done"
+        );
+    });
+    desk.wait("the close question from the server", |_| {
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.retry_action == Some(ProblemResolution::CloseAnyway))
+    });
+    let issue = Outbox::open(&machines.mac())
+        .unwrap()
+        .problems()
+        .unwrap()
+        .remove(0);
+    desk.click("titlebar-sync-status");
+    desk.click(&format!("sync-retry-{}", issue.id.as_str()));
+    desk.wait("the forced close to reach the server", |_| {
+        server
+            .load_task_detail("work", &parent.uid)
+            .unwrap()
+            .task
+            .state
+            == "done"
+    });
+    wait_saved(&mut desk, &machines, 0);
+}
+
+#[gpui::test]
+fn an_offline_move_asks_for_its_hold_reason_before_saving(cx: &mut TestAppContext) {
+    let mut machines = Machines::new();
+    let config_file = machines.root().join("work/project.toml");
+    let config = std::fs::read_to_string(&config_file).unwrap().replace(
+        "states = [\"todo\", \"doing\", \"done\"]",
+        "states = [\"todo\", \"doing\", \"blocked\", \"done\"]",
+    );
+    std::fs::write(&config_file, format!("{config}\n[rules]\nrequire_hold_reason = true\n\n[[fields]]\nname = \"hold_reason\"\ntype = \"str\"\n")).unwrap();
+    machines.stop();
+    machines.restart();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let task = desk.task(WORK, "first of work");
+    machines.stop();
+    desk.act(|view, _, cx| view.request_move_task(task.clone(), "blocked".into(), cx));
+    assert_eq!(
+        desk.read(|view| view
+            .model()
+            .detail_row(&task)
+            .unwrap()
+            .summary
+            .state
+            .clone()),
+        "todo"
+    );
+    desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
+    desk.cx.simulate_input("Waiting for the delivery slip");
+    desk.click("hold-reason-save");
+    wait_saved(&mut desk, &machines, 1);
+    let reason = FieldValue::Str("Waiting for the delivery slip".into());
+    assert!(desk.read(|view| {
+        let row = view.model().detail_row(&task).unwrap();
+        row.summary.state == "blocked" && row.summary.fields.get("hold_reason") == Some(&reason)
+    }));
+    machines.restart();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    wait_saved(&mut desk, &machines, 0);
+    let task = CadetService::new(machines.studio())
+        .load_task_detail("work", &task.uid)
+        .unwrap()
+        .task;
+    assert_eq!(task.state, "blocked");
+    assert_eq!(task.fields.get("hold_reason"), Some(&reason));
+}
+
+#[gpui::test]
+fn crashed_window_process(cx: &mut TestAppContext) {
+    let Some(home) = std::env::var_os("CADET_WINDOW_CRASH_TEST_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let mut desk = Desk::open_home(home.clone(), cx);
+    ready(&mut desk);
+    desk.act(|view, _, cx| {
+        view.request_create_task(WORK.into(), draft("saved across crash"), cx);
+    });
+    desk.wait("the queued create on disk", |view| {
+        find(view, WORK, "saved across crash").is_some()
+            && Outbox::open(&home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .len()
+                == 1
+    });
+    std::fs::write(home.join("ready-to-stop-window"), "ready").unwrap();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let _ = hold.recv_timeout(Duration::from_secs(12));
+    drop(release);
+}
+
+#[gpui::test]
+fn a_real_window_process_can_die_before_the_request_or_before_its_answer(cx: &mut TestAppContext) {
+    for arrived in [false, true] {
+        let mut machines = Machines::new();
+        let mut desk = Desk::with_source(&machines, cx);
+        ready(&mut desk);
+        desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+        assert!(desk.cx.windows().is_empty());
+        drop(desk);
+        machines.set_mode(if arrived {
+            Mode::CreateUnanswered
+        } else {
+            Mode::Held
+        });
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_sync::crashed_window_process",
+                "--test-threads=4",
+            ])
+            .env("CADET_WINDOW_CRASH_TEST_HOME", machines.mac())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let reached = loop {
+            let ready = machines.mac().join("ready-to-stop-window").exists();
+            let written = machines
+                .work_files()
+                .iter()
+                .any(|text| text.contains("saved across crash"));
+            if ready && written == arrived {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::park_timeout(Duration::from_millis(5));
+        };
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        assert!(
+            reached,
+            "child did not reach the crash boundary (arrived={arrived})"
+        );
+        killed.unwrap();
+        assert!(!status.success());
+        assert_eq!(
+            machines.faults.task_puts_arrived.load(Ordering::SeqCst),
+            1 + usize::from(arrived)
+        );
+
+        machines.stop();
+        machines.set_mode(Mode::Serve);
+        machines.restart();
+        let mut desk = Desk::open(&machines, cx);
+        desk.wait_task(WORK, "saved across crash");
+        desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+        wait_saved(&mut desk, &machines, 0);
+        desk.wait("the same new task with a number", |view| {
+            find(view, WORK, "saved across crash").is_some_and(|task| task.key.number > 0)
+        });
+        assert_eq!(
+            machines
+                .work_files()
+                .iter()
+                .filter(|text| text.contains("saved across crash"))
+                .count(),
+            1
+        );
+        assert_eq!(machines.creates.load(Ordering::SeqCst), 2);
+        desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+        assert!(desk.cx.windows().is_empty());
+    }
+}
+
+#[gpui::test]
+fn mixes_window_actions_with_lost_answers_until_the_server_and_list_agree(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let initial = desk.task(WORK, "first of work");
+    let mut expected = std::collections::BTreeMap::new();
+    let mut random = 17_u64;
+    machines.set_mode(Mode::WorkBusy);
+    for n in 0..15 {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let number = (random >> 25) % 4;
+        let title = format!("order {n}");
+        let priority = [
+            Priority::High,
+            Priority::Low,
+            Priority::Normal,
+            Priority::High,
+        ][number as usize]
+            .clone();
+        let done = number == 0;
+        let tags = vec![format!("batch-{number}")];
+        desk.act(|view, _, cx| {
+            view.request_create_task(WORK.into(), draft(&title), cx);
+            let task = find(view, WORK, &title).unwrap();
+            view.request_triage_update(
+                task.clone(),
+                TaskChanges {
+                    priority: Some(priority.clone()),
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.request_tag_change(
+                task.clone(),
+                TagChange {
+                    add: tags.clone(),
+                    remove: Vec::new(),
+                },
+                cx,
+            );
+            if done {
+                view.request_complete_task(task.clone(), cx);
+            }
+            let row = view.model().detail_row(&task).unwrap();
+            assert_eq!(row.summary.tags, tags);
+            assert_eq!(row.summary.priority, priority);
+            assert_eq!(row.is_terminal, done);
+            expected.insert(task.uid, (title, priority, tags, done));
+        });
+    }
+    desk.act(|view, _, cx| {
+        view.request_delete_task(initial, cx);
+    });
+    desk.wait("the project to report busy", |_| {
+        machines.faults.busy.load(Ordering::SeqCst) > 0
+    });
+    machines.set_mode(Mode::LoseWriteAnswer);
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait("a successful write whose answer was lost", |_| {
+        machines.faults.lost.load(Ordering::SeqCst) > 0
+    });
+    machines.set_mode(Mode::Serve);
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    wait_saved(&mut desk, &machines, 0);
+    let show = |snapshot: cadet_desktop::service::ProjectSnapshot| {
+        snapshot
+            .tasks
+            .into_iter()
+            .map(|row| {
+                (
+                    row.summary.uid,
+                    (
+                        row.summary.title,
+                        row.summary.priority,
+                        row.summary.tags,
+                        row.is_terminal,
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let actual = CadetService::new(machines.studio())
+        .load_project("work", today())
+        .unwrap();
+    assert_eq!(show(actual), expected);
+    assert_eq!(
+        desk.read(|view| show(view.model().project_snapshot(WORK).unwrap().clone())),
+        expected
+    );
+    assert_eq!(
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[gpui::test]
+fn a_deleted_task_surfaces_a_problem_and_drop_requires_confirmation(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let task = desk.task(WORK, "first of work");
+    CadetService::new(machines.studio())
+        .delete_task("work", &task.uid, today())
+        .unwrap();
+    desk.act(|view, _, cx| {
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                priority: Some(Priority::High),
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(
+            view.model().detail_row(&task).unwrap().summary.priority,
+            Priority::High
+        );
+    });
+    desk.wait("the deleted-task problem", |_| {
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue.reason == "the task was deleted on the server"
+                    && issue.change.task().uid.as_str() == task.uid
+                    && issue.retry_action.is_none()
+            })
+    });
+    desk.wait("the task to leave the list", |view| {
+        view.model().detail_row(&task).is_none()
+    });
+    desk.click("titlebar-sync-status");
+    let id = Outbox::open(&machines.mac())
+        .unwrap()
+        .problems()
+        .unwrap()
+        .remove(0)
+        .id;
+    desk.click(&format!("sync-drop-{}", id.as_str()));
+    assert_eq!(
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .len(),
+        1
+    );
+    desk.click("sync-confirm-drop");
+    desk.wait("confirmed drop", |_| {
+        Outbox::open(&machines.mac())
+            .unwrap()
+            .problems()
+            .unwrap()
+            .is_empty()
+    });
+}
