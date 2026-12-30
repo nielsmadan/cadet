@@ -141,7 +141,8 @@ rewrites it when the stored value is already at least the current mark.
 - Key reservations (`cadet add`, `cadet transfer` target allocation, and server key reservations)
   take a bounded exclusive lock on the project folder on Unix (5-second wait, returning
   `ProjectBusy` if still held; process-local fallback elsewhere), read `high-water.toml`,
-  atomically replace it via a hidden sibling `.tmp` file with the next monotonic number, and record
+  atomically replace it via a hidden sibling temporary file (`.cadet-<pid>-<id>.tmp`, the same name
+  task writes use) with the next monotonic number, and record
   the mark before writing any task file.
 - Explicit deletions (`cadet rm`), `cadet doctor accept-missing`, transfers, adoptions, and
   renumberings persist the high-water mark so deleting the highest-numbered task and rebuilding
