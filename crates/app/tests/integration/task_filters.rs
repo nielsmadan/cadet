@@ -216,7 +216,10 @@ fn inspect_missing_retains_unscanned_added_tasks_under_include_filter() {
     );
     let keep = app.add("Keep").unwrap();
     app.reconcile(1_000).unwrap();
+    let loose = dir.path().join("loose.md");
+    std::fs::write(&loose, "---\ntitle: Loose\nstate: todo\n---\n").unwrap();
     let added = app.add("Unscanned").unwrap();
+    std::fs::remove_file(&loose).unwrap();
     std::fs::remove_file(dir.path().join("unscanned.md")).unwrap();
 
     let inspection = app.inspect_missing().unwrap();

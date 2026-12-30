@@ -579,14 +579,73 @@ pub(crate) fn lock_project(reg: &Registry, project: &Project) -> std::io::Result
     reg.lock_tasks(project, |limit| announce_wait(&project.id, limit))
 }
 
+fn lock_project_until(
+    reg: &Registry,
+    project: &Project,
+    deadline: std::time::Instant,
+    announced: bool,
+) -> std::io::Result<std::fs::File> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    reg.lock_tasks_for(project, remaining, |limit| {
+        if !announced {
+            announce_wait(&project.id, limit);
+        }
+    })
+}
+
+type SharedReadResult<T> = Result<Option<(T, Vec<String>)>, Box<dyn std::error::Error>>;
+
+fn try_markdown_read_shared<T>(
+    reg: &Registry,
+    project: &Project,
+    deadline: std::time::Instant,
+    announced: &mut bool,
+    stderr: &mut Vec<String>,
+    f: impl FnOnce(&App, &mut Vec<String>) -> Result<T, Box<dyn std::error::Error>>,
+) -> SharedReadResult<T> {
+    if project.backend != BackendKind::Markdown {
+        return Ok(None);
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let lock = reg.lock_tasks_shared_for(project, remaining, |limit| {
+        if !*announced {
+            *announced = true;
+            announce_wait(&project.id, limit);
+        }
+    })?;
+    let Ok(Some(app)) = cadet_sources::open_local_markdown_read_only(reg, project, &lock) else {
+        return Ok(None);
+    };
+    match app.reconcile_read_only() {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            drop(lock);
+            drop(app);
+            return Ok(None);
+        }
+    }
+    let res = f(&app, stderr);
+    let mut trailing = Vec::new();
+    collect_warnings(&app, &mut trailing);
+    drop(lock);
+    drop(app);
+    match res {
+        Ok(value) => Ok(Some((value, trailing))),
+        Err(err) => {
+            stderr.extend(trailing);
+            Err(err)
+        }
+    }
+}
+
 pub(crate) fn lock_project_id(reg: &Registry, id: &str) -> std::io::Result<std::fs::File> {
     cadet_registry::lock_project(&reg.root, id, |limit| announce_wait(id, limit))
 }
 
 pub(crate) fn announce_wait(id: &str, limit: std::time::Duration) {
+    let secs = limit.as_secs() + u64::from(limit.subsec_nanos() > 0);
     output::write_stderr_line(&format!(
-        "waiting up to {}s for the lock on project `{id}`",
-        limit.as_secs()
+        "waiting up to {secs}s for the lock on project `{id}`"
     ));
 }
 
@@ -1185,9 +1244,32 @@ fn list_project(
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    let warnings = collect_reconcile_warnings(&report, stderr);
+    list_project_reconciled(
+        project,
+        app,
+        &report,
+        options,
+        today,
+        all_projects,
+        allow_offline,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_project_reconciled(
+    project: &Project,
+    app: &App,
+    report: &ReconcileReport,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    all_projects: bool,
+    allow_offline: bool,
+    stderr: &mut Vec<String>,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
+    let warnings = collect_reconcile_warnings(report, stderr);
     if options.unowned || options.eligible {
-        let res = require_complete_ownership_scan(&report);
+        let res = require_complete_ownership_scan(report);
         if all_projects {
             res.map_err(|error| format!("project `{}`: {error}", project.id))?;
         } else {
@@ -1390,30 +1472,42 @@ fn show_task(
     req: ShowRequest<'_>,
     stderr: &mut Vec<String>,
 ) -> Result<ShowOutcome, Box<dyn std::error::Error>> {
-    let ShowRequest {
-        raw_key,
-        prefix_assumed_keys,
-        now,
-        json,
-    } = req;
     let allow_offline = project.backend == BackendKind::Remote;
-    let report = match app.reconcile(now) {
+    let report = match app.reconcile(req.now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
             return Ok(ShowOutcome::Ready(Box::new(load_show_task_cached(
                 names,
                 project,
                 app,
-                raw_key,
-                json,
+                req.raw_key,
+                req.json,
                 OfflineReason::from_app(&e),
                 stderr,
             )?)));
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
+    show_task_reconciled(names, project, app, &report, req, allow_offline, stderr)
+}
+
+fn show_task_reconciled(
+    names: &ProjectNames,
+    project: &Project,
+    app: &App,
+    report: &ReconcileReport,
+    req: ShowRequest<'_>,
+    allow_offline: bool,
+    stderr: &mut Vec<String>,
+) -> Result<ShowOutcome, Box<dyn std::error::Error>> {
+    let ShowRequest {
+        raw_key,
+        prefix_assumed_keys,
+        now: _,
+        json,
+    } = req;
     check_fresh_remote_prefix(names, project, app, prefix_assumed_keys)?;
-    let warnings = collect_reconcile_warnings(&report, stderr);
+    let warnings = collect_reconcile_warnings(report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
         let k = match lookup::resolve(app, names, raw_key, Titles::Match)? {
@@ -1563,7 +1657,6 @@ fn render_transferred_show(
                 } else {
                     match find_project(reg, &target_id)? {
                         Some(target_project) => {
-                            let lock = lock_project(reg, &target_project)?;
                             type LiveDetail = (
                                 Task,
                                 Priority,
@@ -1571,32 +1664,70 @@ fn render_transferred_show(
                                 Option<TaskHierarchy>,
                                 Vec<String>,
                             );
-                            let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
-                                let app = open_app_with_remote(
-                                    reg,
-                                    &target_project,
-                                    &lock,
-                                    None,
-                                    &mut stderr,
-                                )?;
-                                let report = app.reconcile(now)?;
-                                let mut warnings = collect_reconcile_warnings(&report, &mut stderr);
-                                collect_warnings(&app, &mut stderr);
-                                let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
-                                let deps = app.task_dependencies(&live)?;
-                                let hierarchy = app.task_hierarchy(&live)?;
-                                for w in &hierarchy.warnings {
-                                    collect_note(&format!("⚠ {w}"), &mut stderr);
-                                    if !warnings.contains(w) {
-                                        warnings.push(w.clone());
+                            let load_live =
+                                |app: &App,
+                                 report: &ReconcileReport,
+                                 task: &Task,
+                                 stderr: &mut Vec<String>|
+                                 -> Result<LiveDetail, Box<dyn std::error::Error>> {
+                                    let mut warnings =
+                                        collect_reconcile_warnings(report, stderr);
+                                    collect_warnings(app, stderr);
+                                    let live = app
+                                        .get_by_uid(&resolved.uid)?
+                                        .unwrap_or_else(|| task.clone());
+                                    let deps = app.task_dependencies(&live)?;
+                                    let hierarchy = app.task_hierarchy(&live)?;
+                                    for w in &hierarchy.warnings {
+                                        collect_note(&format!("⚠ {w}"), stderr);
+                                        if !warnings.contains(w) {
+                                            warnings.push(w.clone());
+                                        }
                                     }
+                                    let default_priority = project_default_priority(app);
+                                    Ok((live, default_priority, deps, Some(hierarchy), warnings))
+                                };
+                            let deadline =
+                                std::time::Instant::now() + cadet_registry::PROJECT_LOCK_WAIT_LIMIT;
+                            let mut announced = false;
+                            let shared = match try_markdown_read_shared(
+                                reg,
+                                &target_project,
+                                deadline,
+                                &mut announced,
+                                &mut stderr,
+                                |app, stderr| {
+                                    load_live(app, &ReconcileReport::default(), &task, stderr)
+                                },
+                            ) {
+                                Ok(shared) => shared,
+                                Err(err) => {
+                                    output::write_stderr_lines(&stderr);
+                                    return Err(err);
                                 }
-                                let default_priority = project_default_priority(&app);
-                                Ok((live, default_priority, deps, Some(hierarchy), warnings))
-                            })();
-                            drop(lock);
-                            output::write_stderr_lines(&stderr);
-                            res?
+                            };
+                            if let Some((detail, trailing)) = shared {
+                                stderr.extend(trailing);
+                                output::write_stderr_lines(&stderr);
+                                detail
+                            } else {
+                                let lock =
+                                    lock_project_until(reg, &target_project, deadline, announced)?;
+                                let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
+                                    let app = open_app_with_remote(
+                                        reg,
+                                        &target_project,
+                                        &lock,
+                                        None,
+                                        &mut stderr,
+                                    )?;
+                                    let report = app.reconcile(now)?;
+                                    load_live(&app, &report, &task, &mut stderr)
+                                })();
+                                drop(lock);
+                                output::write_stderr_lines(&stderr);
+                                res?
+                            }
                         }
                         None => (*task, Priority::Normal, Vec::new(), None, Vec::new()),
                     }
@@ -2243,8 +2374,39 @@ fn tree_task(
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
+    tree_task_reconciled(
+        reg,
+        names,
+        project,
+        app,
+        &report,
+        raw_key,
+        all,
+        all_projects,
+        prefix_assumed_keys,
+        json,
+        allow_offline,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_task_reconciled(
+    reg: &Registry,
+    names: &ProjectNames,
+    project: &Project,
+    app: &App,
+    report: &ReconcileReport,
+    raw_key: Option<&str>,
+    all: bool,
+    all_projects: bool,
+    prefix_assumed_keys: &[TaskKey],
+    json: bool,
+    allow_offline: bool,
+    stderr: &mut Vec<String>,
+) -> Result<TreePayload, Box<dyn std::error::Error>> {
     check_fresh_remote_prefix(names, project, app, prefix_assumed_keys)?;
-    let warnings = collect_reconcile_warnings(&report, stderr);
+    let warnings = collect_reconcile_warnings(report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<TreePayload, Box<dyn std::error::Error>> {
         let root_key = raw_key.map(|k| parse_key(reg, app, names, k)).transpose()?;
@@ -2391,73 +2553,121 @@ fn tree_all_projects(
     for project in &all_projects_list {
         let mut stderr = Vec::new();
         let allow_offline = project.backend == BackendKind::Remote;
-        let res = match lock_for_read(reg, project, allow_offline) {
-            Ok(ReadAccess::Locked(lock, has_cache)) => {
-                let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
-                    .and_then(|app| match app.reconcile(now) {
-                        Ok(report) => {
-                            let rw = collect_reconcile_warnings(&report, &mut stderr);
-                            collect_warnings(&app, &mut stderr);
-                            let cfg = app.load_cached_project().or_else(|_| app.load_project())?;
-                            let tasks = app.reconciled_tasks()?;
-                            let meta = app.last_scan_sub_task_meta();
-                            Ok((cfg, tasks, report.incomplete_scan, meta, rw, false, None))
+        let deadline = std::time::Instant::now() + cadet_registry::PROJECT_LOCK_WAIT_LIMIT;
+        let mut announced = false;
+        let shared = try_markdown_read_shared(
+            reg,
+            project,
+            deadline,
+            &mut announced,
+            &mut stderr,
+            |app, stderr| {
+                collect_warnings(app, stderr);
+                let cfg = app.load_cached_project().or_else(|_| app.load_project())?;
+                let tasks = app.reconciled_tasks()?;
+                let meta = app.last_scan_sub_task_meta();
+                Ok((cfg, tasks, false, meta, Vec::new(), false, None))
+            },
+        );
+        let res =
+            match shared {
+                Ok(Some((loaded, trailing))) => {
+                    stderr.extend(trailing);
+                    Ok(loaded)
+                }
+                Err(err) => Err(err),
+                Ok(None) => {
+                    let access = if project.backend == BackendKind::Markdown {
+                        lock_project_until(reg, project, deadline, announced)
+                            .map(|lock| ReadAccess::Locked(lock, false))
+                            .map_err(Into::into)
+                    } else {
+                        lock_for_read(reg, project, allow_offline)
+                    };
+                    match access {
+                        Ok(ReadAccess::Locked(lock, has_cache)) => {
+                            let res = open_app_for_read(
+                                reg,
+                                project,
+                                &lock,
+                                has_cache,
+                                None,
+                                &mut stderr,
+                            )
+                            .and_then(|app| match app.reconcile(now) {
+                                Ok(report) => {
+                                    let rw = collect_reconcile_warnings(&report, &mut stderr);
+                                    collect_warnings(&app, &mut stderr);
+                                    let cfg = app
+                                        .load_cached_project()
+                                        .or_else(|_| app.load_project())?;
+                                    let tasks = app.reconciled_tasks()?;
+                                    let meta = app.last_scan_sub_task_meta();
+                                    Ok((cfg, tasks, report.incomplete_scan, meta, rw, false, None))
+                                }
+                                Err(err) if allow_offline && err.is_unavailable() => {
+                                    let reason = OfflineReason::from_app(&err);
+                                    let (cfg, tasks, as_of_ms) = app.read_together(|| {
+                                        let cfg = app.load_cached_project()?;
+                                        let tasks = app.reconciled_tasks()?;
+                                        let as_of_ms = app.last_sync_ms()?;
+                                        Ok::<_, cadet_app::AppError>((cfg, tasks, as_of_ms))
+                                    })?;
+                                    collect_offline_warning(
+                                        project,
+                                        as_of_ms,
+                                        true,
+                                        reason,
+                                        &mut stderr,
+                                    );
+                                    Ok((
+                                        cfg,
+                                        tasks,
+                                        true,
+                                        cadet_core::ScanSubTaskMeta::default(),
+                                        Vec::new(),
+                                        true,
+                                        as_of_ms,
+                                    ))
+                                }
+                                Err(err) => Err(err.into()),
+                            });
+                            drop(lock);
+                            res
                         }
-                        Err(err) if allow_offline && err.is_unavailable() => {
-                            let reason = OfflineReason::from_app(&err);
-                            let (cfg, tasks, as_of_ms) = app.read_together(|| {
+                        Ok(ReadAccess::Cached { app }) => {
+                            let loaded = app.read_together(|| -> Result<_, cadet_app::AppError> {
                                 let cfg = app.load_cached_project()?;
                                 let tasks = app.reconciled_tasks()?;
                                 let as_of_ms = app.last_sync_ms()?;
-                                Ok::<_, cadet_app::AppError>((cfg, tasks, as_of_ms))
-                            })?;
-                            collect_offline_warning(project, as_of_ms, true, reason, &mut stderr);
-                            Ok((
-                                cfg,
-                                tasks,
-                                true,
-                                cadet_core::ScanSubTaskMeta::default(),
-                                Vec::new(),
-                                true,
-                                as_of_ms,
-                            ))
+                                Ok((cfg, tasks, as_of_ms))
+                            });
+                            match loaded {
+                                Ok((cfg, tasks, as_of_ms)) => {
+                                    collect_offline_warning(
+                                        project,
+                                        as_of_ms,
+                                        true,
+                                        OfflineReason::BusyLock,
+                                        &mut stderr,
+                                    );
+                                    Ok((
+                                        cfg,
+                                        tasks,
+                                        true,
+                                        cadet_core::ScanSubTaskMeta::default(),
+                                        Vec::new(),
+                                        true,
+                                        as_of_ms,
+                                    ))
+                                }
+                                Err(err) => Err(err.into()),
+                            }
                         }
-                        Err(err) => Err(err.into()),
-                    });
-                drop(lock);
-                res
-            }
-            Ok(ReadAccess::Cached { app }) => {
-                let loaded = app.read_together(|| -> Result<_, cadet_app::AppError> {
-                    let cfg = app.load_cached_project()?;
-                    let tasks = app.reconciled_tasks()?;
-                    let as_of_ms = app.last_sync_ms()?;
-                    Ok((cfg, tasks, as_of_ms))
-                });
-                match loaded {
-                    Ok((cfg, tasks, as_of_ms)) => {
-                        collect_offline_warning(
-                            project,
-                            as_of_ms,
-                            true,
-                            OfflineReason::BusyLock,
-                            &mut stderr,
-                        );
-                        Ok((
-                            cfg,
-                            tasks,
-                            true,
-                            cadet_core::ScanSubTaskMeta::default(),
-                            Vec::new(),
-                            true,
-                            as_of_ms,
-                        ))
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err.into()),
                 }
-            }
-            Err(err) => Err(err),
-        };
+            };
         output::write_stderr_lines(&stderr);
         match res {
             Ok((cfg, tasks, incomplete, meta, rw, cached, as_of_ms)) => {
@@ -2665,32 +2875,77 @@ fn list_all_projects(
     let allow_offline = !options.unowned && !options.eligible;
     for project in &reg.projects {
         let mut stderr = Vec::new();
-        let res = match lock_for_read(
+        let deadline = std::time::Instant::now() + cadet_registry::PROJECT_LOCK_WAIT_LIMIT;
+        let mut announced = false;
+        let shared = try_markdown_read_shared(
             reg,
             project,
-            project.backend == BackendKind::Remote && allow_offline,
-        ) {
-            Ok(ReadAccess::Locked(lock, has_cache)) => {
-                let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
-                    .and_then(|app| {
-                        let res =
-                            list_project(project, &app, options, today, now, true, &mut stderr);
-                        collect_warnings(&app, &mut stderr);
-                        res
-                    });
-                drop(lock);
-                res
+            deadline,
+            &mut announced,
+            &mut stderr,
+            |app, stderr| {
+                list_project_reconciled(
+                    project,
+                    app,
+                    &ReconcileReport::default(),
+                    options,
+                    today,
+                    true,
+                    false,
+                    stderr,
+                )
+            },
+        );
+        let res = match shared {
+            Ok(Some((tasks, trailing))) => {
+                stderr.extend(trailing);
+                Ok(tasks)
             }
-            Ok(ReadAccess::Cached { app }) => list_project_offline(
-                project,
-                &app,
-                options,
-                today,
-                true,
-                OfflineReason::BusyLock,
-                &mut stderr,
-            ),
             Err(err) => Err(err),
+            Ok(None) => {
+                let access = if project.backend == BackendKind::Markdown {
+                    lock_project_until(reg, project, deadline, announced)
+                        .map(|lock| ReadAccess::Locked(lock, false))
+                        .map_err(Into::into)
+                } else {
+                    lock_for_read(
+                        reg,
+                        project,
+                        project.backend == BackendKind::Remote && allow_offline,
+                    )
+                };
+                match access {
+                    Ok(ReadAccess::Locked(lock, has_cache)) => {
+                        let res =
+                            open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
+                                .and_then(|app| {
+                                    let res = list_project(
+                                        project,
+                                        &app,
+                                        options,
+                                        today,
+                                        now,
+                                        true,
+                                        &mut stderr,
+                                    );
+                                    collect_warnings(&app, &mut stderr);
+                                    res
+                                });
+                        drop(lock);
+                        res
+                    }
+                    Ok(ReadAccess::Cached { app }) => list_project_offline(
+                        project,
+                        &app,
+                        options,
+                        today,
+                        true,
+                        OfflineReason::BusyLock,
+                        &mut stderr,
+                    ),
+                    Err(err) => Err(err),
+                }
+            }
         };
         output::write_stderr_lines(&stderr);
         match res {
@@ -4021,12 +4276,22 @@ fn run_in_project(
                     | Cmd::Tree { .. }
             )
         );
+    let is_read_only_cmd = matches!(
+        &prepared,
+        Prepared::Other(Cmd::Show { .. } | Cmd::Ls { .. } | Cmd::Tree { .. })
+    );
     let now = jiff_now_ms();
-    let (lock, has_cache) = match lock_for_read(reg, &project, allow_offline_read)? {
-        ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
-        ReadAccess::Cached { app } => {
-            let mut stderr = pre_warnings;
-            let result: Result<String, Box<dyn std::error::Error>> = match prepared {
+    let deadline = std::time::Instant::now() + cadet_registry::PROJECT_LOCK_WAIT_LIMIT;
+    let mut announced = false;
+    if is_read_only_cmd && project.backend == BackendKind::Markdown {
+        let mut stderr = pre_warnings.clone();
+        let shared_res = try_markdown_read_shared(
+            reg,
+            &project,
+            deadline,
+            &mut announced,
+            &mut stderr,
+            |app, stderr| match &prepared {
                 Prepared::Other(Cmd::Ls {
                     all_projects: _,
                     all,
@@ -4042,6 +4307,130 @@ fn run_in_project(
                     json,
                 }) => {
                     let options = ListOptions {
+                        all: *all,
+                        states: states.clone(),
+                        tags: tags.clone(),
+                        priority: priority.clone(),
+                        due: *due,
+                        due_before: due_before.clone(),
+                        due_after: due_after.clone(),
+                        fields: fields.clone(),
+                        unowned: *unowned,
+                        eligible: *eligible,
+                    };
+                    let tasks = list_project_reconciled(
+                        &project,
+                        app,
+                        &ReconcileReport::default(),
+                        &options,
+                        today(now)?,
+                        false,
+                        false,
+                        stderr,
+                    )?;
+                    Ok(LockedOutcome::List {
+                        tasks: Box::new(tasks),
+                        json: *json,
+                    })
+                }
+                Prepared::Other(Cmd::Show { key, json }) => match show_task_reconciled(
+                    names,
+                    &project,
+                    app,
+                    &ReconcileReport::default(),
+                    ShowRequest {
+                        raw_key: key,
+                        prefix_assumed_keys: &prefix_assumed_keys,
+                        now,
+                        json: *json,
+                    },
+                    false,
+                    stderr,
+                )? {
+                    ShowOutcome::Ready(payload) => Ok(LockedOutcome::Show(payload)),
+                    ShowOutcome::Transferred(resolved) => Ok(LockedOutcome::ShowTransferred {
+                        resolved,
+                        json: *json,
+                    }),
+                },
+                Prepared::Other(Cmd::Tree {
+                    key,
+                    all,
+                    all_projects,
+                    json,
+                }) => {
+                    let payload = tree_task_reconciled(
+                        reg,
+                        names,
+                        &project,
+                        app,
+                        &ReconcileReport::default(),
+                        key.as_deref(),
+                        *all,
+                        *all_projects,
+                        &prefix_assumed_keys,
+                        *json,
+                        false,
+                        stderr,
+                    )?;
+                    Ok(LockedOutcome::Tree(Box::new(payload)))
+                }
+                _ => unreachable!("is_read_only_cmd only matches Ls, Show, and Tree"),
+            },
+        );
+        match shared_res {
+            Ok(Some((outcome, trailing_warnings))) => {
+                output::write_stderr_lines(&stderr);
+                match outcome {
+                    LockedOutcome::List { tasks, json } => {
+                        let stdout = format_list(names, &tasks, json)?;
+                        let res = output::write_stdout(&stdout)
+                            .map_err(|e| output::stdout_write_error(e, None));
+                        output::write_stderr_lines(&trailing_warnings);
+                        return res;
+                    }
+                    LockedOutcome::Show(payload) => {
+                        let stdout = payload.render(names)?;
+                        let res = output::write_stdout(&stdout)
+                            .map_err(|e| output::stdout_write_error(e, None));
+                        output::write_stderr_lines(&trailing_warnings);
+                        return res;
+                    }
+                    LockedOutcome::Tree(payload) => {
+                        let stdout = payload.render(names, &project.id)?;
+                        let res = output::write_stdout(&stdout)
+                            .map_err(|e| output::stdout_write_error(e, None));
+                        output::write_stderr_lines(&trailing_warnings);
+                        return res;
+                    }
+                    LockedOutcome::ShowTransferred { resolved, json } => {
+                        output::write_stderr_lines(&trailing_warnings);
+                        return render_transferred_show(reg, resolved, json, now);
+                    }
+                    _ => unreachable!("shared read only produces read outcomes"),
+                }
+            }
+            Err(err) => {
+                output::write_stderr_lines(&stderr);
+                return Err(err);
+            }
+            Ok(None) => {}
+        }
+    }
+
+    let (lock, has_cache) = if is_read_only_cmd && project.backend == BackendKind::Markdown {
+        (
+            lock_project_until(reg, &project, deadline, announced)?,
+            false,
+        )
+    } else {
+        match lock_for_read(reg, &project, allow_offline_read)? {
+            ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
+            ReadAccess::Cached { app } => {
+                let mut stderr = pre_warnings;
+                let result: Result<String, Box<dyn std::error::Error>> = match prepared {
+                    Prepared::Other(Cmd::Ls {
+                        all_projects: _,
                         all,
                         states,
                         tags,
@@ -4052,58 +4441,69 @@ fn run_in_project(
                         fields,
                         unowned,
                         eligible,
-                    };
-                    (|| -> Result<String, Box<dyn std::error::Error>> {
-                        let tasks = list_project_offline(
-                            &project,
-                            &app,
-                            &options,
-                            today(now)?,
-                            false,
-                            OfflineReason::BusyLock,
-                            &mut stderr,
-                        )?;
-                        format_list(names, &tasks, json)
-                    })()
-                }
-                Prepared::Other(Cmd::Show { key, json }) => show_task_cached(
-                    names,
-                    &project,
-                    &app,
-                    &key,
-                    json,
-                    OfflineReason::BusyLock,
-                    &mut stderr,
-                ),
-                Prepared::Other(Cmd::Tree {
-                    key,
-                    all,
-                    all_projects,
-                    json,
-                }) => tree_task_cached(
-                    names,
-                    &project,
-                    &app,
-                    key.as_deref(),
-                    all,
-                    all_projects,
-                    json,
-                    OfflineReason::BusyLock,
-                    &mut stderr,
-                ),
-                _ => unreachable!("allow_offline_read only matches Ls, Show, and Tree"),
-            };
-            output::write_stderr_lines(&stderr);
-            let stdout = result?;
-            return output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+                        json,
+                    }) => {
+                        let options = ListOptions {
+                            all,
+                            states,
+                            tags,
+                            priority,
+                            due,
+                            due_before,
+                            due_after,
+                            fields,
+                            unowned,
+                            eligible,
+                        };
+                        (|| -> Result<String, Box<dyn std::error::Error>> {
+                            let tasks = list_project_offline(
+                                &project,
+                                &app,
+                                &options,
+                                today(now)?,
+                                false,
+                                OfflineReason::BusyLock,
+                                &mut stderr,
+                            )?;
+                            format_list(names, &tasks, json)
+                        })()
+                    }
+                    Prepared::Other(Cmd::Show { key, json }) => show_task_cached(
+                        names,
+                        &project,
+                        &app,
+                        &key,
+                        json,
+                        OfflineReason::BusyLock,
+                        &mut stderr,
+                    ),
+                    Prepared::Other(Cmd::Tree {
+                        key,
+                        all,
+                        all_projects,
+                        json,
+                    }) => tree_task_cached(
+                        names,
+                        &project,
+                        &app,
+                        key.as_deref(),
+                        all,
+                        all_projects,
+                        json,
+                        OfflineReason::BusyLock,
+                        &mut stderr,
+                    ),
+                    _ => unreachable!("allow_offline_read only matches Ls, Show, and Tree"),
+                };
+                output::write_stderr_lines(&stderr);
+                let stdout = result?;
+                return output::write_stdout(&stdout)
+                    .map_err(|e| output::stdout_write_error(e, None));
+            }
         }
     };
 
     let project_ref = &project;
-    let is_read_only_cmd = matches!(
-        &prepared,
-        Prepared::Other(Cmd::Show { .. } | Cmd::Ls { .. } | Cmd::Tree { .. })
-    );
     let unchecked_warning = (!is_read_only_cmd)
         .then(|| {
             unchecked_projects_write_warning(
@@ -5143,19 +5543,22 @@ fn run_in_project(
         }
         LockedOutcome::List { tasks, json } => {
             let stdout = format_list(names, &tasks, json)?;
-            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            let res =
+                output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
             output::write_stderr_lines(&trailing_warnings);
             return res;
         }
         LockedOutcome::Show(payload) => {
             let stdout = payload.render(names)?;
-            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            let res =
+                output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
             output::write_stderr_lines(&trailing_warnings);
             return res;
         }
         LockedOutcome::Tree(payload) => {
             let stdout = payload.render(names, &project.id)?;
-            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            let res =
+                output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
             output::write_stderr_lines(&trailing_warnings);
             return res;
         }

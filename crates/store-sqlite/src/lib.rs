@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_ONLY_PROBE_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 const WAL_BUSY_SLICE: Duration = Duration::from_millis(250);
 const WAL_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
 const WAL_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(25);
@@ -301,6 +302,44 @@ fn create_unique_key_index(conn: &mut Connection) -> rusqlite::Result<()> {
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
         Self::from_connection(Connection::open(path)?, true)
+    }
+
+    pub fn open_read_only_if_current(path: &std::path::Path) -> Result<Option<Self>, IndexError> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(conn) => conn,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        conn.busy_timeout(READ_ONLY_PROBE_BUSY_TIMEOUT)?;
+        let mode: String = match conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0)) {
+            Ok(mode) => mode,
+            Err(err) if is_sqlite_busy(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Ok(None);
+        }
+        let current = match schema_is_current(&conn) {
+            Ok(current) => current,
+            Err(err) if is_sqlite_busy(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !current {
+            return Ok(None);
+        }
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Some(Self { conn }))
     }
 
     pub fn open_in_memory() -> Result<Self, IndexError> {
@@ -805,6 +844,22 @@ impl SqliteIndex {
             params![project, value as i64],
         )?;
         Ok(())
+    }
+
+    pub fn source_matches(
+        &self,
+        project: &str,
+        location: &str,
+        store_id: Option<&str>,
+    ) -> Result<bool, IndexError> {
+        let current = Source {
+            location: location.to_string(),
+            store_id: store_id.map(str::to_string),
+        };
+        Ok(
+            source_change(Self::source_in(&self.conn, project)?.as_ref(), &current)
+                == SourceChange::None,
+        )
     }
 
     pub fn bind_source(

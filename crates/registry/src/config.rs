@@ -697,6 +697,25 @@ impl Registry {
         Ok(lock)
     }
 
+    pub fn lock_tasks_shared(
+        &self,
+        project: &Project,
+        on_wait: impl FnOnce(Duration),
+    ) -> std::io::Result<std::fs::File> {
+        self.lock_tasks_shared_for(project, LOCK_WAIT_LIMIT, on_wait)
+    }
+
+    pub fn lock_tasks_shared_for(
+        &self,
+        project: &Project,
+        limit: Duration,
+        on_wait: impl FnOnce(Duration),
+    ) -> std::io::Result<std::fs::File> {
+        let lock = lock_project_shared_for(&self.root, &project.id, limit, on_wait)?;
+        self.check_unmoved(&project.id, Some(project))?;
+        Ok(lock)
+    }
+
     pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
         let now = Self::load_from(self.root.clone())?;
         let current = match seen.and_then(|project| project.source.as_deref()) {
@@ -770,8 +789,28 @@ impl Registry {
     }
 }
 
-const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
+pub const PROJECT_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const LOCK_WAIT_LIMIT: Duration = PROJECT_LOCK_WAIT_LIMIT;
 const TRANSFER_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    Exclusive,
+    Shared,
+}
+
+const SHARED_TICKET_SUFFIX: &str = "-r";
+
+fn is_shared_ticket(name: &str) -> bool {
+    name.ends_with(SHARED_TICKET_SUFFIX)
+}
+
+fn try_lock_mode(file: &std::fs::File, mode: LockMode) -> Result<(), TryLockError> {
+    match mode {
+        LockMode::Exclusive => file.try_lock(),
+        LockMode::Shared => file.try_lock_shared(),
+    }
+}
 
 pub fn lock_project(
     home: &Path,
@@ -779,6 +818,14 @@ pub fn lock_project(
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<std::fs::File> {
     lock_project_for(home, id, LOCK_WAIT_LIMIT, on_wait)
+}
+
+pub fn lock_project_shared(
+    home: &Path,
+    id: &str,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    lock_project_shared_for(home, id, LOCK_WAIT_LIMIT, on_wait)
 }
 
 pub fn lock_transfer(
@@ -828,7 +875,22 @@ pub fn lock_project_for(
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<std::fs::File> {
     let name = blake3::hash(id.as_bytes()).to_hex();
-    lock_file_for(home, name.as_str(), limit, on_wait)?.ok_or_else(|| {
+    lock_file_for_mode(home, name.as_str(), limit, LockMode::Exclusive, on_wait)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("project `{id}` is still locked; retry when the other Cadet command finishes"),
+        )
+    })
+}
+
+pub fn lock_project_shared_for(
+    home: &Path,
+    id: &str,
+    limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    let name = blake3::hash(id.as_bytes()).to_hex();
+    lock_file_for_mode(home, name.as_str(), limit, LockMode::Shared, on_wait)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!("project `{id}` is still locked; retry when the other Cadet command finishes"),
@@ -842,6 +904,15 @@ fn lock_file(
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<Option<std::fs::File>> {
     lock_file_for(home, name, LOCK_WAIT_LIMIT, on_wait)
+}
+
+fn lock_file_for(
+    home: &Path,
+    name: &str,
+    wait_limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<Option<std::fs::File>> {
+    lock_file_for_mode(home, name, wait_limit, LockMode::Exclusive, on_wait)
 }
 
 const HEAD_POLL_INITIAL: Duration = Duration::from_millis(1);
@@ -859,14 +930,18 @@ struct QueueTicket {
 }
 
 impl QueueTicket {
-    fn acquire(queue_dir: &Path) -> io::Result<Self> {
+    fn acquire(queue_dir: &Path, mode: LockMode) -> io::Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
         let pid = std::process::id();
         let seq = NEXT_TICKET_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{nanos:016x}-{pid:08x}-{seq:016x}");
+        let suffix = match mode {
+            LockMode::Exclusive => "",
+            LockMode::Shared => SHARED_TICKET_SUFFIX,
+        };
+        let name = format!("{nanos:016x}-{pid:08x}-{seq:016x}{suffix}");
         let ticket_path = queue_dir.join(&name);
         let tmp_path = queue_dir.join(format!(".tmp-{pid:08x}-{seq:016x}"));
 
@@ -1032,11 +1107,12 @@ fn lock_file_polling(
     file: &std::fs::File,
     deadline: Instant,
     wait_limit: Duration,
+    mode: LockMode,
     mut on_wait: Option<impl FnOnce(Duration)>,
 ) -> io::Result<Option<()>> {
     let mut interval = HEAD_POLL_INITIAL;
     loop {
-        match file.try_lock() {
+        match try_lock_mode(file, mode) {
             Ok(()) => return Ok(Some(())),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
@@ -1059,19 +1135,35 @@ struct StallTracker {
     first_free: Option<Instant>,
 }
 
-fn scan_ahead(queue_dir: &Path, own_name: &str) -> io::Result<(bool, Vec<String>)> {
+struct ScanAhead {
+    own_present: bool,
+    first_live_ahead: Option<String>,
+    blocking_ahead: usize,
+}
+
+fn scan_ahead(queue_dir: &Path, own_name: &str, mode: LockMode) -> io::Result<ScanAhead> {
     let entries = list_queue_entries(queue_dir)?;
     let own_present = entries.iter().any(|name| name == own_name);
-    let mut ahead = Vec::new();
+    let mut first_live_ahead = None;
+    let mut blocking_ahead = 0;
     for name in entries {
         if name.as_str() >= own_name {
             break;
         }
         if !try_remove_dead_ticket(&queue_dir.join(&name))? {
-            ahead.push(name);
+            if first_live_ahead.is_none() {
+                first_live_ahead = Some(name.clone());
+            }
+            if mode == LockMode::Exclusive || !is_shared_ticket(&name) {
+                blocking_ahead += 1;
+            }
         }
     }
-    Ok((own_present, ahead))
+    Ok(ScanAhead {
+        own_present,
+        first_live_ahead,
+        blocking_ahead,
+    })
 }
 
 fn drop_stalled_head(
@@ -1116,15 +1208,17 @@ fn drop_stalled_head(
     }
 }
 
-fn lock_file_for(
+fn lock_file_for_mode(
     home: &Path,
     name: &str,
     wait_limit: Duration,
+    mode: LockMode,
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<Option<std::fs::File>> {
     let dir = home.join("locks");
     std::fs::create_dir_all(&dir)?;
     let file = std::fs::File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -1136,12 +1230,14 @@ fn lock_file_for(
     let live_waiters = match has_live_waiters(&queue_dir) {
         Ok(live) => live,
         Err(_) => {
-            return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+            return Ok(
+                lock_file_polling(&file, deadline, wait_limit, mode, on_wait)?.map(|()| file),
+            );
         }
     };
 
     if !live_waiters {
-        match file.try_lock() {
+        match try_lock_mode(&file, mode) {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
@@ -1156,53 +1252,57 @@ fn lock_file_for(
         cb(wait_limit);
     }
 
-    let mut ticket = match QueueTicket::acquire(&queue_dir) {
+    let mut ticket = match QueueTicket::acquire(&queue_dir, mode) {
         Ok(ticket) => ticket,
         Err(_) => {
-            return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+            return Ok(
+                lock_file_polling(&file, deadline, wait_limit, mode, on_wait)?.map(|()| file),
+            );
         }
     };
 
     let mut stall: Option<StallTracker> = None;
     let mut head_backoff = HEAD_POLL_INITIAL;
     let mut waiter_backoff = WAITER_POLL_INITIAL;
-    let mut last_ahead_count: Option<usize> = None;
+    let mut last_blocking_ahead: Option<usize> = None;
     loop {
-        let (own_present, ahead) = match scan_ahead(&queue_dir, &ticket.name) {
+        let scan = match scan_ahead(&queue_dir, &ticket.name, mode) {
             Ok(result) => result,
             Err(_) => {
                 drop(ticket);
-                return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+                return Ok(
+                    lock_file_polling(&file, deadline, wait_limit, mode, on_wait)?.map(|()| file),
+                );
             }
         };
 
-        if !own_present {
+        if !scan.own_present {
             drop(ticket);
-            ticket = match QueueTicket::acquire(&queue_dir) {
+            ticket = match QueueTicket::acquire(&queue_dir, mode) {
                 Ok(t) => t,
                 Err(_) => {
                     return Ok(
-                        lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file)
+                        lock_file_polling(&file, deadline, wait_limit, mode, on_wait)?
+                            .map(|()| file),
                     );
                 }
             };
             stall = None;
             head_backoff = HEAD_POLL_INITIAL;
             waiter_backoff = WAITER_POLL_INITIAL;
-            last_ahead_count = None;
+            last_blocking_ahead = None;
             continue;
         }
 
-        let ahead_count = ahead.len();
-        if last_ahead_count.is_some_and(|prev| ahead_count < prev) {
+        if last_blocking_ahead.is_some_and(|prev| scan.blocking_ahead < prev) {
             head_backoff = HEAD_POLL_INITIAL;
             waiter_backoff = WAITER_POLL_INITIAL;
         }
-        last_ahead_count = Some(ahead_count);
+        last_blocking_ahead = Some(scan.blocking_ahead);
 
-        let poll_interval = if ahead.is_empty() {
+        let poll_interval = if scan.blocking_ahead == 0 {
             stall = None;
-            match file.try_lock() {
+            match try_lock_mode(&file, mode) {
                 Ok(()) => {
                     drop(ticket);
                     return Ok(Some(file));
@@ -1217,11 +1317,14 @@ fn lock_file_for(
             head_backoff = (head_backoff * 2).min(HEAD_POLL_INTERVAL);
             delay
         } else {
-            let head = &ahead[0];
+            let head = scan
+                .first_live_ahead
+                .as_deref()
+                .expect("blocking_ahead > 0 implies at least one live ticket ahead");
             let tracker = match &mut stall {
-                Some(t) if &t.head == head => t,
+                Some(t) if t.head == head => t,
                 _ => stall.insert(StallTracker {
-                    head: head.clone(),
+                    head: head.to_string(),
                     since: Instant::now(),
                     first_free: None,
                 }),

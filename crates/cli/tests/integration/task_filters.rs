@@ -560,6 +560,7 @@ fn cli_hidden_highest_key_survives_deleted_index_rebuild_and_unhide() {
     let third_archived = proj.join("archive/third.md");
     std::fs::rename(&third_src, &third_archived).unwrap();
     let third_bytes = std::fs::read(&third_archived).unwrap();
+    assert_eq!(ls_keys(&home, "flt"), vec!["FLT-1", "FLT-2", "FLT-3"]);
 
     std::fs::write(
         proj.join("project.toml"),
