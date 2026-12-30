@@ -1,7 +1,47 @@
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+#[derive(Default)]
+struct CaptureBuffers {
+    stdout: String,
+    stderr: String,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<CaptureBuffers>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_capture<T>(f: impl FnOnce() -> T) -> (T, String, String) {
+    let prev = CAPTURE.with(|cell| cell.replace(Some(CaptureBuffers::default())));
+    struct Reset(Option<CaptureBuffers>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            let _ = CAPTURE.try_with(|cell| cell.replace(prev));
+        }
+    }
+    let mut guard = Reset(prev);
+    let value = f();
+    let captured = CAPTURE
+        .with(|cell| cell.replace(guard.0.take()))
+        .unwrap_or_default();
+    std::mem::forget(guard);
+    (value, captured.stdout, captured.stderr)
+}
+
 pub(crate) fn write_stdout(text: &str) -> io::Result<()> {
+    let captured = CAPTURE.with(|cell| {
+        if let Some(bufs) = cell.borrow_mut().as_mut() {
+            bufs.stdout.push_str(text);
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return Ok(());
+    }
     write_stdout_to(&mut io::stdout().lock(), text)
 }
 
@@ -17,6 +57,18 @@ pub(crate) fn write_stdout_to<W: Write>(out: &mut W, text: &str) -> io::Result<(
 }
 
 pub(crate) fn write_stdout_line(line: &str) -> io::Result<()> {
+    let captured = CAPTURE.with(|cell| {
+        if let Some(bufs) = cell.borrow_mut().as_mut() {
+            bufs.stdout.push_str(line);
+            bufs.stdout.push('\n');
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return Ok(());
+    }
     write_stdout_line_to(&mut io::stdout().lock(), line)
 }
 
@@ -33,6 +85,18 @@ pub(crate) fn write_stdout_line_to<W: Write>(out: &mut W, line: &str) -> io::Res
 }
 
 pub(crate) fn write_stderr_line(line: &str) {
+    let captured = CAPTURE.with(|cell| {
+        if let Some(bufs) = cell.borrow_mut().as_mut() {
+            bufs.stderr.push_str(line);
+            bufs.stderr.push('\n');
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     let mut err = io::stderr().lock();
     let _ = err
         .write_all(line.as_bytes())

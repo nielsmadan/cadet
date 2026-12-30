@@ -12,12 +12,12 @@ use cadet_app::{
     load_all_open_transfers, load_open_transfer_batches, malformed_batch_concerns_project,
     remove_open_transfer_batch, topological_order,
 };
-use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
-    BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid, TransferExtra, TransferRecord,
+    Backend, BackendError, Capability, ProjectConfig, Revision, Task, TaskKey, TaskUid,
+    TransferExtra, TransferRecord,
 };
 use cadet_registry::{BackendKind, Project, Registry};
-use cadet_sources::ProjectNames;
+use cadet_sources::{ProjectNames, SourceBackend};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ struct CliTransferRunner<'a> {
     reg: &'a Registry,
     source: &'a Project,
     target: Option<&'a Project>,
-    target_remote: Option<RemoteBackend>,
+    target_remote: Option<Box<dyn SourceBackend>>,
     target_config: Option<ProjectConfig>,
     transfers_dir: PathBuf,
 }
@@ -69,7 +69,14 @@ impl TransferRunner for CliTransferRunner<'_> {
         let target = self
             .target
             .ok_or_else(|| AppError::Refused("target project is not available".into()))?;
-        run_locked(self.reg, target, self.target_remote.clone(), f)
+        run_locked(
+            self.reg,
+            target,
+            self.target_remote
+                .as_deref()
+                .and_then(SourceBackend::clone_backend),
+            f,
+        )
     }
 
     fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
@@ -87,7 +94,7 @@ impl TransferRunner for CliTransferRunner<'_> {
 fn run_locked<T>(
     reg: &Registry,
     project: &Project,
-    remote: Option<RemoteBackend>,
+    remote: Option<Box<dyn SourceBackend>>,
     f: impl FnOnce(&App) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     let lock = lock_project(reg, project).map_err(|e| BackendError::Io(e.to_string()))?;
@@ -305,7 +312,7 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if source.backend == BackendKind::Remote {
         if let Some(src_name) = source.source.as_deref() {
-            return Err(remote_source_transfer_error(&source.id, src_name).into());
+            return Err(remote_source_transfer_error(reg, &source.id, src_name).into());
         }
         return Err(format!(
             "cannot transfer from remote project `{}` — run `cadet transfer` on the machine that stores this project",
@@ -354,6 +361,22 @@ pub(crate) fn run(
         return Err(format!("cannot transfer tasks to the same project `{}`", source.id).into());
     }
     check_non_overlapping_projects(source, &target)?;
+
+    if !args.dry_run {
+        let adapters = crate::adapters();
+        cadet_sources::require_project_capability_with_adapters(
+            reg,
+            source,
+            Capability::TransferOut,
+            &adapters,
+        )?;
+        cadet_sources::require_project_capability_with_adapters(
+            reg,
+            &target,
+            Capability::TransferIn,
+            &adapters,
+        )?;
+    }
 
     let now = jiff_now_ms();
     let target_remote = if target.backend == BackendKind::Remote {
@@ -432,24 +455,34 @@ pub(crate) fn run(
         SourceItem::AlreadyMoved { .. } => false,
     });
     if target.backend == BackendKind::Remote && any_with_parent {
-        let rb = match &target_remote {
-            Some(r) => r.clone(),
+        let rb = match target_remote
+            .as_deref()
+            .and_then(SourceBackend::clone_backend)
+        {
+            Some(r) => r,
             None => open_remote(reg, &target)?,
         };
-        if !cadet_core::Backend::supports_parent(&rb)? {
+        if !Backend::supports_parent(rb.as_ref())? {
             return Err(cadet_core::UNSUPPORTED_PARENT_MESSAGE.into());
         }
     }
 
-    let target_preflight =
-        match read_target_config(reg, &target, target_remote.clone(), &external_dep_uids, now) {
-            Ok(res) => res,
-            Err(err) => {
-                let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
-                    .unwrap_or_default();
-                return Err(format!("{err}{hint}").into());
-            }
-        };
+    let target_preflight = match read_target_config(
+        reg,
+        &target,
+        target_remote
+            .as_deref()
+            .and_then(SourceBackend::clone_backend),
+        &external_dep_uids,
+        now,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                .unwrap_or_default();
+            return Err(format!("{err}{hint}").into());
+        }
+    };
     let dst_cfg = target_preflight.cfg;
     let target_supports_raw = target_preflight.supports_raw;
 
@@ -752,23 +785,31 @@ pub(crate) fn run(
                 && item.already_moved.is_none()
         })
     {
-        run_locked(reg, &target, target_remote.clone(), |target_app| {
-            for item in &mut items {
-                if !item.has_blockers()
-                    && item.source_text.is_some()
-                    && item.resuming.is_none()
-                    && item.already_moved.is_none()
-                    && let Err(reason) = target_app.verify_markdown_transfer_plan(item, &dst_cfg)
-                {
-                    item.frontmatter_errors.push(cadet_app::FieldMismatch {
-                        name: "frontmatter".to_string(),
-                        value: String::new(),
-                        reason,
-                    });
+        run_locked(
+            reg,
+            &target,
+            target_remote
+                .as_deref()
+                .and_then(SourceBackend::clone_backend),
+            |target_app| {
+                for item in &mut items {
+                    if !item.has_blockers()
+                        && item.source_text.is_some()
+                        && item.resuming.is_none()
+                        && item.already_moved.is_none()
+                        && let Err(reason) =
+                            target_app.verify_markdown_transfer_plan(item, &dst_cfg)
+                    {
+                        item.frontmatter_errors.push(cadet_app::FieldMismatch {
+                            name: "frontmatter".to_string(),
+                            value: String::new(),
+                            reason,
+                        });
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
 
     let order = topological_order(&items);
@@ -1358,7 +1399,7 @@ struct TargetPreflight {
 fn read_target_config(
     reg: &Registry,
     target: &Project,
-    remote: Option<RemoteBackend>,
+    remote: Option<Box<dyn SourceBackend>>,
     external_dep_uids: &BTreeSet<TaskUid>,
     now: i64,
 ) -> Result<TargetPreflight, Box<dyn std::error::Error>> {
@@ -1367,7 +1408,7 @@ fn read_target_config(
             Some(r) => r,
             None => open_remote(reg, target)?,
         };
-        let (cfg, supports_transfer) = remote_backend.load_project_config_fresh()?;
+        let (cfg, supports_transfer) = remote_backend.load_project_fresh_for_transfer()?;
         if !supports_transfer {
             if let Some(src_name) = target.source.as_deref() {
                 return Err(format!(
@@ -1596,7 +1637,7 @@ fn run_cancel(
     }
 
     let mut results: Vec<CancelResult> = Vec::new();
-    let mut remote_cache: std::collections::BTreeMap<String, RemoteBackend> =
+    let mut remote_cache: std::collections::BTreeMap<String, Box<dyn SourceBackend>> =
         std::collections::BTreeMap::new();
     for intent in matched {
         let (target, target_remote) = if leave_copy
@@ -1645,12 +1686,14 @@ fn run_cancel(
                 }
             };
             let remote = if found.backend == BackendKind::Remote {
-                if let Some(cached) = remote_cache.get(&found.id) {
-                    Some(cached.clone())
+                if let Some(cached) = remote_cache.get(&found.id).and_then(|b| b.clone_backend()) {
+                    Some(cached)
                 } else {
                     match open_remote(reg, &found) {
                         Ok(remote) => {
-                            remote_cache.insert(found.id.clone(), remote.clone());
+                            if let Some(cloned) = remote.clone_backend() {
+                                remote_cache.insert(found.id.clone(), cloned);
+                            }
                             Some(remote)
                         }
                         Err(err) => {

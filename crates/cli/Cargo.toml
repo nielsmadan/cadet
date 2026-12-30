@@ -3,9 +3,17 @@ name = "cadet-cli"
 edition.workspace = true
 version.workspace = true
 
+[lib]
+name = "cadet_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cadet"
 path = "src/main.rs"
+
+[features]
+default = []
+fixture-adapter = ["cadet-sources/fixture-adapter"]
 
 [dependencies]
 cadet-core = { path = "../core" }
@@ -28,6 +36,7 @@ serde_json.workspace = true
 assert_cmd = "2"
 axum.workspace = true
 cadet-server = { path = "../server" }
+cadet-sources = { path = "../sources", features = ["fixture-adapter"] }
 tempfile = "3"
 predicates = "3"
 rusqlite.workspace = true

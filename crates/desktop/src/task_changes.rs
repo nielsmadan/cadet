@@ -1008,19 +1008,14 @@ mod tests {
         )
         .unwrap();
 
-        let studio_source = CadetSource {
-            url: "http://127.0.0.1:9999".into(),
-            projects: None,
-            exclude: Vec::new(),
-            token_env: None,
-            renames: BTreeMap::from([(
-                "work".into(),
-                ProjectRename {
-                    prefix: Some("SWORK".into()),
-                    name: None,
-                },
-            )]),
-        };
+        let mut studio_source = CadetSource::cadet("http://127.0.0.1:9999");
+        studio_source.renames = BTreeMap::from([(
+            "work".into(),
+            ProjectRename {
+                prefix: Some("SWORK".into()),
+                name: None,
+            },
+        )]);
         let mut reg = Registry::load_from(home.clone()).unwrap();
         reg.upsert_project(Project {
             id: "alpha".into(),

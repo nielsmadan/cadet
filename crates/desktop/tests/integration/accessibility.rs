@@ -3265,13 +3265,9 @@ fn sources_view_row_labels_and_confirmation_accessibility(cx: &mut TestAppContex
             states: vec![cadet_desktop::state::SourceState {
                 source: cadet_desktop::remote::SourceSnapshot {
                     name: "studio".into(),
-                    config: Ok(cadet_registry::CadetSource {
-                        url: "https://studio.example:7485".into(),
-                        projects: None,
-                        exclude: Vec::new(),
-                        token_env: None,
-                        renames: Default::default(),
-                    }),
+                    config: Ok(cadet_registry::CadetSource::cadet(
+                        "https://studio.example:7485",
+                    )),
                     synced_ms: Some(1_700_000_000_000),
                     server_version: Some("0.9.1".into()),
                     hidden: vec!["local-dup".into()],

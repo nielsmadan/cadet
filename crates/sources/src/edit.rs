@@ -1,27 +1,47 @@
+use crate::adapter::{
+    AccountBinding, AdapterDescriptor, AdapterRegistry, ProjectAccess, SourceBinding,
+    SourceDiscovery, resolve_account_binding,
+};
 use crate::credentials::{self, Token};
-use crate::discover::{ask, connect, connect_configured, save_answer};
-use crate::{CreatedProject, ListedProject, ServerListing, SourceError, known_sources};
-use cadet_registry::{CadetSource, Registry};
+use crate::discover::{
+    ask_discovery, connect_configured_with_adapters, connect_with_adapters,
+    recover_empty_capabilities_for_binding, save_discovery,
+};
+use crate::{CreatedProject, ListedProject, SourceError, known_sources_with_adapters};
+use cadet_core::{Capability, SourceCapabilities};
+use cadet_registry::{Registry, SourceConfig};
 use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
 use std::time::Duration;
 
 pub struct CheckedSource {
     name: String,
-    config: CadetSource,
+    config: SourceConfig,
     replace: bool,
     new_token: Option<String>,
-    listing: ServerListing,
+    discovery: SourceDiscovery,
     pub projects: Vec<String>,
 }
 
 impl CheckedSource {
-    pub fn server_version(&self) -> Option<&str> {
-        self.listing.server_version.as_deref()
+    pub fn discovery(&self) -> &SourceDiscovery {
+        &self.discovery
     }
 
-    pub fn listed_projects(&self) -> &[ListedProject] {
-        &self.listing.projects
+    pub fn server_version(&self) -> Option<&str> {
+        self.discovery.server_version.as_deref()
+    }
+
+    pub fn listed_projects(&self) -> Vec<ListedProject> {
+        self.discovery
+            .projects
+            .iter()
+            .filter(|p| p.access == ProjectAccess::Listed)
+            .map(|p| ListedProject {
+                id: p.id.clone(),
+                storage: p.storage,
+            })
+            .collect()
     }
 }
 
@@ -29,9 +49,29 @@ impl CheckedSource {
 pub fn check_source(
     reg: &Registry,
     name: &str,
-    config: CadetSource,
+    config: SourceConfig,
     new_token: Option<String>,
     replace: bool,
+    warn: &dyn Fn(&str),
+) -> Result<CheckedSource, SourceError> {
+    check_source_with_adapters(
+        reg,
+        name,
+        config,
+        new_token,
+        replace,
+        &AdapterRegistry::default(),
+        warn,
+    )
+}
+
+pub fn check_source_with_adapters(
+    reg: &Registry,
+    name: &str,
+    config: SourceConfig,
+    new_token: Option<String>,
+    replace: bool,
+    adapters: &AdapterRegistry,
     warn: &dyn Fn(&str),
 ) -> Result<CheckedSource, SourceError> {
     let mut preview = reg.clone();
@@ -39,6 +79,7 @@ pub fn check_source(
         .put_source(name, &config, replace)
         .map_err(SourceError::Config)?;
     let config = preview.source(name).map_err(SourceError::Config)?.clone();
+    let _adapter = adapters.resolve(name, &config)?;
     if new_token.is_some() && config.token_env.is_some() {
         return Err(SourceError::Config(format!(
             "source `{name}` reads its token from `token_env` — give either a token or a variable"
@@ -46,21 +87,37 @@ pub fn check_source(
     }
     let token = match &new_token {
         Some(token) => Token::given(token).map_err(SourceError::Config)?,
-        None => credentials::resolve_source_token(
+        None => credentials::resolve_source_token_for_binding(
             &reg.root,
             name,
-            &config.url,
+            &config.kind,
+            config.endpoint(),
+            config.account.as_deref(),
             config.token_env.as_deref(),
         )?,
     };
-    let listing = ask(name, &connect(&config, token, warn)?)?;
-    let projects = listing.projects.iter().map(|p| p.id.clone()).collect();
+    let expected_account = token.bound_account.clone();
+    let conn = connect_with_adapters(reg, name, &config, token, adapters, warn)?;
+    let discovery = ask_discovery(
+        name,
+        &config,
+        adapters,
+        conn.as_ref(),
+        None,
+        expected_account.as_deref(),
+    )?;
+    let projects = discovery
+        .projects
+        .iter()
+        .filter(|p| p.access == ProjectAccess::Listed)
+        .map(|p| p.id.clone())
+        .collect();
     Ok(CheckedSource {
         name: name.to_string(),
         config,
         replace,
         new_token,
-        listing,
+        discovery,
         projects,
     })
 }
@@ -75,23 +132,38 @@ pub fn save_source(
         config,
         replace,
         new_token,
-        listing,
+        discovery,
         ..
     } = checked;
+    let bound_account = discovery.account.as_deref().or(config.account.as_deref());
+    let mut persisted_config = config.clone();
+    if persisted_config.account.is_none() {
+        persisted_config.account = bound_account.map(str::to_string);
+    }
     reg.update(|reg| {
-        reg.put_source(name, config, *replace)?;
+        reg.put_source(name, &persisted_config, *replace)?;
         match new_token {
-            Some(token) => credentials::save_source_token(&reg.root, name, &config.url, token),
-            None => credentials::drop_unused_source_token(
+            Some(token) => credentials::save_source_token_for_binding(
                 &reg.root,
                 name,
-                &config.url,
-                config.token_env.as_deref(),
+                &persisted_config.kind,
+                persisted_config.endpoint(),
+                bound_account,
+                token,
+            ),
+            None => credentials::sync_source_token_binding(
+                &reg.root,
+                name,
+                &persisted_config.kind,
+                persisted_config.endpoint(),
+                config.account.as_deref(),
+                bound_account,
+                persisted_config.token_env.as_deref(),
             ),
         }
     })
     .map_err(SourceError::Config)?;
-    save_answer(reg, name, listing, now_ms)
+    save_discovery(reg, name, discovery, now_ms)
 }
 
 pub fn replace_source_token(
@@ -101,27 +173,80 @@ pub fn replace_source_token(
     now_ms: i64,
     warn: &dyn Fn(&str),
 ) -> Result<(), SourceError> {
+    replace_source_token_with_adapters(reg, name, token, now_ms, &AdapterRegistry::default(), warn)
+}
+
+pub fn replace_source_token_with_adapters(
+    reg: &mut Registry,
+    name: &str,
+    token: String,
+    now_ms: i64,
+    adapters: &AdapterRegistry,
+    warn: &dyn Fn(&str),
+) -> Result<(), SourceError> {
     let seen = reg.source(name).map_err(SourceError::Config)?.clone();
+    let _adapter = adapters.resolve(name, &seen)?;
     let given = Token::given(&token).map_err(SourceError::Config)?;
     let current = Registry::load_from(reg.root.clone())
         .map_err(|err| SourceError::Config(err.to_string()))?;
     check_unchanged(&current, name, &seen).map_err(SourceError::Config)?;
-    let listing = ask(name, &connect(&seen, given, warn)?)?;
+    let expected_account = reg
+        .open_index_if_present()
+        .map_err(SourceError::Failed)?
+        .map(|idx| idx.listing_account_for_source(name, &seen.kind, seen.endpoint()))
+        .transpose()?
+        .flatten();
+    let conn = connect_with_adapters(reg, name, &seen, given, adapters, warn)?;
+    let discovery = ask_discovery(
+        name,
+        &seen,
+        adapters,
+        conn.as_ref(),
+        None,
+        expected_account.as_deref(),
+    )?;
+    let bound_account = discovery.account.as_deref().or(seen.account.as_deref());
+    let mut persisted_config = seen.clone();
+    if persisted_config.account.is_none() {
+        persisted_config.account = bound_account.map(str::to_string);
+    }
     reg.update(|reg| {
         check_unchanged(reg, name, &seen)?;
-        credentials::save_source_token(&reg.root, name, &seen.url, &token)
+        if persisted_config.account != seen.account {
+            reg.put_source(name, &persisted_config, true)?;
+        }
+        credentials::save_source_token_for_binding(
+            &reg.root,
+            name,
+            &persisted_config.kind,
+            persisted_config.endpoint(),
+            bound_account,
+            &token,
+        )
     })
     .map_err(SourceError::Config)?;
-    save_answer(reg, name, &listing, now_ms)
+    save_discovery(reg, name, &discovery, now_ms)
 }
 
-// A token is typed for the address that was on record when it was asked for.
-fn check_unchanged(reg: &Registry, name: &str, seen: &CadetSource) -> Result<(), String> {
+// A token is typed for the address, provider, and account that were on record when asked for.
+fn check_unchanged(reg: &Registry, name: &str, seen: &SourceConfig) -> Result<(), String> {
     let now = reg.source(name)?;
+    if now.kind != seen.kind {
+        return Err(format!(
+            "source `{name}` changed type from `{}` to `{}` in the meantime — run this again",
+            seen.kind, now.kind
+        ));
+    }
     if now.url != seen.url {
         return Err(format!(
             "source `{name}` moved from {} to {} in the meantime — run this again to give a token for the new address",
-            seen.url, now.url
+            seen.endpoint(),
+            now.endpoint()
+        ));
+    }
+    if now.account != seen.account {
+        return Err(format!(
+            "source `{name}` changed `account` in the meantime — run this again"
         ));
     }
     if now.token_env != seen.token_env {
@@ -153,6 +278,44 @@ fn existing_index(reg: &Registry) -> Result<Option<SqliteIndex>, SourceError> {
     Ok(Some(SqliteIndex::open(&path)?))
 }
 
+fn source_binding_key(index: &SqliteIndex, name: &str, config: &SourceConfig) -> Option<String> {
+    let saved_account = index
+        .listing_account_for_source(name, &config.kind, config.endpoint())
+        .ok()
+        .flatten();
+    let account = match saved_account.or_else(|| config.account.clone()) {
+        Some(raw) => AccountBinding::parse_explicit(&raw).ok()?,
+        None => AccountBinding::LegacyEndpoint,
+    };
+    Some(
+        SourceBinding {
+            source: name.to_string(),
+            provider: config.kind.clone(),
+            endpoint: config.endpoint().to_string(),
+            account,
+        }
+        .key(),
+    )
+}
+
+fn binding_key_is_shared_with_other_source(
+    reg: &Registry,
+    index: &SqliteIndex,
+    exclude_source: &str,
+    binding_key: &str,
+) -> bool {
+    reg.sources.iter().any(|other| {
+        other.name != exclude_source
+            && other
+                .config
+                .as_ref()
+                .ok()
+                .and_then(|cfg| source_binding_key(index, &other.name, cfg))
+                .as_deref()
+                == Some(binding_key)
+    })
+}
+
 pub fn remove_source(
     reg: &mut Registry,
     name: &str,
@@ -163,6 +326,7 @@ pub fn remove_source(
             reg.source(name).err().unwrap_or_default(),
         ));
     }
+    let config = reg.source(name).ok().cloned();
     let index = existing_index(reg)?;
     let ids: Vec<String> = match &index {
         Some(index) => index
@@ -175,8 +339,16 @@ pub fn remove_source(
     let _locks = lock_ids(reg, &ids, on_wait)?;
     // The config entry goes last: while it is there, a removal that failed can be run again.
     if let Some(index) = index {
+        let binding_key = config
+            .as_ref()
+            .and_then(|cfg| source_binding_key(&index, name, cfg));
         for id in &ids {
             index.purge_project(id)?;
+        }
+        if let Some(binding_key) = binding_key
+            && !binding_key_is_shared_with_other_source(reg, &index, name, &binding_key)
+        {
+            index.forget_source_task_keys(&binding_key)?;
         }
         index.forget_listing(name)?;
     }
@@ -195,10 +367,98 @@ pub fn create_source_project(
     force: bool,
     warn: &dyn Fn(&str),
 ) -> Result<CreatedProject, SourceError> {
-    let server = connect_configured(reg, source, warn)?;
-    server
-        .create_project(project_id, config_toml, force)
-        .map_err(|err| SourceError::from_backend(source, &err))
+    create_source_project_with_adapters(
+        reg,
+        source,
+        project_id,
+        config_toml,
+        force,
+        &AdapterRegistry::default(),
+        warn,
+    )
+}
+
+pub fn create_source_project_with_adapters(
+    reg: &Registry,
+    source: &str,
+    project_id: &str,
+    config_toml: &str,
+    force: bool,
+    adapters: &AdapterRegistry,
+    warn: &dyn Fn(&str),
+) -> Result<CreatedProject, SourceError> {
+    let config = reg.source(source).map_err(SourceError::Config)?;
+    let adapter = adapters.resolve_configured(source, config)?;
+    let descriptor = adapter.descriptor();
+    let load_caps = |reg: &Registry, config: &SourceConfig, descriptor: &AdapterDescriptor| {
+        let mut caps = descriptor.capabilities;
+        let saved_listing = match reg.open_index_if_present() {
+            Ok(Some(idx)) => match idx.listing_for_binding(
+                source,
+                &config.kind,
+                config.endpoint(),
+                config.account.as_deref(),
+            ) {
+                Ok(saved) => saved,
+                Err(_) => {
+                    caps = SourceCapabilities::read_only();
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(_) => {
+                caps = SourceCapabilities::read_only();
+                None
+            }
+        };
+        if let Some(saved) = &saved_listing {
+            caps = caps.intersect(&saved.capabilities);
+        } else if descriptor.requires_explicit_account && config.account.is_none() {
+            caps = SourceCapabilities::read_only();
+        }
+        (caps, saved_listing)
+    };
+    let (mut caps, mut saved_listing) = load_caps(reg, config, &descriptor);
+    if !caps.supports(Capability::Create)
+        && recover_empty_capabilities_for_binding(
+            reg,
+            source,
+            None,
+            Some(Capability::Create),
+            adapters,
+            warn,
+        )?
+    {
+        (caps, saved_listing) = load_caps(reg, config, &descriptor);
+    }
+    if !caps.supports(Capability::Create) {
+        return Err(SourceError::Unsupported(format!(
+            "source `{source}` does not support creating projects"
+        )));
+    }
+    let expected_account = saved_listing
+        .as_ref()
+        .and_then(|saved| saved.account_id.as_deref());
+    let (conn, bound_account) =
+        connect_configured_with_adapters(reg, source, expected_account, adapters, warn)?;
+    let live_account = conn.account_id()?;
+    let effective_expected = expected_account.or(bound_account.as_deref());
+    resolve_account_binding(
+        source,
+        &descriptor,
+        config,
+        effective_expected,
+        live_account.as_deref(),
+    )?;
+    if !caps
+        .intersect(&conn.capabilities())
+        .supports(Capability::Create)
+    {
+        return Err(SourceError::Unsupported(format!(
+            "source `{source}` does not support creating projects"
+        )));
+    }
+    conn.create_project(project_id, config_toml, force)
 }
 
 pub fn forget_project(
@@ -206,10 +466,19 @@ pub fn forget_project(
     id: &str,
     on_wait: impl Fn(&str, Duration),
 ) -> Result<(), SourceError> {
+    forget_project_with_adapters(reg, id, &AdapterRegistry::default(), on_wait)
+}
+
+pub fn forget_project_with_adapters(
+    reg: &mut Registry,
+    id: &str,
+    adapters: &AdapterRegistry,
+    on_wait: impl Fn(&str, Duration),
+) -> Result<(), SourceError> {
     let (source, project) = reg
         .split_source_id(id)
         .ok_or_else(|| SourceError::Config(format!("`{id}` names no project of a source")))?;
-    let known = known_sources(reg)?
+    let known = known_sources_with_adapters(reg, adapters)?
         .into_iter()
         .filter(|known| known.name == source)
         .flat_map(|known| known.projects)
@@ -226,7 +495,16 @@ pub fn forget_project(
     }
     let _locks = lock_ids(reg, &[id.to_string()], on_wait)?;
     let index = SqliteIndex::open(&reg.index_path())?;
+    let binding_key = reg
+        .source(source)
+        .ok()
+        .and_then(|cfg| source_binding_key(&index, source, cfg));
     index.purge_project(id)?;
+    if let Some(binding_key) = binding_key
+        && !binding_key_is_shared_with_other_source(reg, &index, source, &binding_key)
+    {
+        index.forget_source_project_task_keys(&binding_key, project)?;
+    }
     index.forget_listed(source, project)?;
     if reg.default.as_deref() == Some(id) {
         reg.update(|reg| {

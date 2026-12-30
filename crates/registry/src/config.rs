@@ -716,6 +716,35 @@ impl Registry {
         Ok(lock)
     }
 
+    pub fn project_location(&self, project: &Project) -> String {
+        if project.backend == BackendKind::Remote
+            && let Some(source_name) = project.source.as_deref()
+            && let Ok(config) = self.source(source_name)
+            && (config.kind != crate::CADET_SOURCE || config.account.is_some())
+        {
+            let endpoint = config.endpoint();
+            let remote_id = project.remote_id();
+            let (acct_tag, acct_val) = match config.account.as_deref() {
+                Some(acct) => ("explicit", acct),
+                None => ("legacy", ""),
+            };
+            return format!(
+                "source:v1:{}={}:{}={}:{}={}:{}={}:{}={}",
+                config.kind.len(),
+                config.kind,
+                acct_tag.len(),
+                acct_tag,
+                acct_val.len(),
+                acct_val,
+                endpoint.len(),
+                endpoint,
+                remote_id.len(),
+                remote_id,
+            );
+        }
+        project.location()
+    }
+
     pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
         let now = Self::load_from(self.root.clone())?;
         let current = match seen.and_then(|project| project.source.as_deref()) {
@@ -725,7 +754,13 @@ impl Registry {
             _ => now.find(id).cloned(),
         };
         let unmoved = match (&current, seen) {
-            (Some(now), Some(seen)) => now.is_at(seen),
+            (Some(now_proj), Some(seen_proj)) => {
+                now.project_location(now_proj) == self.project_location(seen_proj)
+                    && match (now_proj.place(), seen_proj.place()) {
+                        (Some(one), Some(other)) => one.is_same(&other),
+                        _ => true,
+                    }
+            }
             (now, seen) => now.is_none() && seen.is_none(),
         };
         if unmoved {

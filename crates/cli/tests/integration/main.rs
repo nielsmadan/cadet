@@ -1,6 +1,7 @@
 mod shared;
 
 mod accept_missing;
+mod adapters;
 mod arguments;
 mod batch;
 mod body_file;

@@ -27,16 +27,62 @@ impl ProjectRename {
     }
 }
 
+pub fn validate_source_type(kind: &str) -> Result<(), String> {
+    if kind.is_empty()
+        || kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        || !kind
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(format!(
+            "invalid source `type` `{kind}` — use lowercase ASCII letters, digits, `-` or `_`"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_source_account(account: &str) -> Result<String, String> {
+    let trimmed = account.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err("`account` must be a non-empty string without control characters".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CadetSource {
-    pub url: String,
+pub struct SourceConfig {
+    pub kind: String,
+    pub url: Option<String>,
+    pub account: Option<String>,
     pub projects: Option<Vec<String>>,
     pub exclude: Vec<String>,
     pub token_env: Option<String>,
     pub renames: BTreeMap<String, ProjectRename>,
 }
 
-impl CadetSource {
+pub type CadetSource = SourceConfig;
+
+impl SourceConfig {
+    pub fn cadet(url: impl Into<String>) -> Self {
+        Self {
+            kind: CADET_SOURCE.to_string(),
+            url: Some(url.into()),
+            account: None,
+            projects: None,
+            exclude: Vec::new(),
+            token_env: None,
+            renames: BTreeMap::new(),
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        self.url.as_deref().unwrap_or("")
+    }
+
     pub fn filter(&self) -> Result<ProjectFilter, String> {
         ProjectFilter::parse(
             self.projects.as_deref(),
@@ -52,7 +98,7 @@ impl CadetSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub name: String,
-    pub config: Result<CadetSource, String>,
+    pub config: Result<SourceConfig, String>,
 }
 
 pub fn validate_source_name(name: &str) -> Result<(), String> {
@@ -133,31 +179,37 @@ fn parse_renames(item: Option<&Item>) -> Result<BTreeMap<String, ProjectRename>,
         .collect()
 }
 
-fn parse_source(name: &str, item: &Item) -> Result<CadetSource, String> {
+fn parse_source(name: &str, item: &Item) -> Result<SourceConfig, String> {
     validate_source_name(name)?;
     let table = item.as_table_like().ok_or("must be a table")?;
-    match text(table, "type")? {
-        Some(CADET_SOURCE) => {}
-        Some(other) => {
-            return Err(format!(
-                "unknown type `{other}` — this version of Cadet knows only `{CADET_SOURCE}`"
-            ));
+    let kind = match text(table, "type")? {
+        Some(raw) => {
+            validate_source_type(raw)?;
+            raw.to_string()
         }
         None => return Err(format!("missing `type` — expected `{CADET_SOURCE}`")),
-    }
+    };
     if table.contains_key("token") {
         return Err(format!(
             "tokens do not belong in config.toml — remove `token` and run `cadet source token {name}`"
         ));
     }
-    let url = normalize_base_url(text(table, "url")?.ok_or("missing `url`")?)
-        .map_err(|e| format!("invalid `url`: {e}"))?;
+    let url = match text(table, "url")? {
+        Some(raw) => Some(normalize_base_url(raw).map_err(|e| format!("invalid `url`: {e}"))?),
+        None if kind == CADET_SOURCE => return Err("missing `url`".into()),
+        None => None,
+    };
+    let account = text(table, "account")?
+        .map(validate_source_account)
+        .transpose()?;
     let token_env = text(table, "token_env")?
         .map(validate_token_env)
         .transpose()?;
     let filter = ProjectFilter::parse_toml(table.get("projects"), table.get("exclude"))?;
-    Ok(CadetSource {
+    Ok(SourceConfig {
+        kind,
         url,
+        account,
         projects: filter.project_patterns(),
         exclude: filter.exclude_patterns(),
         token_env,
@@ -306,7 +358,7 @@ impl Registry {
             path: None,
             place: None,
             backend: BackendKind::Remote,
-            url: Some(config.url.clone()),
+            url: config.url.clone(),
             remote_project: Some(project.to_string()),
             token_env: config.token_env.clone(),
             source: Some(source.to_string()),
@@ -370,8 +422,13 @@ impl Registry {
             .get_mut(name)
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| format!("could not write source `{name}`"))?;
-        set(table, "type", Some(CADET_SOURCE.into()));
-        set(table, "url", Some(source.url.as_str().into()));
+        validate_source_type(&source.kind)?;
+        if let Some(account) = &source.account {
+            validate_source_account(account)?;
+        }
+        set(table, "type", Some(source.kind.as_str().into()));
+        set(table, "url", source.url.as_deref().map(Into::into));
+        set(table, "account", source.account.as_deref().map(Into::into));
         set(
             table,
             "projects",

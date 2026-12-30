@@ -7,8 +7,8 @@ use cadet_app::{
     TaskChanges, TaskDraft, check_title, extract_description_tags, extract_tags, parse_message,
     parse_priority_for, parse_tag,
 };
-use cadet_backend_remote::RemoteBackend;
 use cadet_core::{FieldValue, Priority, ProjectConfig, resolve_due};
+use cadet_sources::SourceBackend;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -51,7 +51,7 @@ pub fn prepare(
     options: Options,
     reg: &Registry,
     project: &Project,
-    remote: Option<&RemoteBackend>,
+    remote: Option<&dyn SourceBackend>,
     today: jiff::civil::Date,
 ) -> Result<Option<TaskDraft>, Box<dyn std::error::Error>> {
     let (cfg, config_path) = load_config_with_remote(reg, project, remote)?;

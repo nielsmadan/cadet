@@ -268,7 +268,7 @@ impl SourcesView {
         let name = input("studio", editing.clone().unwrap_or_default(), false);
         let url = input(
             "https://studio.example:7485",
-            config.map(|c| c.url.clone()).unwrap_or_default(),
+            config.and_then(|c| c.url.clone()).unwrap_or_default(),
             false,
         );
         let token = input(
@@ -482,7 +482,7 @@ impl SourcesView {
         };
         let plural = if projects == 1 { "" } else { "s" };
         let address = match &state.source.config {
-            Ok(config) => config.url.clone(),
+            Ok(config) => config.endpoint().to_string(),
             Err(_) => "see config.toml".into(),
         };
         let summary = match state.source.synced_ms {

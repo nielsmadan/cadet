@@ -1,9 +1,13 @@
-use crate::{SourceError, open_remote};
+use crate::adapter::{AccountBinding, AdapterRegistry, SourceBinding, resolve_account_binding};
+use crate::discover::recover_empty_capabilities_for_binding;
+use crate::{SourceError, open_remote_with_adapters, project_capabilities_with_adapters};
 use cadet_app::AppError;
-use cadet_app::outbox::{Outbox, OutboxError, OutboxProject, ProjectedTask, SyncStep};
-use cadet_core::{BackendError, ProjectConfig, Task, TaskUid};
+use cadet_app::outbox::{
+    ChangeId, Outbox, OutboxError, OutboxProject, ProjectedTask, SyncStep, TaskChange,
+};
+use cadet_core::{Backend, BackendError, Capability, ProjectConfig, Task, TaskUid};
 use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
-use cadet_store_sqlite::{IndexError, SqliteIndex};
+use cadet_store_sqlite::{IndexError, SavedProjectStatus, SqliteIndex};
 use jiff::Timestamp;
 use std::path::Path;
 use std::time::Duration;
@@ -44,18 +48,133 @@ pub fn client_project_id(project: &OutboxProject) -> String {
         )
 }
 
+pub fn target_for_registry(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<OutboxProject, OutboxError> {
+    if project.backend != BackendKind::Remote {
+        return Err(OutboxError::Change(
+            "only remote projects use the task outbox".into(),
+        ));
+    }
+    let Some(source_name) = project.source.as_deref() else {
+        return target(project);
+    };
+    let config = reg.source(source_name).map_err(OutboxError::Change)?;
+    let adapter = adapters
+        .resolve_configured(source_name, config)
+        .map_err(|err| OutboxError::Change(err.to_string()))?;
+    let descriptor = adapter.descriptor();
+    let caps = project_capabilities_with_adapters(reg, project, adapters)
+        .map_err(|err| OutboxError::Change(err.to_string()))?;
+    if !caps.supports(Capability::Outbox) {
+        return Err(OutboxError::Change(format!(
+            "project `{}` does not support {}",
+            project.id,
+            Capability::Outbox.label()
+        )));
+    }
+    let cached_account = reg
+        .open_index_if_present()
+        .map_err(OutboxError::Cache)?
+        .and_then(|index| {
+            index
+                .listing_for_binding(
+                    source_name,
+                    &config.kind,
+                    config.endpoint(),
+                    config.account.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .and_then(|saved| saved.account_id)
+        });
+    let account = match (config.account.as_deref(), cached_account.as_deref()) {
+        (Some(cfg_acct), Some(saved_acct)) if cfg_acct != saved_acct => {
+            return Err(OutboxError::Change(format!(
+                "source `{source_name}` has conflicting account bindings (`{cfg_acct}` vs `{saved_acct}`)"
+            )));
+        }
+        (Some(acct), _) | (None, Some(acct)) => AccountBinding::parse_explicit(acct)
+            .map_err(|err| OutboxError::Change(err.to_string()))?,
+        (None, None) if !descriptor.requires_explicit_account => AccountBinding::LegacyEndpoint,
+        (None, None) => {
+            return Err(OutboxError::Change(format!(
+                "source `{source_name}` has no verified account identity — refresh the source before queueing changes"
+            )));
+        }
+    };
+    let binding = SourceBinding {
+        source: source_name.to_string(),
+        provider: config.kind.clone(),
+        endpoint: config.endpoint().to_string(),
+        account,
+    };
+    binding.outbox_project(project.remote_id())
+}
+
+pub fn enqueue_with_adapters(
+    outbox: &Outbox,
+    reg: &Registry,
+    project: &Project,
+    change: TaskChange,
+    adapters: &AdapterRegistry,
+) -> Result<ChangeId, OutboxError> {
+    let caps = project_capabilities_with_adapters(reg, project, adapters)
+        .map_err(|err| OutboxError::Change(err.to_string()))?;
+    for required in change.required_capabilities() {
+        if !caps.supports(required) {
+            return Err(OutboxError::Change(format!(
+                "project `{}` does not support {}",
+                project.id,
+                required.label()
+            )));
+        }
+    }
+    let target = target_for_registry(reg, project, adapters)?;
+    outbox.enqueue(&target, change)
+}
+
 pub fn read_project(outbox: &Outbox, project: &Project) -> Result<QueuedProject, OutboxError> {
-    let target = target(project)?;
-    let (tasks, (config, synced_ms)) = outbox.project_tasks(&target, || {
+    read_project_with_adapters(outbox, project, &AdapterRegistry::default())
+}
+
+pub fn read_project_with_adapters(
+    outbox: &Outbox,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<QueuedProject, OutboxError> {
+    let reg = Registry::load_from(outbox.home().to_path_buf()).ok();
+    let expected_location = reg
+        .as_ref()
+        .map_or_else(|| project.location(), |reg| reg.project_location(project));
+    struct CachedMeta {
+        config: Option<ProjectConfig>,
+        synced_ms: Option<i64>,
+    }
+    let load_cached = || -> Result<(Vec<cadet_core::Task>, CachedMeta), OutboxError> {
         let path = outbox.home().join("index.db");
         if !path.try_exists()? {
-            return Ok((Vec::new(), (None, None)));
+            return Ok((
+                Vec::new(),
+                CachedMeta {
+                    config: None,
+                    synced_ms: None,
+                },
+            ));
         }
         let index = SqliteIndex::open(&path).map_err(cache_error)?;
         index
             .read_together(|| -> Result<_, AppError> {
-                if !index.is_bound_to(&project.id, &project.location())? {
-                    return Ok((Vec::new(), (None, None)));
+                if !index.is_bound_to(&project.id, &expected_location)? {
+                    return Ok((
+                        Vec::new(),
+                        CachedMeta {
+                            config: None,
+                            synced_ms: None,
+                        },
+                    ));
                 }
                 let config = index
                     .cached_project_config(&project.id)?
@@ -64,15 +183,39 @@ pub fn read_project(outbox: &Outbox, project: &Project) -> Result<QueuedProject,
                     .map_err(|err| AppError::Refused(err.to_string()))?;
                 Ok((
                     index.list_cached_tasks(&project.id)?,
-                    (config, index.last_sync(&project.id)?),
+                    CachedMeta {
+                        config,
+                        synced_ms: index.last_sync(&project.id)?,
+                    },
                 ))
             })
             .map_err(cache_error)
-    })?;
+    };
+    let target = match &reg {
+        Some(reg) if project.source.is_some() => {
+            let caps = project_capabilities_with_adapters(reg, project, adapters)
+                .map_err(|err| OutboxError::Change(err.to_string()))?;
+            if !caps.supports(Capability::Outbox) {
+                let (cached_tasks, meta) = load_cached()?;
+                let tasks = cached_tasks
+                    .into_iter()
+                    .map(ProjectedTask::cached)
+                    .collect();
+                return Ok(QueuedProject {
+                    config: meta.config,
+                    tasks,
+                    synced_ms: meta.synced_ms,
+                });
+            }
+            target_for_registry(reg, project, adapters)?
+        }
+        _ => target(project)?,
+    };
+    let (tasks, meta) = outbox.project_tasks(&target, load_cached)?;
     Ok(QueuedProject {
-        config,
+        config: meta.config,
         tasks,
-        synced_ms,
+        synced_ms: meta.synced_ms,
     })
 }
 
@@ -81,8 +224,20 @@ pub fn read_task(
     project: &Project,
     uid: &TaskUid,
 ) -> Result<(Option<ProjectedTask>, Option<ProjectConfig>), OutboxError> {
-    let target = target(project)?;
-    outbox.project_task(&target, uid, || {
+    read_task_with_adapters(outbox, project, uid, &AdapterRegistry::default())
+}
+
+pub fn read_task_with_adapters(
+    outbox: &Outbox,
+    project: &Project,
+    uid: &TaskUid,
+    adapters: &AdapterRegistry,
+) -> Result<(Option<ProjectedTask>, Option<ProjectConfig>), OutboxError> {
+    let reg = Registry::load_from(outbox.home().to_path_buf()).ok();
+    let expected_location = reg
+        .as_ref()
+        .map_or_else(|| project.location(), |reg| reg.project_location(project));
+    let load_cached = || -> Result<(Option<Task>, Option<ProjectConfig>), OutboxError> {
         let path = outbox.home().join("index.db");
         if !path.try_exists()? {
             return Ok((None, None));
@@ -90,7 +245,7 @@ pub fn read_task(
         let index = SqliteIndex::open(&path).map_err(cache_error)?;
         index
             .read_together(|| -> Result<_, AppError> {
-                if !index.is_bound_to(&project.id, &project.location())? {
+                if !index.is_bound_to(&project.id, &expected_location)? {
                     return Ok((None, None));
                 }
                 let config = index
@@ -101,16 +256,34 @@ pub fn read_task(
                 Ok((index.get_cached_task(&project.id, uid)?, config))
             })
             .map_err(cache_error)
-    })
+    };
+    let target = match &reg {
+        Some(reg) if project.source.is_some() => {
+            let caps = project_capabilities_with_adapters(reg, project, adapters)
+                .map_err(|err| OutboxError::Change(err.to_string()))?;
+            if !caps.supports(Capability::Outbox) {
+                let (task, config) = load_cached()?;
+                return Ok((task.map(ProjectedTask::cached), config));
+            }
+            target_for_registry(reg, project, adapters)?
+        }
+        _ => target(project)?,
+    };
+    outbox.project_task(&target, uid, load_cached)
 }
 
 pub struct ServerTasks {
     registry: Registry,
     index: Option<SqliteIndex>,
+    adapters: AdapterRegistry,
 }
 
 impl ServerTasks {
     pub fn open(home: &Path) -> Result<Self, OutboxError> {
+        Self::open_with_adapters(home, AdapterRegistry::default())
+    }
+
+    pub fn open_with_adapters(home: &Path, adapters: AdapterRegistry) -> Result<Self, OutboxError> {
         let registry = Registry::load_existing(home.to_path_buf()).map_err(cache_error)?;
         let path = registry.index_path();
         let index = path
@@ -118,17 +291,22 @@ impl ServerTasks {
             .then(|| SqliteIndex::open(&path))
             .transpose()
             .map_err(cache_error)?;
-        Ok(Self { registry, index })
+        Ok(Self {
+            registry,
+            index,
+            adapters,
+        })
     }
 
     pub fn read(&self, target: &OutboxProject, uid: &TaskUid) -> Result<Option<Task>, OutboxError> {
-        let project = bound_project(&self.registry, target).map_err(cache_error)?;
+        let project = bound_project(&self.registry, target, &self.adapters).map_err(cache_error)?;
         let Some(index) = &self.index else {
             return Ok(None);
         };
+        let expected_location = self.registry.project_location(&project);
         index
             .read_together(|| -> Result<_, AppError> {
-                if !index.is_bound_to(&project.id, &project.location())? {
+                if !index.is_bound_to(&project.id, &expected_location)? {
                     return Ok(None);
                 }
                 Ok(index.get_cached_task(&project.id, uid)?)
@@ -143,19 +321,110 @@ pub fn sync_project(
     now: Timestamp,
     warn: &dyn Fn(&str),
 ) -> Result<SyncStep, OutboxError> {
+    sync_project_with_adapters(outbox, target, now, &AdapterRegistry::default(), warn)
+}
+
+pub fn sync_project_with_adapters(
+    outbox: &Outbox,
+    target: &OutboxProject,
+    now: Timestamp,
+    adapters: &AdapterRegistry,
+    warn: &dyn Fn(&str),
+) -> Result<SyncStep, OutboxError> {
     outbox.sync_project(
         target,
         now,
         |id| {
-            let (reg, project) = current_project(outbox.home(), target)?;
-            let remote = open_remote(&reg, &project).map_err(source_error)?;
+            let (reg, project) = current_project(outbox.home(), target, adapters)?;
+            match reg.open_index_if_present() {
+                Ok(None) => {}
+                Ok(Some(index)) => {
+                    if let Some(source_name) = project.source.as_deref()
+                        && let Ok(config) = reg.source(source_name)
+                    {
+                        adapters
+                            .resolve_configured(source_name, config)
+                            .map_err(source_error)?;
+                        let check_cached =
+                            |index: &SqliteIndex| -> Result<Option<bool>, BackendError> {
+                                match index.listing_for_binding(
+                                    source_name,
+                                    &config.kind,
+                                    config.endpoint(),
+                                    config.account.as_deref(),
+                                ) {
+                                    Ok(Some(saved)) => {
+                                        if let Some(proj) = saved
+                                            .projects
+                                            .iter()
+                                            .find(|p| p.id == project.remote_id())
+                                        {
+                                            match proj.status {
+                                                SavedProjectStatus::LostAccess => {
+                                                    return Err(BackendError::AccessLost(format!(
+                                                        "source `{source_name}` lost access to `{}`",
+                                                        project.remote_id()
+                                                    )));
+                                                }
+                                                SavedProjectStatus::Deleted => {
+                                                    return Err(BackendError::ProjectDeleted(
+                                                        format!(
+                                                            "source `{source_name}` deleted `{}`",
+                                                            project.remote_id()
+                                                        ),
+                                                    ));
+                                                }
+                                                SavedProjectStatus::Listed
+                                                | SavedProjectStatus::Unlisted => {}
+                                            }
+                                        }
+                                        let caps = project_capabilities_with_adapters(
+                                            &reg, &project, adapters,
+                                        )
+                                        .map_err(source_error)?;
+                                        Ok(Some(caps.supports(Capability::Outbox)))
+                                    }
+                                    Ok(None) => Ok(None),
+                                    Err(err) => Err(BackendError::Io(err.to_string())),
+                                }
+                            };
+                        if check_cached(&index)? == Some(false) {
+                            let recovered = recover_empty_capabilities_for_binding(
+                                &reg,
+                                source_name,
+                                Some(project.remote_id()),
+                                Some(Capability::Outbox),
+                                adapters,
+                                warn,
+                            )
+                            .map_err(source_error)?;
+                            if !recovered || check_cached(&index)? == Some(false) {
+                                return Err(BackendError::Unsupported {
+                                    capability: Capability::Outbox.label().to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => return Err(BackendError::Io(err)),
+            }
+            let remote =
+                open_remote_with_adapters(&reg, &project, adapters).map_err(source_error)?;
             for warning in remote.warnings {
                 warn(&warning);
             }
-            Ok(remote.backend.with_queued_errors().for_command(id.clone()))
+            verify_live_outbox_binding(&reg, &project, target, remote.binding.as_ref(), adapters)?;
+            if !remote.capabilities.supports(Capability::Outbox)
+                || !remote.backend.capabilities().supports(Capability::Outbox)
+            {
+                return Err(BackendError::Unsupported {
+                    capability: Capability::Outbox.label().to_string(),
+                });
+            }
+            Ok(remote.backend.with_queued_errors().with_command(id.clone()))
         },
         |backend| {
-            let (reg, project) = current_project(outbox.home(), target)?;
+            let (reg, project) = current_project(outbox.home(), target, adapters)?;
             let lock = reg
                 .lock_tasks_for(&project, Duration::ZERO, |_| {})
                 .map_err(|err| {
@@ -166,7 +435,7 @@ pub fn sync_project(
                     }
                 })?;
             let app = reg
-                .open_app(&project, &lock, Box::new(backend), None)
+                .open_app(&project, &lock, backend.into_backend(), None)
                 .map_err(publish_error)?;
             let refresh = app.refresh_outbox_cache(Timestamp::now().max(now).as_millisecond());
             for warning in app.drain_warnings() {
@@ -178,18 +447,76 @@ pub fn sync_project(
     )
 }
 
+fn verify_live_outbox_binding(
+    reg: &Registry,
+    project: &Project,
+    queued: &OutboxProject,
+    live_binding: Option<&SourceBinding>,
+    adapters: &AdapterRegistry,
+) -> Result<(), BackendError> {
+    let Some(source_name) = project.source.as_deref() else {
+        if target(project)
+            .as_ref()
+            .is_ok_and(|current| current == queued)
+        {
+            return Ok(());
+        }
+        return Err(BackendError::Refused(format!(
+            "remote project `{}` has changed its target",
+            project.id
+        )));
+    };
+    let config = reg.source(source_name).map_err(BackendError::Refused)?;
+    let adapter = adapters
+        .resolve_configured(source_name, config)
+        .map_err(|err| BackendError::Refused(err.to_string()))?;
+    let descriptor = adapter.descriptor();
+    let Some(binding) = live_binding else {
+        return Err(BackendError::Refused(format!(
+            "source `{source_name}` did not provide a verifiable account binding"
+        )));
+    };
+    let verified = resolve_account_binding(
+        source_name,
+        &descriptor,
+        config,
+        None,
+        binding.account.as_id(),
+    )
+    .map_err(|err| BackendError::Refused(err.to_string()))?;
+    let live_target = SourceBinding {
+        source: binding.source.clone(),
+        provider: binding.provider.clone(),
+        endpoint: binding.endpoint.clone(),
+        account: verified,
+    }
+    .outbox_project(project.remote_id())
+    .map_err(|err| BackendError::Refused(err.to_string()))?;
+    if &live_target != queued {
+        return Err(BackendError::Refused(format!(
+            "source `{source_name}` now connects to a different account or endpoint — queued changes were not replayed"
+        )));
+    }
+    Ok(())
+}
+
 fn current_project(
     home: &Path,
     queued: &OutboxProject,
+    adapters: &AdapterRegistry,
 ) -> Result<(Registry, Project), BackendError> {
     let reg = Registry::load_existing(home.to_path_buf()).map_err(|err| {
         BackendError::Io(format!("the source configuration cannot be read: {err}"))
     })?;
-    let project = bound_project(&reg, queued)?;
+    let project = bound_project(&reg, queued, adapters)?;
     Ok((reg, project))
 }
 
-fn bound_project(reg: &Registry, queued: &OutboxProject) -> Result<Project, BackendError> {
+fn bound_project(
+    reg: &Registry,
+    queued: &OutboxProject,
+    adapters: &AdapterRegistry,
+) -> Result<Project, BackendError> {
     if let Some(id) = queued.source().strip_prefix(EXPLICIT_PROJECT_PREFIX) {
         let project = reg.find(id).cloned().ok_or_else(|| {
             BackendError::Refused(format!("remote project `{id}` is no longer configured"))
@@ -207,9 +534,17 @@ fn bound_project(reg: &Registry, queued: &OutboxProject) -> Result<Project, Back
     if let Some(reason) = &reg.sources_error {
         return Err(BackendError::Io(reason.clone()));
     }
-    if reg.has_source(queued.source()) {
-        reg.source(queued.source()).map_err(BackendError::Io)?;
-    }
+    let config = if reg.has_source(queued.source()) {
+        reg.source(queued.source()).map_err(BackendError::Io)?
+    } else {
+        return Err(BackendError::Refused(
+            reg.source(queued.source()).unwrap_err(),
+        ));
+    };
+    let adapter = adapters
+        .resolve_configured(queued.source(), config)
+        .map_err(|err| BackendError::Refused(err.to_string()))?;
+    let descriptor = adapter.descriptor();
     let project = reg
         .source_project(queued.source(), queued.project())
         .map_err(BackendError::Refused)?;
@@ -219,16 +554,70 @@ fn bound_project(reg: &Registry, queued: &OutboxProject) -> Result<Project, Back
             project.id,
         )));
     }
-    if target(&project)
-        .as_ref()
-        .is_ok_and(|current| current == queued)
-    {
-        return Ok(project);
+    if !descriptor.capabilities.supports(Capability::Outbox) {
+        return Err(BackendError::Unsupported {
+            capability: Capability::Outbox.label().to_string(),
+        });
     }
-    Err(BackendError::Refused(format!(
-        "source `{}` has changed its address",
-        queued.source()
-    )))
+    let cached_account = reg
+        .open_index_if_present()
+        .ok()
+        .flatten()
+        .and_then(|index| {
+            index
+                .listing_for_binding(
+                    queued.source(),
+                    &config.kind,
+                    config.endpoint(),
+                    config.account.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .and_then(|saved| saved.account_id)
+        });
+    if queued.is_legacy_endpoint() {
+        if descriptor.requires_explicit_account
+            || config.account.is_some()
+            || cached_account.is_some()
+        {
+            return Err(BackendError::Refused(format!(
+                "source `{}` has changed its account, provider, or address",
+                queued.source()
+            )));
+        }
+        if target(&project)
+            .as_ref()
+            .is_ok_and(|current| current == queued)
+        {
+            return Ok(project);
+        }
+        return Err(BackendError::Refused(format!(
+            "source `{}` has changed its address",
+            queued.source()
+        )));
+    }
+    if let Some(account) = config.account.as_deref().or(cached_account.as_deref()) {
+        let expected_target = OutboxProject::for_binding(
+            queued.source(),
+            &config.kind,
+            config.endpoint(),
+            Some(account),
+            project.remote_id(),
+        )
+        .map_err(|err| BackendError::Refused(err.to_string()))?;
+        if &expected_target != queued {
+            return Err(BackendError::Refused(format!(
+                "source `{}` has changed its account, provider, or address",
+                queued.source()
+            )));
+        }
+    } else if !descriptor.requires_explicit_account {
+        return Err(BackendError::Refused(format!(
+            "source `{}` has changed its account, provider, or address",
+            queued.source()
+        )));
+    }
+    Ok(project)
 }
 
 fn source_error(error: SourceError) -> BackendError {
@@ -236,6 +625,18 @@ fn source_error(error: SourceError) -> BackendError {
         SourceError::Unreachable(reason) => BackendError::Unavailable(reason),
         SourceError::ProjectUnavailable(reason) => BackendError::ProjectUnavailable(reason),
         SourceError::NotServed(_) => BackendError::ProjectNotShared,
+        SourceError::AccessLost(reason) => BackendError::AccessLost(reason),
+        SourceError::ProjectDeleted(reason) => BackendError::ProjectDeleted(reason),
+        SourceError::RateLimited {
+            message,
+            retry_after_ms,
+        } => BackendError::RateLimited {
+            reason: message,
+            retry_after_ms,
+        },
+        SourceError::TokenRejected(_) => BackendError::TokenRejected,
+        SourceError::AccountMismatch(reason) => BackendError::Refused(reason),
+        SourceError::Unsupported(reason) => BackendError::Unsupported { capability: reason },
         other => BackendError::Io(other.to_string()),
     }
 }

@@ -2,13 +2,16 @@ use crate::TEMPLATE;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::{markdown_files_under, markdown_files_under_filtered};
-use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
+use cadet_backend_remote::{is_same_address, normalize_base_url};
 use cadet_core::{
-    Backend, BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey,
+    Backend, BackendError, Capability, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey,
     TaskPathFilter, Workflow,
 };
-use cadet_registry::{BackendKind, CadetSource, FilterDecision, Place, Project, Registry};
+use cadet_registry::{
+    BackendKind, CADET_SOURCE, FilterDecision, Place, Project, Registry, SourceConfig,
+};
 use cadet_remote_protocol::{validate_new_project_id, validate_project_id};
+use cadet_sources::SourceBackend;
 use cadet_sources::credentials::{self, Token, TokenError};
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
@@ -410,7 +413,7 @@ fn render_project_toml(
 enum WorkflowSource {
     Local(PathBuf),
     Remote {
-        backend: Box<RemoteBackend>,
+        backend: Box<dyn SourceBackend>,
         version: i64,
         display: String,
     },
@@ -438,6 +441,7 @@ impl WorkflowFile {
 fn read_workflow(
     reg: &Registry,
     id: Option<&str>,
+    require_write: bool,
     stderr: &mut Vec<String>,
 ) -> Result<WorkflowFile, String> {
     let cwd = std::env::current_dir().ok();
@@ -445,7 +449,19 @@ fn read_workflow(
     let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
     let (src, source) = match project.backend {
         BackendKind::Remote => {
-            let opened = match cadet_sources::open_remote(reg, &project) {
+            let adapters = crate::adapters();
+            if require_write
+                && let Err(e) = cadet_sources::require_project_capability_with_adapters(
+                    reg,
+                    &project,
+                    Capability::Edit,
+                    &adapters,
+                )
+            {
+                drop(lock);
+                return Err(e.to_string());
+            }
+            let opened = match cadet_sources::open_remote_with_adapters(reg, &project, &adapters) {
                 Ok(opened) => opened,
                 Err(e) => {
                     drop(lock);
@@ -455,7 +471,7 @@ fn read_workflow(
             crate::collect_notes(&opened.warnings, stderr);
             let backend = opened.backend;
             let loaded = backend.load_project_toml();
-            crate::collect_remote_warnings(&backend, stderr);
+            crate::collect_remote_warnings(backend.as_ref(), stderr);
             let (src, version) = match loaded {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -467,7 +483,7 @@ fn read_workflow(
             (
                 src,
                 WorkflowSource::Remote {
-                    backend: Box::new(backend),
+                    backend,
                     version,
                     display,
                 },
@@ -629,7 +645,7 @@ fn open_workflow_app(
     stderr: &mut Vec<String>,
 ) -> Result<cadet_app::App, String> {
     let remote = match &f.source {
-        WorkflowSource::Remote { backend, .. } => Some((**backend).clone()),
+        WorkflowSource::Remote { backend, .. } => backend.clone_backend(),
         WorkflowSource::Local(_) => None,
     };
     crate::open_app_with_remote(reg, &f.project, &f.lock, remote, stderr).map_err(|e| e.to_string())
@@ -703,7 +719,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
     match cmd {
         StateCmd::Ls { id } => {
             let mut stderr = Vec::new();
-            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let f = match read_workflow(reg, id.as_deref(), false, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -735,7 +751,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
         }
         StateCmd::SetDefault { id } => {
             let mut stderr = Vec::new();
-            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let f = match read_workflow(reg, id.as_deref(), false, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -765,7 +781,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             terminal,
         } => {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -820,7 +836,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             mut move_to,
         } => loop {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -916,7 +932,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
         },
         StateCmd::Rename { from, to, id } => {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1243,7 +1259,7 @@ fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
     match cmd {
         PriorityCmd::Ls { id } => {
             let mut stderr = Vec::new();
-            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let f = match read_workflow(reg, id.as_deref(), false, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1266,7 +1282,7 @@ fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
         }
         PriorityCmd::SetDefault { value, id } => {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1306,7 +1322,7 @@ fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
             before,
         } => {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1361,7 +1377,7 @@ fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
             mut move_to,
         } => loop {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1463,7 +1479,7 @@ fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
         },
         PriorityCmd::Rename { from, to, id } => {
             let mut stderr = Vec::new();
-            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+            let mut f = match read_workflow(reg, id.as_deref(), true, &mut stderr) {
                 Ok(f) => f,
                 Err(e) => {
                     crate::output::write_stderr_lines(&stderr);
@@ -1664,8 +1680,14 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
             check_no_open_transfers_for_project_rm(&reg.root, &id)?;
             let default = reg.default.clone();
-            cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
-                .map_err(|e| e.to_string())?;
+            let adapters = crate::adapters();
+            cadet_sources::forget_project_with_adapters(
+                &mut reg,
+                &id,
+                &adapters,
+                crate::announce_wait,
+            )
+            .map_err(|e| e.to_string())?;
             let moved = match &reg.default {
                 _ if reg.default == default => String::new(),
                 Some(new_default) => format!("; default project is now `{new_default}`"),
@@ -1855,15 +1877,16 @@ fn prefix_cmd(reg: &Registry, cmd: PrefixCmd) -> Result<(), String> {
             let mut stderr = Vec::new();
             let (cfg, open_migration) = match project.backend {
                 BackendKind::Remote => {
-                    let opened =
-                        cadet_sources::open_remote(reg, &project).map_err(|e| e.to_string())?;
+                    let adapters = crate::adapters();
+                    let opened = cadet_sources::open_remote_with_adapters(reg, &project, &adapters)
+                        .map_err(|e| e.to_string())?;
                     crate::collect_notes(&opened.warnings, &mut stderr);
                     let cfg = opened.backend.load_project().map_err(|e| {
-                        crate::collect_remote_warnings(&opened.backend, &mut stderr);
+                        crate::collect_remote_warnings(opened.backend.as_ref(), &mut stderr);
                         crate::output::write_stderr_lines(&stderr);
                         crate::project_error(&project, e).to_string()
                     })?;
-                    crate::collect_remote_warnings(&opened.backend, &mut stderr);
+                    crate::collect_remote_warnings(opened.backend.as_ref(), &mut stderr);
                     (cfg, None)
                 }
                 BackendKind::Markdown | BackendKind::LocalDb => {
@@ -2093,7 +2116,8 @@ fn prefix_cmd(reg: &Registry, cmd: PrefixCmd) -> Result<(), String> {
 fn prefix_owner(reg: &Registry, id: &str, prefix: &str) -> (Option<String>, Vec<String>) {
     let mut check = reg.find_prefix_owner(prefix, Some(id));
     if check.owner.is_none() {
-        match cadet_sources::source_prefixes(reg) {
+        let adapters = crate::adapters();
+        match cadet_sources::source_prefixes_with_adapters(reg, &adapters) {
             Ok(prefixes) => {
                 check.unreadable.extend(prefixes.unchecked);
                 check.owner = prefixes
@@ -2340,7 +2364,9 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
     if let Some(error) = &reg.sources_error {
         crate::output::write_stderr_line(&format!("⚠ {error}"));
     }
-    let sources = cadet_sources::known_sources(reg).map_err(|e| e.to_string())?;
+    let adapters = crate::adapters();
+    let sources =
+        cadet_sources::known_sources_with_adapters(reg, &adapters).map_err(|e| e.to_string())?;
     let mut out = String::new();
     for source in &sources {
         for known in &source.projects {
@@ -2349,16 +2375,22 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
                 .project_rename(&known.project.id)
                 .map(crate::source::rename_details)
                 .unwrap_or_default();
-            let note = if known.listed {
-                ""
+            let note = match known.access {
+                cadet_sources::ProjectAccess::Listed => "",
+                cadet_sources::ProjectAccess::Unlisted => "  (no longer listed)",
+                cadet_sources::ProjectAccess::LostAccess => "  (access lost)",
+                cadet_sources::ProjectAccess::Deleted => "  (deleted on source)",
+            };
+            let ro = if known.listed && known.capabilities.is_read_only() {
+                "  [read-only]"
             } else {
-                "  (no longer listed)"
+                ""
             };
             push_project(
                 &mut out,
                 reg,
                 &known.project,
-                &format!("{url}{details}{note}"),
+                &format!("{url}{details}{note}{ro}"),
             );
         }
     }
@@ -2369,12 +2401,19 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
             (Err(error), _) => {
                 crate::output::write_stderr_line(&format!("⚠ {}", crate::terminal_safe(error)))
             }
-            (Ok(_), Some(ms)) => crate::output::write_stdout_line(&format!(
-                "source `{}`: projects as of {}",
-                source.name,
-                crate::local_time(ms)
-            ))
-            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?,
+            (Ok(_), Some(ms)) => {
+                let partial = if source.completeness.is_partial() {
+                    " (partial listing)"
+                } else {
+                    ""
+                };
+                crate::output::write_stdout_line(&format!(
+                    "source `{}`: projects as of {}{partial}",
+                    source.name,
+                    crate::local_time(ms)
+                ))
+                .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
+            }
             (Ok(_), None) => crate::output::write_stdout_line(&format!(
                 "source `{}`: has not listed its projects yet",
                 source.name
@@ -3061,15 +3100,23 @@ enum AddToFilterOutcome {
     NowExcluded(String),
 }
 
-fn add_to_filter_command(source_name: &str, config: &CadetSource, project_id: &str) -> String {
+fn add_to_filter_command(source_name: &str, config: &SourceConfig, project_id: &str) -> String {
     let mut parts = vec![
         "cadet".to_string(),
         "source".to_string(),
         "add".to_string(),
         shell_arg(source_name),
-        "--url".to_string(),
-        shell_arg(&config.url),
     ];
+    if config.kind != CADET_SOURCE {
+        parts.push("--type".to_string());
+        parts.push(shell_arg(&config.kind));
+    }
+    parts.push("--url".to_string());
+    parts.push(shell_arg(config.endpoint()));
+    if let Some(account) = &config.account {
+        parts.push("--account".to_string());
+        parts.push(shell_arg(account));
+    }
     if let Some(projects) = &config.projects {
         for pattern in projects {
             parts.push("--only".to_string());
@@ -3097,9 +3144,14 @@ fn add_to_filter_command(source_name: &str, config: &CadetSource, project_id: &s
 }
 
 fn cache_source_project(reg: &Registry, source_name: &str, full_id: &str, config_toml: &str) {
-    if let Err(err) =
-        cadet_sources::refresh_source(reg, source_name, crate::jiff_now_ms(), &crate::print_note)
-    {
+    let adapters = crate::adapters();
+    if let Err(err) = cadet_sources::refresh_source_with_adapters(
+        reg,
+        source_name,
+        crate::jiff_now_ms(),
+        &adapters,
+        &crate::print_note,
+    ) {
         crate::print_note(&format!(
             "project `{full_id}` was created, but refreshing source `{source_name}` failed: {err}"
         ));
@@ -3116,7 +3168,7 @@ fn cache_source_project(reg: &Registry, source_name: &str, full_id: &str, config
             "project `{full_id}` was created, but opening the local index failed: {err}"
         )),
     }
-    match cadet_sources::prefix_warnings(reg) {
+    match cadet_sources::prefix_warnings_with_adapters(reg, &adapters) {
         Ok(warnings) => crate::print_notes(&warnings),
         Err(err) => crate::print_note(&format!("could not check prefixes: {err}")),
     }
@@ -3158,6 +3210,19 @@ fn add_on_source(reg: &mut Registry, args: SourceProjectArgs) -> Result<(), Stri
     }
 
     let source_config = reg.source(&source)?.clone();
+    let adapters = crate::adapters();
+    let adapter = adapters
+        .resolve_configured(&source, &source_config)
+        .map_err(|e| e.to_string())?;
+    if !adapter
+        .descriptor()
+        .capabilities
+        .supports(Capability::Create)
+    {
+        return Err(format!(
+            "source `{source}` does not support creating projects"
+        ));
+    }
     validate_new_project_id(&remote_id)?;
     let filter = source_config.filter()?;
     let client_decision = filter.decision(&remote_id);
@@ -3195,12 +3260,13 @@ fn add_on_source(reg: &mut Registry, args: SourceProjectArgs) -> Result<(), Stri
     ProjectConfig::parse(&body)
         .map_err(|e| format!("generated project config would not parse: {e}"))?;
 
-    let created = cadet_sources::create_source_project(
+    let created = cadet_sources::create_source_project_with_adapters(
         reg,
         &source,
         &remote_id,
         &body,
         force,
+        &adapters,
         &crate::print_note,
     )
     .map_err(|e| e.to_string())?;
@@ -3212,14 +3278,14 @@ fn add_on_source(reg: &mut Registry, args: SourceProjectArgs) -> Result<(), Stri
         cache_source_project(reg, &source, &full_id, &created.config_toml);
         return crate::output::write_stdout_line(&format!(
             "created project `{full_id}` on source `{source}` at {}",
-            source_config.url
+            source_config.endpoint()
         ))
         .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string());
     }
 
     crate::output::write_stdout_line(&format!(
         "created project `{remote_id}` on source `{source}` at {}",
-        source_config.url
+        source_config.endpoint()
     ))
     .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;
 
