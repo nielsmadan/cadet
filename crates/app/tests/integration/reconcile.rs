@@ -8160,22 +8160,57 @@ fn transfer_in_only_client_write_persists_transferred_task() {
     assert_eq!(f.write_calls.load(Ordering::SeqCst), 1);
 }
 
+const OWNER_AND_NOTE_TOML: &str = "\
+    [[fields]]\nname = \"owner\"\ntype = \"string\"\n\
+    [[fields]]\nname = \"note\"\ntype = \"string\"\n";
+
+fn claim_state_caps() -> cadet_core::SourceCapabilities {
+    cadet_core::SourceCapabilities {
+        claim: true,
+        change_state: true,
+        ..cadet_core::SourceCapabilities::read_only()
+    }
+}
+
+fn assert_unsupported_cap<T>(
+    res: Result<T, cadet_app::AppError>,
+    expected: cadet_core::Capability,
+) {
+    assert!(matches!(
+        res,
+        Err(cadet_app::AppError::Backend(
+            cadet_core::BackendError::Unsupported { ref capability }
+        )) if capability == expected.label()
+    ));
+}
+
+fn client_write_for(
+    base: &cadet_core::Task,
+    task: cadet_core::Task,
+    operation: cadet_core::WriteOperation,
+    set: &[&str],
+) -> cadet_app::ClientWrite {
+    cadet_app::ClientWrite {
+        task,
+        expected: Some(cadet_core::revision(base)),
+        operation: Some(operation),
+        command: None,
+        normalize_due_spelling: false,
+        set: set.iter().map(|s| (*s).to_string()).collect(),
+        transfer_from: None,
+        priority_from_client_name: false,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
+    }
+}
+
 #[test]
-fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_reject_other_cases() {
-    use cadet_core::{BackendError, Capability, FieldValue, SourceCapabilities};
+fn direct_claim_and_release_round_trip_without_edit_capability() {
+    use cadet_core::FieldValue;
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
 
-    let owner_toml = "\
-        [[fields]]\nname = \"owner\"\ntype = \"string\"\n\
-        [[fields]]\nname = \"note\"\ntype = \"string\"\n";
-    let claim_caps = SourceCapabilities {
-        claim: true,
-        change_state: true,
-        ..SourceCapabilities::read_only()
-    };
-
-    let f = setup_configurable_fixture_with_toml(claim_caps, owner_toml);
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
     let claimed = f
         .app
         .update_checked(
@@ -8210,17 +8245,16 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
     assert_eq!(released.state, "open");
     assert_eq!(released.fields.get("owner"), None);
     assert_eq!(f.write_calls.load(Ordering::SeqCst), 2);
+}
 
-    let assert_unsupported = |res: Result<cadet_core::Task, cadet_app::AppError>,
-                              expected: Capability| {
-        assert!(matches!(
-            res,
-            Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
-                if capability == expected.label()
-        ));
-    };
+#[test]
+fn direct_claim_with_unrelated_edits_requires_edit_capability() {
+    use cadet_core::{Capability, FieldValue};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
 
-    assert_unsupported(
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    assert_unsupported_cap(
         f.app.update_checked(
             &f.task.key,
             cadet_app::TaskChanges {
@@ -8233,7 +8267,7 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
         ),
         Capability::Edit,
     );
-    assert_unsupported(
+    assert_unsupported_cap(
         f.app.update_checked(
             &f.task.key,
             cadet_app::TaskChanges {
@@ -8248,7 +8282,17 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
         ),
         Capability::Edit,
     );
-    assert_unsupported(
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn direct_ordinary_owner_edits_require_edit_capability() {
+    use cadet_core::{Capability, FieldValue};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    assert_unsupported_cap(
         f.app.update(
             &f.task.key,
             cadet_app::TaskChanges {
@@ -8258,7 +8302,7 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
         ),
         Capability::Edit,
     );
-    assert_unsupported(
+    assert_unsupported_cap(
         f.app.update(
             &f.task.key,
             cadet_app::TaskChanges {
@@ -8269,21 +8313,81 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
         ),
         Capability::Edit,
     );
-    assert_unsupported(
-        f.app.update_checked(
-            &f.task.key,
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn direct_claim_requires_claim_and_change_state_capabilities() {
+    use cadet_core::{Capability, FieldValue, SourceCapabilities};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let no_state_cap = setup_configurable_fixture_with_toml(
+        SourceCapabilities {
+            claim: true,
+            ..SourceCapabilities::read_only()
+        },
+        OWNER_AND_NOTE_TOML,
+    );
+    assert_unsupported_cap(
+        no_state_cap.app.update_checked(
+            &no_state_cap.task.key,
+            cadet_app::TaskChanges {
+                state: Some("doing".into()),
+                fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
+                ..Default::default()
+            },
+            Some((&no_state_cap.task.uid, "open", None)),
+        ),
+        Capability::ChangeState,
+    );
+    assert_eq!(no_state_cap.write_calls.load(Ordering::SeqCst), 0);
+
+    let no_claim_cap = setup_configurable_fixture_with_toml(
+        SourceCapabilities {
+            change_state: true,
+            ..SourceCapabilities::read_only()
+        },
+        OWNER_AND_NOTE_TOML,
+    );
+    assert_unsupported_cap(
+        no_claim_cap.app.update_checked(
+            &no_claim_cap.task.key,
+            cadet_app::TaskChanges {
+                state: Some("doing".into()),
+                fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
+                ..Default::default()
+            },
+            Some((&no_claim_cap.task.uid, "open", None)),
+        ),
+        Capability::Claim,
+    );
+    assert_eq!(no_claim_cap.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn direct_same_state_claim_and_release_are_rejected() {
+    use cadet_core::{Capability, FieldValue, SourceCapabilities};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    let partial = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    assert_unsupported_cap(
+        partial.app.update_checked(
+            &partial.task.key,
             cadet_app::TaskChanges {
                 state: Some("open".into()),
                 fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
                 ..Default::default()
             },
-            Some((&f.task.uid, "open", None)),
+            Some((&partial.task.uid, "open", None)),
         ),
         Capability::Edit,
     );
-    assert_eq!(f.write_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(partial.write_calls.load(Ordering::SeqCst), 0);
 
-    let full = setup_configurable_fixture_with_toml(SourceCapabilities::full(), owner_toml);
+    let full =
+        setup_configurable_fixture_with_toml(SourceCapabilities::full(), OWNER_AND_NOTE_TOML);
     for same_state in [None, Some("open".to_string())] {
         assert!(matches!(
             full.app.update_checked(
@@ -8303,81 +8407,63 @@ fn direct_claim_and_release_allow_owner_with_state_change_without_edit_and_rejec
     }
     assert_eq!(full.write_calls.load(Ordering::SeqCst), 0);
 
-    let no_state_cap = setup_configurable_fixture_with_toml(
-        SourceCapabilities {
-            claim: true,
-            ..SourceCapabilities::read_only()
-        },
-        owner_toml,
-    );
-    assert_unsupported(
-        no_state_cap.app.update_checked(
-            &no_state_cap.task.key,
+    full.app
+        .update_checked(
+            &full.task.key,
             cadet_app::TaskChanges {
                 state: Some("doing".into()),
                 fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
                 ..Default::default()
             },
-            Some((&no_state_cap.task.uid, "open", None)),
-        ),
-        Capability::ChangeState,
-    );
-    assert_eq!(no_state_cap.write_calls.load(Ordering::SeqCst), 0);
-
-    let no_claim_cap = setup_configurable_fixture_with_toml(
-        SourceCapabilities {
-            change_state: true,
-            ..SourceCapabilities::read_only()
-        },
-        owner_toml,
-    );
-    assert_unsupported(
-        no_claim_cap.app.update_checked(
-            &no_claim_cap.task.key,
-            cadet_app::TaskChanges {
-                state: Some("doing".into()),
-                fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
-                ..Default::default()
-            },
-            Some((&no_claim_cap.task.uid, "open", None)),
-        ),
-        Capability::Claim,
-    );
-    assert_eq!(no_claim_cap.write_calls.load(Ordering::SeqCst), 0);
-
-    let no_owner_field = setup_configurable_fixture(claim_caps);
-    assert!(matches!(
-        no_owner_field.app.update_checked(
-            &no_owner_field.task.key,
-            cadet_app::TaskChanges {
-                state: Some("doing".into()),
-                fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
-                ..Default::default()
-            },
-            Some((&no_owner_field.task.uid, "open", None)),
-        ),
-        Err(cadet_app::AppError::Refused(ref msg)) if msg.contains("owner")
-    ));
-    assert_eq!(no_owner_field.write_calls.load(Ordering::SeqCst), 0);
+            Some((&full.task.uid, "open", None)),
+        )
+        .unwrap();
+    let writes_after_claim = full.write_calls.load(Ordering::SeqCst);
+    for same_state in [None, Some("doing".to_string())] {
+        assert!(matches!(
+            full.app.update_checked(
+                &full.task.key,
+                cadet_app::TaskChanges {
+                    state: same_state,
+                    fields: BTreeMap::from([("owner".into(), None)]),
+                    ..Default::default()
+                },
+                Some((&full.task.uid, "doing", Some("alice"))),
+            ),
+            Err(cadet_app::AppError::ClaimConflict)
+        ));
+    }
+    assert_eq!(full.write_calls.load(Ordering::SeqCst), writes_after_claim);
 }
 
 #[test]
-fn server_client_write_claim_and_release_match_direct_owner_capability_rules() {
-    use cadet_core::{
-        BackendError, Capability, FieldValue, SourceCapabilities, WriteOperation, revision,
-    };
+fn direct_claim_without_owner_field_config_is_refused() {
+    use cadet_core::FieldValue;
+    use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
 
-    let owner_toml = "\
-        [[fields]]\nname = \"owner\"\ntype = \"string\"\n\
-        [[fields]]\nname = \"note\"\ntype = \"string\"\n";
-    let claim_caps = SourceCapabilities {
-        claim: true,
-        change_state: true,
-        ..SourceCapabilities::read_only()
-    };
+    let f = setup_configurable_fixture(claim_state_caps());
+    assert!(matches!(
+        f.app.update_checked(
+            &f.task.key,
+            cadet_app::TaskChanges {
+                state: Some("doing".into()),
+                fields: BTreeMap::from([("owner".into(), Some(FieldValue::Str("alice".into())))]),
+                ..Default::default()
+            },
+            Some((&f.task.uid, "open", None)),
+        ),
+        Err(cadet_app::AppError::Refused(ref msg)) if msg.contains("owner")
+    ));
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
 
-    let f = setup_configurable_fixture_with_toml(claim_caps, owner_toml);
+#[test]
+fn server_claim_and_release_round_trip_without_edit_capability() {
+    use cadet_core::{FieldValue, WriteOperation, revision};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
     let mut claimed = f.task.clone();
     claimed.state = "doing".into();
     claimed
@@ -8385,18 +8471,12 @@ fn server_client_write_claim_and_release_match_direct_owner_capability_rules() {
         .insert("owner".into(), FieldValue::Str("alice".into()));
     let rev = f
         .app
-        .apply_client_write(cadet_app::ClientWrite {
-            task: claimed.clone(),
-            expected: Some(revision(&f.task)),
-            operation: Some(WriteOperation::Claim),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["state".into(), "owner".into()].into_iter().collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        })
+        .apply_client_write(client_write_for(
+            &f.task,
+            claimed,
+            WriteOperation::Claim,
+            &["state", "owner"],
+        ))
         .unwrap();
     let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
     assert_eq!(rev, revision(&stored));
@@ -8411,25 +8491,26 @@ fn server_client_write_claim_and_release_match_direct_owner_capability_rules() {
     released.state = "open".into();
     released.fields.remove("owner");
     f.app
-        .apply_client_write(cadet_app::ClientWrite {
-            task: released,
-            expected: Some(revision(&stored)),
-            operation: Some(WriteOperation::Release),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["state".into(), "owner".into()].into_iter().collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        })
+        .apply_client_write(client_write_for(
+            &stored,
+            released,
+            WriteOperation::Release,
+            &["state", "owner"],
+        ))
         .unwrap();
     let stored = f.tasks.lock().unwrap()[&f.task.uid].clone();
     assert_eq!(stored.state, "open");
     assert_eq!(stored.fields.get("owner"), None);
     assert_eq!(f.write_calls.load(Ordering::SeqCst), 2);
+}
 
-    let mut with_note = stored.clone();
+#[test]
+fn server_claim_with_unrelated_edit_requires_edit_capability() {
+    use cadet_core::{Capability, FieldValue, WriteOperation};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    let mut with_note = f.task.clone();
     with_note.state = "doing".into();
     with_note
         .fields
@@ -8437,88 +8518,156 @@ fn server_client_write_claim_and_release_match_direct_owner_capability_rules() {
     with_note
         .fields
         .insert("note".into(), FieldValue::Str("extra".into()));
-    assert!(matches!(
-        f.app.apply_client_write(cadet_app::ClientWrite {
-            task: with_note,
-            expected: Some(revision(&stored)),
-            operation: Some(WriteOperation::Claim),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["state".into(), "owner".into(), "note".into()]
-                .into_iter()
-                .collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        }),
-        Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
-            if capability == Capability::Edit.label()
-    ));
+    assert_unsupported_cap(
+        f.app.apply_client_write(client_write_for(
+            &f.task,
+            with_note,
+            WriteOperation::Claim,
+            &["state", "owner", "note"],
+        )),
+        Capability::Edit,
+    );
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
 
-    let mut edit_owner = stored.clone();
+#[test]
+fn server_ordinary_owner_edit_requires_edit_capability() {
+    use cadet_core::{Capability, FieldValue, WriteOperation};
+    use std::sync::atomic::Ordering;
+
+    let f = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    let mut edit_owner = f.task.clone();
     edit_owner.state = "doing".into();
     edit_owner
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
-    assert!(matches!(
-        f.app.apply_client_write(cadet_app::ClientWrite {
-            task: edit_owner,
-            expected: Some(revision(&stored)),
-            operation: Some(WriteOperation::Edit),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["state".into(), "owner".into()].into_iter().collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        }),
-        Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
-            if capability == Capability::Edit.label()
-    ));
+    assert_unsupported_cap(
+        f.app.apply_client_write(client_write_for(
+            &f.task,
+            edit_owner,
+            WriteOperation::Edit,
+            &["state", "owner"],
+        )),
+        Capability::Edit,
+    );
+    assert_eq!(f.write_calls.load(Ordering::SeqCst), 0);
+}
 
-    let mut same_state = stored.clone();
+#[test]
+fn server_claim_requires_claim_and_change_state_capabilities() {
+    use cadet_core::{Capability, FieldValue, SourceCapabilities, WriteOperation};
+    use std::sync::atomic::Ordering;
+
+    let no_state = setup_configurable_fixture_with_toml(
+        SourceCapabilities {
+            claim: true,
+            ..SourceCapabilities::read_only()
+        },
+        OWNER_AND_NOTE_TOML,
+    );
+    let mut claim_task = no_state.task.clone();
+    claim_task.state = "doing".into();
+    claim_task
+        .fields
+        .insert("owner".into(), FieldValue::Str("alice".into()));
+    assert_unsupported_cap(
+        no_state.app.apply_client_write(client_write_for(
+            &no_state.task,
+            claim_task,
+            WriteOperation::Claim,
+            &["state", "owner"],
+        )),
+        Capability::ChangeState,
+    );
+    assert_eq!(no_state.write_calls.load(Ordering::SeqCst), 0);
+
+    let no_claim = setup_configurable_fixture_with_toml(
+        SourceCapabilities {
+            change_state: true,
+            ..SourceCapabilities::read_only()
+        },
+        OWNER_AND_NOTE_TOML,
+    );
+    let mut claim_task = no_claim.task.clone();
+    claim_task.state = "doing".into();
+    claim_task
+        .fields
+        .insert("owner".into(), FieldValue::Str("alice".into()));
+    assert_unsupported_cap(
+        no_claim.app.apply_client_write(client_write_for(
+            &no_claim.task,
+            claim_task,
+            WriteOperation::Claim,
+            &["state", "owner"],
+        )),
+        Capability::Claim,
+    );
+    assert_eq!(no_claim.write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn server_same_state_claim_and_release_are_rejected() {
+    use cadet_core::{Capability, FieldValue, SourceCapabilities, WriteOperation};
+    use std::sync::atomic::Ordering;
+
+    let partial = setup_configurable_fixture_with_toml(claim_state_caps(), OWNER_AND_NOTE_TOML);
+    let mut same_state = partial.task.clone();
     same_state
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
-    assert!(matches!(
-        f.app.apply_client_write(cadet_app::ClientWrite {
-            task: same_state.clone(),
-            expected: Some(revision(&stored)),
-            operation: Some(WriteOperation::Claim),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["owner".into()].into_iter().collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        }),
-        Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
-            if capability == Capability::Edit.label()
-    ));
-    assert_eq!(f.write_calls.load(Ordering::SeqCst), 2);
+    assert_unsupported_cap(
+        partial.app.apply_client_write(client_write_for(
+            &partial.task,
+            same_state,
+            WriteOperation::Claim,
+            &["owner"],
+        )),
+        Capability::Edit,
+    );
+    assert_eq!(partial.write_calls.load(Ordering::SeqCst), 0);
 
-    let full = setup_configurable_fixture_with_toml(SourceCapabilities::full(), owner_toml);
+    let full =
+        setup_configurable_fixture_with_toml(SourceCapabilities::full(), OWNER_AND_NOTE_TOML);
     let mut full_same = full.task.clone();
     full_same
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
     assert!(matches!(
-        full.app.apply_client_write(cadet_app::ClientWrite {
-            task: full_same,
-            expected: Some(revision(&full.task)),
-            operation: Some(WriteOperation::Claim),
-            command: None,
-            normalize_due_spelling: false,
-            set: ["owner".into()].into_iter().collect(),
-            transfer_from: None,
-            priority_from_client_name: false,
-            parent_aware: true,
-            allow_open_sub_tasks: false,
-        }),
+        full.app.apply_client_write(client_write_for(
+            &full.task,
+            full_same,
+            WriteOperation::Claim,
+            &["owner"],
+        )),
         Err(cadet_app::AppError::ClaimConflict)
     ));
     assert_eq!(full.write_calls.load(Ordering::SeqCst), 0);
+
+    let mut claimed = full.task.clone();
+    claimed.state = "doing".into();
+    claimed
+        .fields
+        .insert("owner".into(), FieldValue::Str("alice".into()));
+    full.app
+        .apply_client_write(client_write_for(
+            &full.task,
+            claimed,
+            WriteOperation::Claim,
+            &["state", "owner"],
+        ))
+        .unwrap();
+    let stored = full.tasks.lock().unwrap()[&full.task.uid].clone();
+    let writes_after_claim = full.write_calls.load(Ordering::SeqCst);
+    let mut same_state_release = stored.clone();
+    same_state_release.fields.remove("owner");
+    assert!(matches!(
+        full.app.apply_client_write(client_write_for(
+            &stored,
+            same_state_release,
+            WriteOperation::Release,
+            &["owner"],
+        )),
+        Err(cadet_app::AppError::ClaimConflict)
+    ));
+    assert_eq!(full.write_calls.load(Ordering::SeqCst), writes_after_claim);
 }

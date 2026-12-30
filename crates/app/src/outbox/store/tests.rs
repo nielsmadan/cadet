@@ -819,28 +819,103 @@ fn outbox_partial_cache_refresh_defers_without_advancing_sync_state() {
     assert!(matches!(retained[0].phase, Phase::Refresh(None)));
 }
 
+fn outbox_claim_caps() -> cadet_core::SourceCapabilities {
+    cadet_core::SourceCapabilities {
+        outbox: true,
+        claim: true,
+        change_state: true,
+        ..cadet_core::SourceCapabilities::read_only()
+    }
+}
+
+fn claim_change(base: &Task, next_state: &str, owner: &str) -> TaskChange {
+    use crate::outbox::{EditOperation, EditOptions};
+    use cadet_core::FieldValue;
+
+    let mut after = base.clone();
+    after.state = next_state.into();
+    after
+        .fields
+        .insert("owner".into(), FieldValue::Str(owner.into()));
+    TaskChange::edit(
+        base.clone(),
+        after,
+        EditOptions {
+            operation: EditOperation::Claim,
+            ..Default::default()
+        },
+    )
+}
+
+fn release_change(base: &Task, next_state: &str) -> TaskChange {
+    use crate::outbox::{EditOperation, EditOptions};
+
+    let mut after = base.clone();
+    after.state = next_state.into();
+    after.fields.remove("owner");
+    TaskChange::edit(
+        base.clone(),
+        after,
+        EditOptions {
+            operation: EditOperation::Release,
+            ..Default::default()
+        },
+    )
+}
+
+fn assert_outbox_sync_problem(
+    f: &OutboxTestFixture,
+    change: TaskChange,
+    caps: cadet_core::SourceCapabilities,
+    expected_kind: ProblemKind,
+    needle: &str,
+) {
+    use crate::outbox::SyncStep;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    let writes = Arc::new(AtomicUsize::new(0));
+    outbox.enqueue(&proj, change).unwrap();
+    let step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(4_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    write_calls: Arc::clone(&writes),
+                    ..f.backend(caps)
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(step, SyncStep::Progress);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let entries = project_entries(&outbox.db, &proj).unwrap();
+    assert!(
+        matches!(
+            &entries[0].phase,
+            Phase::Problem(issue) if issue.kind == expected_kind && issue.reason.contains(needle)
+        ),
+        "expected {expected_kind:?} containing `{needle}`, got {:?}",
+        entries[0].phase
+    );
+}
+
 #[test]
 fn task_change_required_capabilities_handles_claim_release_and_owner_edits() {
     use crate::outbox::{EditOperation, EditOptions};
     use cadet_core::{Capability, FieldValue};
 
     let f = OutboxTestFixture::with_owner_field();
-    let mut claimed = f.base.clone();
-    claimed.state = "doing".into();
-    claimed
-        .fields
-        .insert("owner".into(), FieldValue::Str("alice".into()));
-    let claim_opts = EditOptions {
-        operation: EditOperation::Claim,
-        ..Default::default()
-    };
-    let release_opts = EditOptions {
-        operation: EditOperation::Release,
-        ..Default::default()
-    };
-
+    let claim = claim_change(&f.base, "doing", "alice");
+    let claimed = claim.after().unwrap().clone();
     assert_eq!(
-        TaskChange::edit(f.base.clone(), claimed.clone(), claim_opts).required_capabilities(),
+        claim.required_capabilities(),
         vec![
             Capability::Outbox,
             Capability::Claim,
@@ -848,7 +923,7 @@ fn task_change_required_capabilities_handles_claim_release_and_owner_edits() {
         ]
     );
     assert_eq!(
-        TaskChange::edit(claimed.clone(), f.base.clone(), release_opts).required_capabilities(),
+        release_change(&claimed, "todo").required_capabilities(),
         vec![
             Capability::Outbox,
             Capability::Claim,
@@ -861,7 +936,15 @@ fn task_change_required_capabilities_handles_claim_release_and_owner_edits() {
         .fields
         .insert("note".into(), FieldValue::Str("extra".into()));
     assert_eq!(
-        TaskChange::edit(f.base.clone(), claim_with_note, claim_opts).required_capabilities(),
+        TaskChange::edit(
+            f.base.clone(),
+            claim_with_note,
+            EditOptions {
+                operation: EditOperation::Claim,
+                ..Default::default()
+            },
+        )
+        .required_capabilities(),
         vec![
             Capability::Outbox,
             Capability::Claim,
@@ -870,23 +953,31 @@ fn task_change_required_capabilities_handles_claim_release_and_owner_edits() {
         ]
     );
 
-    let mut same_state_claim = f.base.clone();
-    same_state_claim
+    assert_eq!(
+        claim_change(&f.base, "todo", "alice").required_capabilities(),
+        vec![
+            Capability::Outbox,
+            Capability::Claim,
+            Capability::ChangeState,
+            Capability::Edit,
+        ]
+    );
+    assert_eq!(
+        release_change(&claimed, "doing").required_capabilities(),
+        vec![
+            Capability::Outbox,
+            Capability::Claim,
+            Capability::ChangeState,
+            Capability::Edit,
+        ]
+    );
+
+    let mut same_state_owner = f.base.clone();
+    same_state_owner
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
     assert_eq!(
-        TaskChange::edit(f.base.clone(), same_state_claim.clone(), claim_opts)
-            .required_capabilities(),
-        vec![
-            Capability::Outbox,
-            Capability::Claim,
-            Capability::ChangeState,
-            Capability::Edit,
-        ]
-    );
-
-    assert_eq!(
-        TaskChange::edit(f.base.clone(), same_state_claim, EditOptions::default())
+        TaskChange::edit(f.base.clone(), same_state_owner, EditOptions::default())
             .required_capabilities(),
         vec![Capability::Outbox, Capability::Edit]
     );
@@ -901,24 +992,18 @@ fn task_change_required_capabilities_handles_claim_release_and_owner_edits() {
 }
 
 #[test]
-fn outbox_sync_permits_owner_only_claim_release_without_edit_and_rejects_violations() {
-    use crate::outbox::{EditOperation, EditOptions, SyncStep};
-    use cadet_core::{Capability, FieldValue, SourceCapabilities};
+fn outbox_sync_delivers_owner_only_claim_and_release_without_edit_capability() {
+    use crate::outbox::SyncStep;
+    use cadet_core::FieldValue;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let claim_caps = SourceCapabilities {
-        outbox: true,
-        claim: true,
-        change_state: true,
-        ..SourceCapabilities::read_only()
-    };
     let f = OutboxTestFixture::with_owner_field();
     let home = tempfile::tempdir().unwrap();
     let outbox = Outbox::open(home.path()).unwrap();
     let proj = project();
     let writes = Arc::new(AtomicUsize::new(0));
-    let sync = |caps: SourceCapabilities, at_ms: i64| {
+    let sync = |at_ms: i64| {
         outbox
             .sync_project(
                 &proj,
@@ -926,7 +1011,7 @@ fn outbox_sync_permits_owner_only_claim_release_without_edit_and_rejects_violati
                 |_| {
                     Ok(OutboxStubBackend {
                         write_calls: Arc::clone(&writes),
-                        ..f.backend(caps)
+                        ..f.backend(outbox_claim_caps())
                     })
                 },
                 |_| Ok(()),
@@ -935,25 +1020,10 @@ fn outbox_sync_permits_owner_only_claim_release_without_edit_and_rejects_violati
             .unwrap()
     };
 
-    let mut claimed = f.base.clone();
-    claimed.state = "doing".into();
-    claimed
-        .fields
-        .insert("owner".into(), FieldValue::Str("alice".into()));
     outbox
-        .enqueue(
-            &proj,
-            TaskChange::edit(
-                f.base.clone(),
-                claimed.clone(),
-                EditOptions {
-                    operation: EditOperation::Claim,
-                    ..Default::default()
-                },
-            ),
-        )
+        .enqueue(&proj, claim_change(&f.base, "doing", "alice"))
         .unwrap();
-    assert_eq!(sync(claim_caps, 2_000), SyncStep::Progress);
+    assert_eq!(sync(2_000), SyncStep::Progress);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(f.task.lock().unwrap().state, "doing");
     assert_eq!(
@@ -962,62 +1032,22 @@ fn outbox_sync_permits_owner_only_claim_release_without_edit_and_rejects_violati
     );
 
     let after_claim = f.task.lock().unwrap().clone();
-    let mut released = after_claim.clone();
-    released.state = "todo".into();
-    released.fields.remove("owner");
     outbox
-        .enqueue(
-            &proj,
-            TaskChange::edit(
-                after_claim,
-                released,
-                EditOptions {
-                    operation: EditOperation::Release,
-                    ..Default::default()
-                },
-            ),
-        )
+        .enqueue(&proj, release_change(&after_claim, "todo"))
         .unwrap();
-    assert_eq!(sync(claim_caps, 3_000), SyncStep::Progress);
+    assert_eq!(sync(3_000), SyncStep::Progress);
     assert_eq!(writes.load(Ordering::SeqCst), 2);
     assert_eq!(f.task.lock().unwrap().state, "todo");
     assert_eq!(f.task.lock().unwrap().fields.get("owner"), None);
+}
 
-    let expect_refused = |change: TaskChange, caps: SourceCapabilities, needle: &str| {
-        let local_home = tempfile::tempdir().unwrap();
-        let local_outbox = Outbox::open(local_home.path()).unwrap();
-        let local_writes = Arc::new(AtomicUsize::new(0));
-        local_outbox.enqueue(&proj, change).unwrap();
-        let step = local_outbox
-            .sync_project(
-                &proj,
-                Timestamp::from_millisecond(4_000).unwrap(),
-                |_| {
-                    Ok(OutboxStubBackend {
-                        write_calls: Arc::clone(&local_writes),
-                        ..f.backend(caps)
-                    })
-                },
-                |_| Ok(()),
-                &|_| {},
-            )
-            .unwrap();
-        assert_eq!(step, SyncStep::Progress);
-        assert_eq!(local_writes.load(Ordering::SeqCst), 0);
-        let entries = project_entries(&local_outbox.db, &proj).unwrap();
-        assert!(
-            matches!(
-                &entries[0].phase,
-                Phase::Problem(issue)
-                    if issue.kind == ProblemKind::Refusal && issue.reason.contains(needle)
-            ),
-            "expected Refusal containing `{needle}`, got {:?}",
-            entries[0].phase
-        );
-    };
+#[test]
+fn outbox_sync_refuses_claim_with_unrelated_edit_without_edit_capability() {
+    use crate::outbox::{EditOperation, EditOptions};
+    use cadet_core::{Capability, FieldValue};
 
-    let current = f.task.lock().unwrap().clone();
-    let mut with_note = current.clone();
+    let f = OutboxTestFixture::with_owner_field();
+    let mut with_note = f.base.clone();
     with_note.state = "doing".into();
     with_note
         .fields
@@ -1025,72 +1055,343 @@ fn outbox_sync_permits_owner_only_claim_release_without_edit_and_rejects_violati
     with_note
         .fields
         .insert("note".into(), FieldValue::Str("extra".into()));
-    expect_refused(
+    assert_outbox_sync_problem(
+        &f,
         TaskChange::edit(
-            current.clone(),
+            f.base.clone(),
             with_note,
             EditOptions {
                 operation: EditOperation::Claim,
                 ..Default::default()
             },
         ),
-        claim_caps,
+        outbox_claim_caps(),
+        ProblemKind::Refusal,
         Capability::Edit.label(),
     );
+}
 
-    let mut owner_edit = current.clone();
+#[test]
+fn outbox_sync_refuses_ordinary_owner_edit_without_edit_capability() {
+    use crate::outbox::EditOptions;
+    use cadet_core::{Capability, FieldValue};
+
+    let f = OutboxTestFixture::with_owner_field();
+    let mut owner_edit = f.base.clone();
     owner_edit.state = "doing".into();
     owner_edit
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
-    expect_refused(
-        TaskChange::edit(current.clone(), owner_edit, EditOptions::default()),
-        claim_caps,
+    assert_outbox_sync_problem(
+        &f,
+        TaskChange::edit(f.base.clone(), owner_edit, EditOptions::default()),
+        outbox_claim_caps(),
+        ProblemKind::Refusal,
         Capability::Edit.label(),
     );
+}
 
-    let mut same_state = current.clone();
-    same_state
-        .fields
-        .insert("owner".into(), FieldValue::Str("alice".into()));
-    let same_state_claim = TaskChange::edit(
-        current.clone(),
-        same_state,
-        EditOptions {
-            operation: EditOperation::Claim,
-            ..Default::default()
-        },
-    );
-    expect_refused(
-        same_state_claim.clone(),
-        claim_caps,
-        Capability::Edit.label(),
-    );
-    expect_refused(
-        same_state_claim,
-        SourceCapabilities::full(),
-        "must change the task state",
-    );
+#[test]
+fn outbox_sync_refuses_claim_missing_claim_or_change_state_capability() {
+    use cadet_core::{Capability, SourceCapabilities};
 
-    let mut valid_claim = current.clone();
-    valid_claim.state = "doing".into();
-    valid_claim
-        .fields
-        .insert("owner".into(), FieldValue::Str("alice".into()));
-    expect_refused(
-        TaskChange::edit(
-            current,
-            valid_claim,
-            EditOptions {
-                operation: EditOperation::Claim,
-                ..Default::default()
-            },
-        ),
+    let f = OutboxTestFixture::with_owner_field();
+    let claim = claim_change(&f.base, "doing", "alice");
+    assert_outbox_sync_problem(
+        &f,
+        claim.clone(),
         SourceCapabilities {
             outbox: true,
             claim: true,
             ..SourceCapabilities::read_only()
         },
+        ProblemKind::Refusal,
         Capability::ChangeState.label(),
     );
+    assert_outbox_sync_problem(
+        &f,
+        claim,
+        SourceCapabilities {
+            outbox: true,
+            change_state: true,
+            ..SourceCapabilities::read_only()
+        },
+        ProblemKind::Refusal,
+        Capability::Claim.label(),
+    );
+}
+
+#[test]
+fn outbox_sync_refuses_same_state_claim_and_release() {
+    use cadet_core::{Capability, FieldValue, SourceCapabilities};
+
+    let f = OutboxTestFixture::with_owner_field();
+    let same_claim = claim_change(&f.base, "todo", "alice");
+    assert_outbox_sync_problem(
+        &f,
+        same_claim.clone(),
+        outbox_claim_caps(),
+        ProblemKind::Refusal,
+        Capability::Edit.label(),
+    );
+    assert_outbox_sync_problem(
+        &f,
+        same_claim,
+        SourceCapabilities::full(),
+        ProblemKind::Refusal,
+        "must change the task state",
+    );
+
+    let mut held = f.base.clone();
+    held.state = "doing".into();
+    held.fields
+        .insert("owner".into(), FieldValue::Str("alice".into()));
+    *f.task.lock().unwrap() = held.clone();
+    let same_release = release_change(&held, "doing");
+    assert_outbox_sync_problem(
+        &f,
+        same_release.clone(),
+        outbox_claim_caps(),
+        ProblemKind::Refusal,
+        Capability::Edit.label(),
+    );
+    assert_outbox_sync_problem(
+        &f,
+        same_release,
+        SourceCapabilities::full(),
+        ProblemKind::Refusal,
+        "must change the task state",
+    );
+}
+
+#[test]
+fn outbox_sync_refuses_malformed_ownership_request() {
+    use cadet_core::SourceCapabilities;
+
+    let f = OutboxTestFixture::with_owner_field();
+    assert_outbox_sync_problem(
+        &f,
+        claim_change(&f.base, "doing", "   "),
+        SourceCapabilities::full(),
+        ProblemKind::Refusal,
+        "expected identity, state, or owner",
+    );
+}
+
+#[test]
+fn outbox_sync_refuses_claim_without_owner_field_config() {
+    use cadet_core::SourceCapabilities;
+
+    let no_owner = OutboxTestFixture::new();
+    assert_outbox_sync_problem(
+        &no_owner,
+        claim_change(&no_owner.base, "doing", "alice"),
+        SourceCapabilities::full(),
+        ProblemKind::Refusal,
+        "owner",
+    );
+}
+
+#[test]
+fn outbox_sync_marks_server_diverged_ownership_change_as_conflict() {
+    use cadet_core::SourceCapabilities;
+
+    let f = OutboxTestFixture::with_owner_field();
+    let valid_claim = claim_change(&f.base, "doing", "alice");
+    let mut diverged = f.base.clone();
+    diverged.state = "doing".into();
+    *f.task.lock().unwrap() = diverged;
+    assert_outbox_sync_problem(
+        &f,
+        valid_claim,
+        SourceCapabilities::full(),
+        ProblemKind::Conflict,
+        "changed on the server before ownership could change",
+    );
+}
+
+#[test]
+fn outbox_recover_refuses_unchanged_base_claim_when_owner_config_removed() {
+    use crate::outbox::SyncStep;
+    use cadet_core::{BackendError, SourceCapabilities};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::with_owner_field();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    outbox
+        .enqueue(&proj, claim_change(&f.base, "doing", "alice"))
+        .unwrap();
+    let put_err = Arc::new(Mutex::new(Some(BackendError::RateLimited {
+        reason: "slow down".into(),
+        retry_after_ms: Some(1_000),
+    })));
+    let _ = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    put_result: Arc::clone(&put_err),
+                    ..f.backend(outbox_claim_caps())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert!(matches!(
+        project_entries(&outbox.db, &proj).unwrap()[0].phase,
+        Phase::Sending(_)
+    ));
+
+    let without_owner_cfg = OutboxTestFixture::new().cfg;
+    let recover_writes = Arc::new(AtomicUsize::new(0));
+    let step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(10_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    cfg: without_owner_cfg.clone(),
+                    write_calls: Arc::clone(&recover_writes),
+                    ..f.backend(SourceCapabilities::full())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(step, SyncStep::Progress);
+    assert_eq!(recover_writes.load(Ordering::SeqCst), 0);
+    let entries = project_entries(&outbox.db, &proj).unwrap();
+    assert!(matches!(
+        &entries[0].phase,
+        Phase::Problem(issue) if issue.kind == ProblemKind::Refusal && issue.reason.contains("owner")
+    ));
+}
+
+#[test]
+fn outbox_recover_preserves_exact_sent_attempt_on_valid_claim_resend() {
+    use crate::outbox::SyncStep;
+    use cadet_core::{BackendError, FieldValue};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::with_owner_field();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    outbox
+        .enqueue(&proj, claim_change(&f.base, "doing", "alice"))
+        .unwrap();
+    let put_err = Arc::new(Mutex::new(Some(BackendError::RateLimited {
+        reason: "slow down".into(),
+        retry_after_ms: Some(1_000),
+    })));
+    let _ = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    put_result: Arc::clone(&put_err),
+                    ..f.backend(outbox_claim_caps())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    let first_sent = match &project_entries(&outbox.db, &proj).unwrap()[0].phase {
+        Phase::Sending(attempt) => attempt.sent.after().unwrap().clone(),
+        other => panic!("expected Sending, got {other:?}"),
+    };
+
+    let resend_writes = Arc::new(AtomicUsize::new(0));
+    let resend_step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(10_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    write_calls: Arc::clone(&resend_writes),
+                    ..f.backend(outbox_claim_caps())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(resend_step, SyncStep::Progress);
+    assert_eq!(resend_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(project_entries(&outbox.db, &proj).unwrap().len(), 0);
+    let stored = f.task.lock().unwrap().clone();
+    assert_eq!(stored.updated, first_sent.updated);
+    assert_eq!(stored.state, "doing");
+    assert_eq!(
+        stored.fields.get("owner"),
+        Some(&FieldValue::Str("alice".into()))
+    );
+}
+
+#[test]
+fn outbox_recover_completes_already_applied_claim_without_resending() {
+    use crate::outbox::SyncStep;
+    use cadet_core::BackendError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let f = OutboxTestFixture::with_owner_field();
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let proj = project();
+    outbox
+        .enqueue(&proj, claim_change(&f.base, "doing", "alice"))
+        .unwrap();
+    let lost_err = Arc::new(Mutex::new(Some(BackendError::WriteUncertain(
+        "dropped reply".into(),
+    ))));
+    let _ = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(2_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    put_result: Arc::clone(&lost_err),
+                    ..f.backend(outbox_claim_caps())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    let sent_task = match &project_entries(&outbox.db, &proj).unwrap()[0].phase {
+        Phase::Sending(attempt) => attempt.sent.after().unwrap().clone(),
+        other => panic!("expected Sending, got {other:?}"),
+    };
+    *f.task.lock().unwrap() = sent_task;
+
+    let without_owner_cfg = OutboxTestFixture::new().cfg;
+    let applied_writes = Arc::new(AtomicUsize::new(0));
+    let applied_step = outbox
+        .sync_project(
+            &proj,
+            Timestamp::from_millisecond(10_000).unwrap(),
+            |_| {
+                Ok(OutboxStubBackend {
+                    cfg: without_owner_cfg.clone(),
+                    write_calls: Arc::clone(&applied_writes),
+                    ..f.backend(outbox_claim_caps())
+                })
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap();
+    assert_eq!(applied_step, SyncStep::Progress);
+    assert_eq!(applied_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(project_entries(&outbox.db, &proj).unwrap().len(), 0);
 }

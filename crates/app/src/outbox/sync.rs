@@ -627,6 +627,46 @@ fn read_task(backend: &impl Backend, uid: &TaskUid) -> Result<Option<Task>, Back
     Ok(task)
 }
 
+fn owner_change_problem(
+    config: &ProjectConfig,
+    change: &TaskChange,
+    current: &Task,
+    target: &Task,
+) -> Option<Box<Problem>> {
+    if change.options.operation == EditOperation::Edit {
+        return None;
+    }
+    let operation = change.options.operation.into();
+    let Err(err) = crate::serve::check_owner_change(config, current, target, operation) else {
+        return None;
+    };
+    let (reason, kind) = match err {
+        crate::reconcile::AppError::ClaimConflict => {
+            if let Some((before, after)) = change.before().zip(change.after()) {
+                if before.state == after.state {
+                    (
+                        "claim and release must change the task state".to_string(),
+                        ProblemKind::Refusal,
+                    )
+                } else if crate::serve::check_owner_change(config, before, after, operation)
+                    .is_err()
+                {
+                    (err.to_string(), ProblemKind::Refusal)
+                } else {
+                    (
+                        "the task changed on the server before ownership could change".to_string(),
+                        ProblemKind::Conflict,
+                    )
+                }
+            } else {
+                (err.to_string(), ProblemKind::Refusal)
+            }
+        }
+        other => (other.to_string(), ProblemKind::Refusal),
+    };
+    Some(Box::new(problem(change, reason, kind)))
+}
+
 fn prepare_edit(
     config: &ProjectConfig,
     change: &TaskChange,
@@ -656,35 +696,8 @@ fn prepare_edit(
     if merged.changed.is_empty() {
         return Plan::Refresh(conflict);
     }
-    if change.options.operation != EditOperation::Edit
-        && let Err(err) = crate::serve::check_owner_change(
-            config,
-            &current,
-            &merged.task,
-            change.options.operation.into(),
-        )
-    {
-        let (reason, kind) = match err {
-            crate::reconcile::AppError::ClaimConflict => {
-                if change
-                    .before()
-                    .zip(change.after())
-                    .is_some_and(|(before, after)| before.state == after.state)
-                {
-                    (
-                        "claim and release must change the task state".to_string(),
-                        ProblemKind::Refusal,
-                    )
-                } else {
-                    (
-                        "the task changed on the server before ownership could change".to_string(),
-                        ProblemKind::Conflict,
-                    )
-                }
-            }
-            other => (other.to_string(), ProblemKind::Refusal),
-        };
-        return Plan::Refresh(Some(Box::new(problem(change, reason, kind))));
+    if let Some(issue) = owner_change_problem(config, change, &current, &merged.task) {
+        return Plan::Refresh(Some(issue));
     }
     merged.task.updated = now;
     let mut options = change.options;
@@ -821,6 +834,9 @@ fn recover_edit(
         return Plan::Refresh(Some(field_problem(&entry.change, fields, conflict, reason)));
     }
     if !merged.changed.is_empty() && current == *base {
+        if let Some(issue) = owner_change_problem(config, &entry.change, &current, sent) {
+            return Plan::Refresh(Some(issue));
+        }
         return Plan::Send(Box::new(attempt.clone()));
     }
     prepare_edit(config, &entry.change, current, merged, false, conflict, now)
