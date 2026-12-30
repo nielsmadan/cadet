@@ -1840,6 +1840,7 @@ mod tests {
             reconciled_clean: true,
             known_paths: std::collections::HashSet::new(),
             db_stamp: None,
+            md_stamp: None,
             remote: None,
         }
     }

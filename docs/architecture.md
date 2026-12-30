@@ -113,11 +113,24 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   source nor its project lock and runs on the local pool. When a request about a project gets no
   answer, the thread asks the source for its list once, which tells one unavailable project from
   a source that is gone. In that case the commands waiting for it are answered with the
-  error; none is sent again by itself.
-- **Desktop watches Markdown projects and compares `local-db` stamps.** `ProjectWatcher`
-  (`crates/desktop/src/watcher.rs`) watches Markdown project folders recursively. `local-db`
-  projects are compared every 2 seconds off the UI thread rather than watched with FSEvents,
-  because FSEvents drops events under load: when at least one `local-db` project is configured, a
+  error; none is sent again by itself. A project with its own `backend = "remote"` entry has no
+  source to show that error, and its address may have changed since, so its waiting refresh still
+  runs and reports for itself.
+- **Desktop watches Markdown projects with a missed-event fallback and compares `local-db` stamps.**
+  `ProjectWatcher` (`crates/desktop/src/watcher.rs`) watches Markdown project folders recursively
+  for immediate updates. Because macOS FSEvents can silently drop notifications under heavy write
+  load, a background fallback task also scans configured Markdown projects every 15 seconds
+  (`MARKDOWN_FALLBACK_INTERVAL`) off the UI thread using `MarkdownStamp`
+  (`crates/desktop/src/markdown_stamp.rs`: `project.toml` and filtered `.md` file metadata —
+  device, inode, size, modification time, Unix `ctime`, and macOS cloud-placeholder flags,
+  applying the project's `[tasks] include`/`exclude` `TaskPathFilter` before symlink real-path
+  deduplication just like `MarkdownBackend`). Each project snapshot captures `project.toml`
+  metadata before reading config and its baseline `MarkdownStamp` before reconciling task files so
+  a silent edit during load cannot be masked, idle passes open no files and skip UI updates when
+  unchanged, changed non-task `.md` files are probed without refreshing, and broken or locked
+  projects do not loop refreshes; a change whose notification was dropped is recovered on the next
+  15-second scan interval plus scan and refresh latency without needing window focus. `local-db` projects are compared every 2 seconds off the UI
+  thread rather than watched with FSEvents: when at least one `local-db` project is configured, a
   background timer reads `DbStamp` (`crates/desktop/src/db_stamp.rs`: device, inode, size, and
   modification time of the database, non-empty `-wal`, and sibling `.toml`) and requests one
   refresh per newly observed stamp so the app's own writes, read-only opens, and persistently
@@ -171,7 +184,10 @@ goes missing, it compares the server's task with the recorded before and after v
 successful edit can be recognized even if someone else changed other fields meanwhile.
 Tags and prerequisites merge by membership. If a changed field diverges from both values,
 the server's value is shown and the outbox retains the local intention. Use Mine submits
-that intention against a fresh server read. Drop removes the problem.
+that intention against a fresh server read. Drop removes the problem. Both the task detail
+conflict banner and Task sync problem cards share `crates/desktop/src/views/conflict.rs` to
+highlight line and inline differences and offer separate verbatim copy actions for each
+version before choosing what to keep.
 
 A confirmed request and any assigned task number are recorded before refreshing the cache.
 Several confirmations can share a project refresh. If the client stops during that refresh,
@@ -317,7 +333,8 @@ at least once, so command latency grows with the folder size.
   `WindowKeyboardOwnership`, `FocusGateConfig`, rebind persistence), full-pane
   list/detail/quick-create flows, `CadetAssets` icon resolution, corrupt-prefs save blocking,
   worker crash isolation, lock-free cross-project concurrency and lock-timeout retries, and live
-  watcher refreshes (`ProjectWatcher::new_polling` for deterministic test delivery) and `local-db`
+  watcher refreshes (`ProjectWatcher::new_polling` for deterministic test delivery), Markdown
+  missed-event fallback recovery (`ProjectWatcher::new_silent` + `MarkdownStamp`), and `local-db`
   stamp comparisons.
 
 ## Why

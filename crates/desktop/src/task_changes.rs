@@ -161,6 +161,10 @@ impl PendingChanges {
                 .any(|entry| entry.change.task().uid.as_str() == uid)
         })
     }
+
+    pub fn has_project(&self, project: &str) -> bool {
+        self.staged.contains_key(project)
+    }
 }
 
 pub(crate) fn apply(change: &TaskChange, base: Option<&Task>) -> Option<Task> {

@@ -29,13 +29,36 @@ impl CadetWindow {
         self.request_refresh_project(project_id, cx);
     }
 
+    fn sync_drop_matches_shown(&self, id: &ChangeId, shown: Option<&cadet_core::Task>) -> bool {
+        let is_use_mine = self.model.sync_status.problems.iter().any(|problem| {
+            problem.id == *id && problem.retry_action == Some(ProblemResolution::UseMine)
+        });
+        if !is_use_mine {
+            return true;
+        }
+        match (self.model.sync_status.server_values.get(id), shown) {
+            (Some(Ok(Some(task))), Some(expected)) => task == expected,
+            (Some(Ok(None)), None) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn confirm_sync_drop(
         &mut self,
         project: OutboxProject,
         id: ChangeId,
+        shown: Option<Box<cadet_core::Task>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.sync_drop_matches_shown(&id, shown.as_deref()) {
+            self.show_toast(
+                "The server version has not been shown yet; reload the comparison first.",
+                true,
+                cx,
+            );
+            return;
+        }
         let close: CloseSlot = Rc::new(RefCell::new(None));
         let actions = close.clone();
         let weak = cx.weak_entity();
@@ -49,7 +72,8 @@ impl CadetWindow {
                 body: Rc::new(move |_, _| {
                     let cancel = actions.clone();
                     let confirm = actions.clone();
-                    let (project, id, weak) = (project.clone(), id.clone(), weak.clone());
+                    let (project, id, shown, weak) =
+                        (project.clone(), id.clone(), shown.clone(), weak.clone());
                     gpui_component::v_flex()
                         .gap(px(14.))
                         .p(px(12.))
@@ -78,11 +102,10 @@ impl CadetWindow {
                                             close(window, cx);
                                         }
                                         let _ = weak.update(cx, |view, cx| {
-                                            view.resolve_sync_problem(
+                                            view.resolve_sync_drop(
                                                 project.clone(),
                                                 id.clone(),
-                                                ProblemResolution::Drop,
-                                                None,
+                                                shown.clone(),
                                                 cx,
                                             )
                                         });
@@ -97,6 +120,24 @@ impl CadetWindow {
             cx,
         );
         *close.borrow_mut() = Some(dismiss);
+    }
+
+    fn resolve_sync_drop(
+        &mut self,
+        project: OutboxProject,
+        id: ChangeId,
+        shown: Option<Box<cadet_core::Task>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sync_drop_matches_shown(&id, shown.as_deref()) {
+            self.show_toast(
+                "The server version changed while this dialog was open; review it before dropping.",
+                true,
+                cx,
+            );
+            return;
+        }
+        self.resolve_sync_problem(project, id, ProblemResolution::Drop, None, cx);
     }
 
     pub(super) fn ask_for_hold_reason(
@@ -237,6 +278,19 @@ impl CadetWindow {
             self.request_refresh_project(&id, cx);
         }
         self.task_sync.try_now(RetryTargets::Project(project));
+        cx.notify();
+    }
+
+    pub(crate) fn retry_sync_comparison(&mut self, project: OutboxProject, cx: &mut Context<Self>) {
+        let id = cadet_sources::outbox::client_project_id(&project);
+        if self.model.project_snapshot(&id).is_some_and(|p| {
+            cadet_sources::outbox::target(&p.project)
+                .as_ref()
+                .is_ok_and(|target| *target == project)
+        }) {
+            self.request_refresh_project(&id, cx);
+        }
+        self.task_sync.refresh_comparisons();
         cx.notify();
     }
 

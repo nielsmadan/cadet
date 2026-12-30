@@ -5,6 +5,7 @@ pub mod app_identity;
 pub mod assets;
 pub mod db_stamp;
 pub mod draft_watcher;
+pub mod markdown_stamp;
 pub mod menus;
 pub mod prefs;
 pub mod remote;

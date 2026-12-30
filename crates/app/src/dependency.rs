@@ -1301,6 +1301,9 @@ impl App {
                 .map(|o| o.path.as_str())
                 .collect();
             if matching_paths.is_empty() {
+                if let Some(detail) = incomplete_scan_detail(&snapshot) {
+                    return Err(AppError::Incomplete(detail));
+                }
                 return Err(BackendError::NotFound.into());
             }
             let chosen_path = if matching_paths.len() > 1 {
@@ -1319,10 +1322,15 @@ impl App {
             } else {
                 matching_paths[0]
             };
-            let task = tasks
-                .get(chosen_path)
-                .cloned()
-                .ok_or(BackendError::NotFound)?;
+            let task = match tasks.get(chosen_path).cloned() {
+                Some(task) => task,
+                None => {
+                    if let Some(detail) = incomplete_scan_detail(&snapshot) {
+                        return Err(AppError::Incomplete(detail));
+                    }
+                    return Err(BackendError::NotFound.into());
+                }
+            };
             let file_path = Some(
                 git.work_tree()
                     .join(chosen_path)
@@ -2121,8 +2129,9 @@ impl App {
     pub(crate) fn check_deletion_dependencies(
         &self,
         tasks: &[Task],
+        on_server: bool,
     ) -> Result<Option<Vec<(ForeignProjectInfo, ForeignProjectSnapshot)>>, AppError> {
-        self.check_deletion_dependencies_inner(tasks, false, false, None)
+        self.check_deletion_dependencies_inner(tasks, on_server, false, None)
     }
 
     pub(crate) fn check_deletion_dependencies_for_undo(
@@ -2210,6 +2219,9 @@ impl App {
                 let snap = match reader.read_project_fresh(&info.id) {
                     Ok(snap) => snap,
                     Err(e) => {
+                        if on_server && !is_remote && is_transient_peer_busy(&e) {
+                            return Err(AppError::Busy);
+                        }
                         if info.is_served && on_server {
                             return Err(AppError::Dependency(format!(
                                 "cannot check references from project `{}`",
@@ -2297,6 +2309,38 @@ impl App {
             return Ok(Some(loaded_peers));
         }
         Ok(None)
+    }
+}
+
+fn is_transient_peer_busy(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Busy
+            | AppError::Backend(BackendError::ProjectBusy | BackendError::Unavailable(_))
+    )
+}
+
+fn incomplete_scan_detail(snapshot: &Snapshot) -> Option<String> {
+    if snapshot.complete && snapshot.unreadable.is_empty() && snapshot.unmaterialised.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !snapshot.unreadable.is_empty() {
+        parts.push(format!(
+            "unreadable file(s): {}",
+            snapshot.unreadable.join(", ")
+        ));
+    }
+    if !snapshot.unmaterialised.is_empty() {
+        parts.push(format!(
+            "cloud-only file(s): {}",
+            snapshot.unmaterialised.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        Some("project scan was incomplete".into())
+    } else {
+        Some(parts.join("; "))
     }
 }
 
@@ -2630,7 +2674,7 @@ mod source_tests {
         let app_refusing = App::new(Box::new(backend), index, None, "studio/bet".into())
             .with_foreign_reader(reader_refusing);
         let err = app_refusing
-            .check_deletion_dependencies(std::slice::from_ref(&bet_task))
+            .check_deletion_dependencies(std::slice::from_ref(&bet_task), false)
             .unwrap_err();
         assert!(
             matches!(err, AppError::Dependency(ref msg) if msg.contains("ALF-1") && msg.contains("studio/alf")),
@@ -2673,7 +2717,9 @@ mod source_tests {
             "studio/bet".into(),
         )
         .with_foreign_reader(reader_unlinked);
-        app_ok.check_deletion_dependencies(&[bet_task]).unwrap();
+        app_ok
+            .check_deletion_dependencies(&[bet_task], false)
+            .unwrap();
     }
 
     #[test]
@@ -3016,5 +3062,370 @@ mod source_tests {
             .unwrap();
         assert!(elig[local_task.uid.as_str()].is_eligible);
         assert_eq!(reader_live.read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn load_detail_by_uid_distinguishes_unreadable_file_from_genuine_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("own");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join("project.toml"),
+            "[project]\nid = \"own\"\nname = \"Own\"\nprefix = \"OWN\"\n\n[tasks]\nmatch = \"frontmatter\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let uid = TaskUid::generate();
+        let task = make_task(&uid, "OWN", 1, "todo", Vec::new());
+        let backend = MarkdownBackend::new(proj_dir.clone());
+        backend.put(task, None, Default::default()).unwrap();
+
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let git = crate::git::GitNet::new(dir.path().join("repos/own"), proj_dir.clone());
+        let app = App::new(Box::new(backend), index, Some(git), "own".into());
+        let task_file = std::fs::read_dir(&proj_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .unwrap();
+        let valid_bytes = std::fs::read(&task_file).unwrap();
+
+        let file_name = task_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap();
+        let mut corrupt = valid_bytes.clone();
+        corrupt.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&task_file, &corrupt).unwrap();
+        let err = app.load_detail_by_uid(&uid).unwrap_err();
+        assert!(
+            matches!(err, AppError::Incomplete(ref detail) if detail.contains(file_name)),
+            "expected AppError::Incomplete naming {file_name}, got: {err:?}"
+        );
+
+        std::fs::write(&task_file, &valid_bytes).unwrap();
+        let (loaded, _, _) = app.load_detail_by_uid(&uid).unwrap();
+        assert_eq!(loaded.uid, uid);
+
+        std::fs::remove_file(&task_file).unwrap();
+        let err = app.load_detail_by_uid(&uid).unwrap_err();
+        assert!(
+            matches!(err, AppError::Backend(BackendError::NotFound)),
+            "expected BackendError::NotFound after removal, got: {err:?}"
+        );
+    }
+
+    struct SequencePeerReader {
+        peers: Vec<ForeignProjectInfo>,
+        responses: std::sync::Mutex<VecDeque<Result<ForeignProjectSnapshot, AppError>>>,
+    }
+
+    impl ForeignProjectReader for SequencePeerReader {
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(self.peers.clone())
+        }
+
+        fn read_project_fresh(
+            &self,
+            _project_id: &str,
+        ) -> Result<ForeignProjectSnapshot, AppError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra peer read")
+        }
+    }
+
+    fn empty_peer_snapshot() -> ForeignProjectSnapshot {
+        ForeignProjectSnapshot {
+            complete: true,
+            incomplete_paths: Vec::new(),
+            states: vec!["todo".into(), "done".into()],
+            terminal: vec!["done".into()],
+            priorities: cadet_core::Priorities::default(),
+            tasks: Vec::new(),
+            unsafe_uids: BTreeSet::new(),
+            unidentified: Vec::new(),
+            unidentified_parents: Vec::new(),
+            hidden_sub_task_uids: BTreeSet::new(),
+            sub_tasks_incomplete: false,
+            sub_task_projects: Vec::new(),
+            transfers: Vec::new(),
+        }
+    }
+
+    struct DeleteCheckFixture {
+        _dir: tempfile::TempDir,
+        work_dir: std::path::PathBuf,
+        app: App,
+        task: Task,
+    }
+
+    impl DeleteCheckFixture {
+        fn new(
+            peer: ForeignProjectInfo,
+            responses_for: impl FnOnce(&TaskUid) -> Vec<Result<ForeignProjectSnapshot, AppError>>,
+        ) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let work_dir = dir.path().join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+            std::fs::write(
+                work_dir.join("project.toml"),
+                "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n[tasks]\nmatch = \"frontmatter\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+            let task = make_task(&TaskUid::generate(), "WRK", 1, "done", Vec::new());
+            let backend = MarkdownBackend::new(work_dir.clone());
+            backend.put(task.clone(), None, Default::default()).unwrap();
+            let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+            let responses = responses_for(&task.uid);
+            let reader = Arc::new(SequencePeerReader {
+                peers: vec![peer],
+                responses: std::sync::Mutex::new(VecDeque::from(responses)),
+            });
+            let app = App::new(Box::new(backend), index, None, "work".into());
+            app.reconcile(1000).unwrap();
+            let app = app.with_foreign_reader(reader);
+            Self {
+                _dir: dir,
+                work_dir,
+                app,
+                task,
+            }
+        }
+
+        fn delete_client(&self) -> Result<(), AppError> {
+            self.app.delete_for_client(
+                &self.task.uid,
+                Some(cadet_core::revision(&self.task)),
+                Some(self.task.key.clone()),
+                true,
+                true,
+                None,
+            )
+        }
+
+        fn delete_local_err(&self) -> AppError {
+            match self
+                .app
+                .delete_tasks(std::slice::from_ref(&self.task), None)
+            {
+                Err(err) => err,
+                Ok(_) => panic!("expected local delete to fail"),
+            }
+        }
+
+        fn task_exists_on_disk(&self) -> bool {
+            MarkdownBackend::new(self.work_dir.clone())
+                .get(self.task.uid.clone())
+                .unwrap()
+                .is_some()
+        }
+    }
+
+    fn served_peer(id: &str, prefix: &str) -> ForeignProjectInfo {
+        ForeignProjectInfo {
+            id: id.into(),
+            prefix: Some(prefix.into()),
+            is_local: true,
+            is_served: true,
+        }
+    }
+
+    fn unserved_peer(id: &str, prefix: &str) -> ForeignProjectInfo {
+        ForeignProjectInfo {
+            id: id.into(),
+            prefix: Some(prefix.into()),
+            is_local: true,
+            is_served: false,
+        }
+    }
+
+    #[test]
+    fn transient_peer_busy_classifies_busy_and_unavailable_variants() {
+        assert!(is_transient_peer_busy(&AppError::Busy));
+        assert!(is_transient_peer_busy(&BackendError::ProjectBusy.into()));
+        assert!(is_transient_peer_busy(
+            &BackendError::Unavailable("database file changed during inspection".into()).into()
+        ));
+    }
+
+    #[test]
+    fn transient_peer_busy_rejects_permanent_peer_errors() {
+        let permanent = [
+            BackendError::Io("cannot open database".into()).into(),
+            BackendError::MalformedProjectConfig {
+                path: "project.toml".into(),
+                reason: "invalid toml".into(),
+            }
+            .into(),
+            BackendError::MalformedHighWater {
+                path: "base.db".into(),
+                reason: "bad integer".into(),
+            }
+            .into(),
+            BackendError::Malformed {
+                path: "bad.md".into(),
+                reason: "invalid frontmatter".into(),
+            }
+            .into(),
+            BackendError::Refused("refused".into()).into(),
+            AppError::Dependency("blocked".into()),
+            AppError::Refused("refused".into()),
+        ];
+        for err in permanent {
+            assert!(!is_transient_peer_busy(&err), "unexpected busy: {err:?}");
+        }
+    }
+
+    #[test]
+    fn server_delete_defers_peer_transient_unavailable_until_clear() {
+        let fx = DeleteCheckFixture::new(served_peer("base", "BAS"), |_| {
+            vec![
+                Err(BackendError::Unavailable(
+                    "database file /srv/secret/base.db changed during inspection, retry the command"
+                        .into(),
+                )
+                .into()),
+                Ok(empty_peer_snapshot()),
+            ]
+        });
+
+        let err = fx.delete_client().unwrap_err();
+        assert!(matches!(err, AppError::Busy), "expected Busy, got: {err:?}");
+        assert!(fx.task_exists_on_disk());
+
+        fx.delete_client().unwrap();
+        assert!(!fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn server_delete_unserved_peer_transient_unavailable_returns_busy() {
+        let fx = DeleteCheckFixture::new(unserved_peer("hidden", "HID"), |_| {
+            vec![Err(BackendError::Unavailable(
+                "database file /srv/secret/hidden.db changed during inspection, retry the command"
+                    .into(),
+            )
+            .into())]
+        });
+
+        let err = fx.delete_client().unwrap_err();
+        assert!(matches!(err, AppError::Busy), "expected Busy, got: {err:?}");
+        assert!(fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn server_delete_peer_dependency_refuses_after_transient_busy() {
+        let fx = DeleteCheckFixture::new(served_peer("base", "BAS"), |target_uid| {
+            let dependent = make_task(
+                &TaskUid::generate(),
+                "BAS",
+                1,
+                "todo",
+                vec![target_uid.as_str().to_string()],
+            );
+            vec![
+                Err(BackendError::Unavailable(
+                    "database file /srv/secret/base.db changed during inspection, retry the command"
+                        .into(),
+                )
+                .into()),
+                Ok(ForeignProjectSnapshot {
+                    tasks: vec![dependent],
+                    ..empty_peer_snapshot()
+                }),
+            ]
+        });
+
+        let first = fx.delete_client().unwrap_err();
+        assert!(
+            matches!(first, AppError::Busy),
+            "expected Busy, got: {first:?}"
+        );
+        assert!(fx.task_exists_on_disk());
+
+        let second = fx.delete_client().unwrap_err();
+        assert!(
+            matches!(
+                second,
+                AppError::Dependency(ref msg)
+                    if msg == "cannot delete WRK-1: BAS-1 (in base) depends on it; remove the prerequisite first"
+            ),
+            "unexpected error: {second:?}"
+        );
+        assert!(fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn server_delete_unreadable_served_peer_refuses_without_leaking_path() {
+        let fx = DeleteCheckFixture::new(served_peer("base", "BAS"), |_| {
+            vec![Err(BackendError::Io(
+                "cannot open /srv/secret/base.db".into(),
+            )
+            .into())]
+        });
+
+        let err = fx.delete_client().unwrap_err();
+        assert!(
+            matches!(err, AppError::Dependency(ref msg) if msg == "cannot check references from project `base`"),
+            "unexpected error: {err:?}"
+        );
+        assert!(fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn server_delete_unreadable_unserved_peer_refuses_neutrally() {
+        let fx = DeleteCheckFixture::new(unserved_peer("hidden", "HID"), |_| {
+            vec![Err(BackendError::Io(
+                "cannot open /srv/secret/hidden.db".into(),
+            )
+            .into())]
+        });
+
+        let err = fx.delete_client().unwrap_err();
+        assert!(
+            matches!(err, AppError::Dependency(ref msg) if msg == "cannot check references from another project"),
+            "unexpected error: {err:?}"
+        );
+        assert!(fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn server_delete_incomplete_served_peer_refuses_without_leaking_paths() {
+        let fx = DeleteCheckFixture::new(served_peer("base", "BAS"), |_| {
+            vec![Ok(ForeignProjectSnapshot {
+                complete: false,
+                incomplete_paths: vec!["/srv/secret/bad.md".into()],
+                ..empty_peer_snapshot()
+            })]
+        });
+
+        let err = fx.delete_client().unwrap_err();
+        assert!(
+            matches!(err, AppError::Dependency(ref msg) if msg == "cannot check references from project `base`"),
+            "unexpected error: {err:?}"
+        );
+        assert!(fx.task_exists_on_disk());
+    }
+
+    #[test]
+    fn local_delete_peer_unavailable_preserves_local_diagnostic() {
+        let fx = DeleteCheckFixture::new(served_peer("base", "BAS"), |_| {
+            vec![Err(BackendError::Unavailable(
+                "database file /local/base.db changed during inspection, retry the command".into(),
+            )
+            .into())]
+        });
+
+        let err = fx.delete_local_err();
+        assert!(
+            matches!(
+                err,
+                AppError::Dependency(ref msg)
+                    if msg == "cannot check references from project `base`: backend unavailable: database file /local/base.db changed during inspection, retry the command"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(fx.task_exists_on_disk());
     }
 }

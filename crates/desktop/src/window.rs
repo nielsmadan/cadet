@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use cadet_app::{Draft, GRACE_MS, TaskChanges};
@@ -26,6 +27,7 @@ use crate::DesktopConfig;
 use crate::assets::LOGO_PATH;
 use crate::db_stamp::DbStamp;
 use crate::draft_watcher::{DraftWatchEvent, DraftWatcher, MergeOutcome};
+use crate::markdown_stamp::MarkdownStamp;
 use crate::prefs::{
     DEFAULT_SIDEBAR_WIDTH, DesktopPrefs, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ThemeMode,
     clamp_sidebar_width,
@@ -50,8 +52,8 @@ use crate::views::create::{
 };
 use crate::views::detail::{
     CustomFieldEditor, DetailEditorState, DetailInputSnapshot, DetailViewProps, ExternalConflict,
-    PendingDetailSave, detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker,
-    render_detail_view,
+    PendingDetailSave, PendingKeepMine, detail_prerequisite_candidates, open_enum_picker,
+    open_prerequisite_picker, render_detail_view,
 };
 use crate::views::glyphs::{kbd_hint, svg_icon};
 use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave_dialog};
@@ -79,11 +81,29 @@ const MAX_LOCK_RETRY_DELAY: Duration = Duration::from_secs(5);
 const PROJECT_LOCK_RETRY_BASE: Duration = Duration::from_secs(1);
 const PROJECT_LOCK_RETRY_MAX: Duration = Duration::from_secs(30);
 const DB_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+pub const MARKDOWN_FALLBACK_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
 struct LockRetryEntry {
     attempts: u32,
     next_at: Option<Instant>,
+}
+
+struct MarkdownCheckTarget {
+    project_id: String,
+    epoch: u64,
+    root: PathBuf,
+    prev_stamp: Option<Arc<MarkdownStamp>>,
+    known_rel_paths: Arc<HashSet<PathBuf>>,
+    dirty_on_any_change: bool,
+}
+
+fn relative_known_paths(root: &Path, known_paths: &HashSet<PathBuf>) -> Arc<HashSet<PathBuf>> {
+    let rels = known_paths
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok().map(Path::to_path_buf))
+        .collect();
+    Arc::new(rels)
 }
 
 struct ActiveExternalEdit {
@@ -502,6 +522,7 @@ impl MainWindowController {
                     shortcuts,
                     Some(external_edits),
                     None,
+                    None,
                     window,
                     cx,
                 );
@@ -747,6 +768,11 @@ pub struct CadetWindow {
     db_stamps: HashMap<String, DbStamp>,
     db_stamp_epochs: HashMap<String, u64>,
     next_db_stamp_epoch: u64,
+    md_check_task: Option<Task<()>>,
+    md_stamps: HashMap<String, Arc<MarkdownStamp>>,
+    md_known_rel_paths: HashMap<String, Arc<HashSet<PathBuf>>>,
+    md_stamp_epochs: HashMap<String, u64>,
+    next_md_stamp_epoch: u64,
     external_edits: Rc<RefCell<ExternalEditStore>>,
     startup_pending_edits_shown: bool,
     shortcuts: Rc<ShortcutRuntime>,
@@ -822,6 +848,29 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_worker_and_watcher(config, worker, None, window, cx)
+    }
+
+    pub fn new_with_silent_watcher(
+        config: DesktopConfig,
+        worker: Option<CadetWorker>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let silent = config
+            .enable_watcher
+            .then(|| ProjectWatcher::new_silent(crate::watcher::DEFAULT_DEBOUNCE).ok())
+            .flatten();
+        Self::new_with_worker_and_watcher(config, worker, silent, window, cx)
+    }
+
+    pub fn new_with_worker_and_watcher(
+        config: DesktopConfig,
+        worker: Option<CadetWorker>,
+        watcher: Option<ProjectWatcher>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let shortcuts = Rc::new(build_shortcut_registry(
             &config.cadet_home,
             config.enable_global_hotkeys,
@@ -857,7 +906,7 @@ impl CadetWindow {
             let _ = weak_global.update(app, |_, cx| cx.notify());
         });
 
-        Self::init_with_shortcuts(config, shortcuts, None, worker, window, cx)
+        Self::init_with_shortcuts(config, shortcuts, None, worker, watcher, window, cx)
     }
 
     pub fn new_with_shortcuts(
@@ -866,14 +915,16 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::init_with_shortcuts(config, shortcuts, None, None, window, cx)
+        Self::init_with_shortcuts(config, shortcuts, None, None, None, window, cx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_with_shortcuts(
         config: DesktopConfig,
         shortcuts: Rc<ShortcutRuntime>,
         shared_external_edits: Option<Rc<RefCell<ExternalEditStore>>>,
         worker_override: Option<CadetWorker>,
+        watcher_override: Option<ProjectWatcher>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -887,19 +938,21 @@ impl CadetWindow {
 
         let worker = worker_override.unwrap_or_else(|| CadetWorker::new(config.cadet_home.clone()));
         let (task_sync, sync_events) = TaskSync::start(config.cadet_home.clone());
-        let (watcher, watcher_notice) = if config.enable_watcher {
-            let watcher_res = match config.watcher_poll_interval {
-                Some(poll_interval) => {
-                    ProjectWatcher::new_polling(crate::watcher::DEFAULT_DEBOUNCE, poll_interval)
+        let (watcher, watcher_notice) = match watcher_override {
+            Some(w) => (Some(w), None),
+            None if config.enable_watcher => {
+                let watcher_res = match config.watcher_poll_interval {
+                    Some(poll_interval) => {
+                        ProjectWatcher::new_polling(crate::watcher::DEFAULT_DEBOUNCE, poll_interval)
+                    }
+                    None => ProjectWatcher::with_default_debounce(),
+                };
+                match watcher_res {
+                    Ok(w) => (Some(w), None),
+                    Err(err) => (None, Some(format!("File watcher unavailable: {err}"))),
                 }
-                None => ProjectWatcher::with_default_debounce(),
-            };
-            match watcher_res {
-                Ok(w) => (Some(w), None),
-                Err(err) => (None, Some(format!("File watcher unavailable: {err}"))),
             }
-        } else {
-            (None, None)
+            None => (None, None),
         };
 
         let settings_controller = SettingsWindowController::new(cx);
@@ -1068,6 +1121,11 @@ impl CadetWindow {
             db_stamps: HashMap::new(),
             db_stamp_epochs: HashMap::new(),
             next_db_stamp_epoch: 1,
+            md_check_task: None,
+            md_stamps: HashMap::new(),
+            md_known_rel_paths: HashMap::new(),
+            md_stamp_epochs: HashMap::new(),
+            next_md_stamp_epoch: 1,
             external_edits,
             startup_pending_edits_shown: false,
             shortcuts,
@@ -1373,7 +1431,9 @@ impl CadetWindow {
         self.detail_force_reload
             .take_if(|pending| pending.min_gen < generation);
         if let Some(editor) = self.detail_editor.as_mut() {
-            editor.keep_mine_after_load.take_if(|g| *g < generation);
+            editor
+                .pending_keep_mine
+                .take_if(|pending| pending.min_gen < generation);
         }
     }
 
@@ -2113,6 +2173,92 @@ impl CadetWindow {
         self.focus_handle.focus(window, cx);
     }
 
+    pub(crate) fn retry_detail_conflict_load(&mut self, cx: &mut Context<Self>) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let needs_load = self.detail_editor.as_ref().is_some_and(|editor| {
+            editor.matches(&task_ref.project_id, &task_ref.uid)
+                && editor
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|conflict| conflict.latest_detail.is_none())
+        });
+        if !needs_load {
+            return;
+        }
+        self.detail_force_reload = None;
+        if let Some(editor) = self.detail_editor.as_mut() {
+            editor.conflict_load_error = None;
+            editor.conflict_load_gone = false;
+            editor.pending_keep_mine = None;
+        }
+        if self.is_remote(&task_ref.project_id) {
+            if self.queue_enabled(&task_ref.project_id) {
+                self.request_refresh_project(&task_ref.project_id, cx);
+            } else {
+                let generation = self.model.next_detail_gen();
+                let status = self.send_worker(WorkerCommand::LoadDetail {
+                    project_id: task_ref.project_id.clone(),
+                    uid: task_ref.uid.clone(),
+                    generation,
+                    cached: false,
+                });
+                if status == WorkerEnqueue::Enqueued {
+                    self.detail_fetch_requested_gen =
+                        self.detail_fetch_requested_gen.max(generation);
+                    if self.model.remote_problem(&task_ref.project_id).is_some() {
+                        self.request_refresh_project(&task_ref.project_id, cx);
+                    }
+                } else if let Some(editor) = self.detail_editor.as_mut() {
+                    editor.conflict_load_error =
+                        Some("Could not start reloading from the server.".into());
+                }
+            }
+        } else {
+            self.refresh_active_detail(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_shown_detail_conflict(
+        &mut self,
+        shown_revision: cadet_core::Revision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_shown = self
+            .detail_editor
+            .as_ref()
+            .and_then(|editor| editor.conflict.as_ref())
+            .and_then(|conflict| conflict.latest_detail.as_ref())
+            .is_some_and(|detail| detail.revision == shown_revision);
+        if !matches_shown {
+            cx.notify();
+            return;
+        }
+        self.reload_detail_from_disk(window, cx);
+    }
+
+    pub(crate) fn keep_mine_shown_detail_conflict(
+        &mut self,
+        shown_revision: cadet_core::Revision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_shown = self
+            .detail_editor
+            .as_ref()
+            .and_then(|editor| editor.conflict.as_ref())
+            .and_then(|conflict| conflict.latest_detail.as_ref())
+            .is_some_and(|detail| detail.revision == shown_revision);
+        if !matches_shown {
+            cx.notify();
+            return;
+        }
+        self.keep_mine_detail_edits_for(Some(shown_revision), window, cx);
+    }
+
     pub fn reload_detail_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let latest = self
             .detail_editor
@@ -2135,13 +2281,25 @@ impl CadetWindow {
     }
 
     pub fn keep_mine_detail_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_mine_detail_edits_for(None, window, cx);
+    }
+
+    fn keep_mine_detail_edits_for(
+        &mut self,
+        shown_revision: Option<cadet_core::Revision>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_detail_change(cx) {
             return;
         }
         self.detail_force_reload = None;
         if self.awaits_change_of_page() {
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load = Some(0);
+                editor.pending_keep_mine = Some(PendingKeepMine {
+                    min_gen: 0,
+                    shown_revision,
+                });
             }
             return;
         }
@@ -2156,7 +2314,10 @@ impl CadetWindow {
                         if let Some(generation) = self.refresh_active_detail(false, cx)
                             && let Some(editor) = self.detail_editor.as_mut()
                         {
-                            editor.keep_mine_after_load = Some(generation);
+                            editor.pending_keep_mine = Some(PendingKeepMine {
+                                min_gen: generation,
+                                shown_revision,
+                            });
                         }
                         return;
                     }
@@ -2264,12 +2425,21 @@ impl CadetWindow {
             }
             let revision = editor.base_revision.clone();
             self.send_detail_update(changes, pending, revision, cx);
-        } else if let Some(min_gen) = editor.keep_mine_after_load
-            && latest != Some(false)
-            && self.detail_fetched_gen >= min_gen
+        } else if let Some(pending) = editor
+            .pending_keep_mine
+            .take_if(|pending| latest != Some(false) && self.detail_fetched_gen >= pending.min_gen)
         {
-            editor.keep_mine_after_load = None;
-            self.keep_mine_detail_edits(window, cx);
+            let shown_matches = pending.shown_revision.is_none_or(|shown| {
+                editor.conflict.as_ref().is_none_or(|conflict| {
+                    conflict
+                        .latest_detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.revision == shown)
+                })
+            });
+            if shown_matches {
+                self.keep_mine_detail_edits(window, cx);
+            }
         }
         None
     }
@@ -2304,7 +2474,7 @@ impl CadetWindow {
                 snapshot,
             });
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load = None;
+                editor.pending_keep_mine = None;
             }
         }
         cx.notify();
@@ -4410,19 +4580,58 @@ impl CadetWindow {
                     Ok(snapshot) => {
                         self.note_sync_compatibility(&snapshot, cx);
                         let lock_busy = snapshot.lock_busy;
+                        let project_error = snapshot
+                            .remote
+                            .as_ref()
+                            .and_then(|remote| {
+                                remote
+                                    .problem
+                                    .as_ref()
+                                    .map(|problem| problem.detail.clone())
+                                    .or_else(|| (!remote.listed).then(|| "not listed".into()))
+                            })
+                            .or_else(|| snapshot.error.clone());
                         if self
                             .apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx)
                         {
                             self.sync_detail_can_undo_from_snapshot(&project_id);
-                            if !lock_busy
-                                && self.detail_editor.is_some()
-                                && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
-                            {
-                                self.redraw_active_detail(cx);
+                            if let Some(err_detail) = project_error {
+                                if self.queue_enabled(&project_id)
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                                    && let Some(editor) = self.detail_editor.as_mut()
+                                    && editor.detail.project.id == project_id
+                                    && let Some(conflict) = editor.conflict.as_mut()
+                                {
+                                    conflict.latest_detail = None;
+                                    editor.pending_keep_mine = None;
+                                    editor.conflict_load_gone = false;
+                                    editor.conflict_load_error = Some(err_detail);
+                                }
+                            } else {
+                                if !lock_busy
+                                    && self.detail_editor.is_some()
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                                {
+                                    self.redraw_active_detail(cx);
+                                }
+                                if !self.model.sync_status.problems.is_empty() {
+                                    self.task_sync.refresh_comparisons();
+                                }
                             }
                         }
                     }
                     Err(err) => {
+                        if self.queue_enabled(&project_id)
+                            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                            && let Some(editor) = self.detail_editor.as_mut()
+                            && editor.detail.project.id == project_id
+                            && let Some(conflict) = editor.conflict.as_mut()
+                        {
+                            conflict.latest_detail = None;
+                            editor.pending_keep_mine = None;
+                            editor.conflict_load_gone = false;
+                            editor.conflict_load_error = Some(err.to_string());
+                        }
                         if err.is_internal() {
                             let name = self.project_label(&project_id);
                             self.push_persistent_alert(
@@ -4559,12 +4768,20 @@ impl CadetWindow {
                                 }
                                 if authoritative
                                     && !awaits_change
-                                    && editor
-                                        .keep_mine_after_load
-                                        .take_if(|g| generation >= *g)
-                                        .is_some()
+                                    && let Some(pending) = editor
+                                        .pending_keep_mine
+                                        .take_if(|pending| generation >= pending.min_gen)
                                 {
-                                    run_keep_mine = true;
+                                    let shown_matches =
+                                        pending.shown_revision.is_none_or(|shown| {
+                                            editor.conflict.as_ref().is_none_or(|conflict| {
+                                                conflict
+                                                    .latest_detail
+                                                    .as_ref()
+                                                    .is_some_and(|detail| detail.revision == shown)
+                                            })
+                                        });
+                                    run_keep_mine = shown_matches;
                                 }
                             }
                         } else {
@@ -4577,6 +4794,16 @@ impl CadetWindow {
                     Err(err) => {
                         if authoritative {
                             self.clear_pending_detail_actions(generation);
+                        }
+                        if authoritative
+                            && let Some(editor) = self.detail_editor.as_mut()
+                            && editor.matches(&project_id, &uid)
+                            && let Some(conflict) = editor.conflict.as_mut()
+                        {
+                            conflict.latest_detail = None;
+                            editor.pending_keep_mine = None;
+                            editor.conflict_load_gone = matches!(err, ServiceError::TaskGone);
+                            editor.conflict_load_error = Some(err.to_string());
                         }
                         if err.is_internal() {
                             let label = self.task_label(&project_id, &uid);
@@ -4768,7 +4995,9 @@ impl CadetWindow {
                                 editor.conflict = Some(ExternalConflict {
                                     latest_detail: None,
                                 });
-                                editor.keep_mine_after_load = None;
+                                editor.conflict_load_error = None;
+                                editor.conflict_load_gone = false;
+                                editor.pending_keep_mine = None;
                             }
                             self.show_toast(
                                 "Task was modified externally; reload or keep your edits."
@@ -4796,7 +5025,7 @@ impl CadetWindow {
                             if let Some(editor) = self.detail_editor.as_mut()
                                 && editor.matches(&project_id, &uid)
                             {
-                                editor.keep_mine_after_load = None;
+                                editor.pending_keep_mine = None;
                                 if let Some((_, queued_pending)) = queued {
                                     failed.merge(queued_pending);
                                 }
@@ -5649,7 +5878,9 @@ impl CadetWindow {
             self.detail_force_reload
                 .take_if(|pending| generation >= pending.min_gen);
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load.take_if(|g| generation >= *g);
+                editor
+                    .pending_keep_mine
+                    .take_if(|pending| generation >= pending.min_gen);
             }
         }
     }
@@ -5672,14 +5903,35 @@ impl CadetWindow {
             .detail_editor
             .as_ref()
             .is_some_and(|editor| editor.matches(project_id, uid));
+        let authoritative = !cached || self.queue_enabled(project_id);
         let offline = self.model.remote_problem(project_id).is_some();
+        if authoritative
+            && shown
+            && !matches!(err, ServiceError::TaskGone)
+            && let Some(editor) = self.detail_editor.as_mut()
+            && let Some(conflict) = editor.conflict.as_mut()
+        {
+            conflict.latest_detail = None;
+            editor.pending_keep_mine = None;
+            editor.conflict_load_gone = false;
+            editor.conflict_load_error = Some(err.to_string());
+        }
         match err {
             ServiceError::TaskGone
                 if cached && self.model.pending_changes.contains(project_id, uid) => {}
-            ServiceError::TaskGone if cached && !shown && !offline => {}
+            ServiceError::TaskGone if !authoritative && (!offline || shown) => {}
             ServiceError::TaskGone if shown && self.detail_has_unsaved_edits() => {
+                if let Some(editor) = self.detail_editor.as_mut()
+                    && let Some(conflict) = editor.conflict.as_mut()
+                {
+                    conflict.latest_detail = None;
+                    editor.pending_keep_mine = None;
+                    editor.conflict_load_gone = true;
+                    editor.conflict_load_error =
+                        Some("This task is no longer available on the server.".into());
+                }
                 self.show_toast(
-                    "This task was deleted on its server. Copy any text you want to keep.",
+                    "This task is no longer available on the server. Copy any text you want to keep.",
                     true,
                     cx,
                 );
@@ -5712,6 +5964,7 @@ impl CadetWindow {
             self.active_requests += 1;
             if let Some(Some(project_id)) = &written {
                 self.bump_db_stamp_epoch(project_id);
+                self.bump_md_stamp_epoch(project_id);
             }
             self.unanswered_writes.extend(written);
             self.unanswered_changes.extend(changed_task);
@@ -5872,19 +6125,217 @@ impl CadetWindow {
             }
         }
         self.sync_db_check_task(cx);
+        self.sync_md_check_task(cx);
+    }
+
+    fn bump_md_stamp_epoch(&mut self, project_id: &str) {
+        let next = self.next_md_stamp_epoch;
+        self.next_md_stamp_epoch = self.next_md_stamp_epoch.saturating_add(1);
+        self.md_stamp_epochs.insert(project_id.to_string(), next);
+    }
+
+    fn markdown_check_targets(&self) -> Vec<MarkdownCheckTarget> {
+        self.model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|p| p.project.backend == BackendKind::Markdown && !p.lock_busy)
+            .filter(|p| !self.model.pending_changes.has_project(&p.project.id))
+            .filter(|p| {
+                !self
+                    .unanswered_writes
+                    .iter()
+                    .any(|w| w.as_deref() == Some(p.project.id.as_str()))
+            })
+            .filter_map(|p| {
+                let root = p.project.path.clone()?;
+                let epoch = self
+                    .md_stamp_epochs
+                    .get(&p.project.id)
+                    .copied()
+                    .unwrap_or(0);
+                let prev_stamp = self.md_stamps.get(&p.project.id).cloned();
+                let known_rel_paths = self
+                    .md_known_rel_paths
+                    .get(&p.project.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let dirty_on_any_change =
+                    p.error.is_some() || !p.reconciled_clean || p.pending_adoption > 0;
+                Some(MarkdownCheckTarget {
+                    project_id: p.project.id.clone(),
+                    epoch,
+                    root,
+                    prev_stamp,
+                    known_rel_paths,
+                    dirty_on_any_change,
+                })
+            })
+            .collect()
+    }
+
+    fn apply_md_stamp_check(
+        &mut self,
+        updates: Vec<(String, u64, Arc<MarkdownStamp>, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (project_id, epoch, stamp, needs_refresh) in updates {
+            let Some(proj) = self
+                .model
+                .snapshot
+                .projects
+                .iter()
+                .find(|p| p.project.id == project_id)
+            else {
+                continue;
+            };
+            if proj.lock_busy || self.model.pending_changes.has_project(&project_id) {
+                continue;
+            }
+            if self.md_stamp_epochs.get(&project_id).copied().unwrap_or(0) != epoch {
+                continue;
+            }
+            if self
+                .unanswered_writes
+                .iter()
+                .any(|w| w.as_deref() == Some(project_id.as_str()))
+            {
+                continue;
+            }
+            self.md_stamps.insert(project_id.clone(), stamp);
+            if needs_refresh {
+                self.request_refresh_project(&project_id, cx);
+            }
+        }
+    }
+
+    fn sync_md_check_task(&mut self, cx: &mut Context<Self>) {
+        let markdown_ids: HashSet<String> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|p| p.project.backend == BackendKind::Markdown)
+            .map(|p| p.project.id.clone())
+            .collect();
+        self.md_stamps.retain(|id, _| markdown_ids.contains(id));
+        self.md_known_rel_paths
+            .retain(|id, _| markdown_ids.contains(id));
+        self.md_stamp_epochs
+            .retain(|id, _| markdown_ids.contains(id));
+        let updates: Vec<_> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|p| p.project.backend == BackendKind::Markdown)
+            .map(|p| {
+                (
+                    p.project.id.clone(),
+                    p.project.path.clone(),
+                    p.known_paths.clone(),
+                    p.md_stamp.clone(),
+                )
+            })
+            .collect();
+        for (id, root, known_paths, md_stamp) in updates {
+            if let Some(root) = root {
+                self.md_known_rel_paths
+                    .insert(id.clone(), relative_known_paths(&root, &known_paths));
+            }
+            if let Some(stamp) = md_stamp {
+                self.md_stamps.insert(id.clone(), stamp);
+                self.bump_md_stamp_epoch(&id);
+            }
+        }
+        if !self.config.enable_watcher || markdown_ids.is_empty() {
+            self.md_check_task = None;
+            return;
+        }
+        if self.md_check_task.is_some() {
+            return;
+        }
+        self.md_check_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(MARKDOWN_FALLBACK_INTERVAL)
+                    .await;
+                let targets = match weak.read_with(cx, |this, _| this.markdown_check_targets()) {
+                    Ok(targets) => targets,
+                    Err(_) => break,
+                };
+                if targets.is_empty() {
+                    continue;
+                }
+                let updates: Vec<(String, u64, Arc<MarkdownStamp>, bool)> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut changed = Vec::new();
+                        for target in targets {
+                            let Some(current) = MarkdownStamp::scan_if_changed(
+                                &target.root,
+                                target.prev_stamp.as_deref(),
+                            ) else {
+                                continue;
+                            };
+                            let needs_refresh = current.has_relevant_change(
+                                &target.root,
+                                target.prev_stamp.as_deref(),
+                                &target.known_rel_paths,
+                                target.dirty_on_any_change,
+                            );
+                            changed.push((
+                                target.project_id,
+                                target.epoch,
+                                Arc::new(current),
+                                needs_refresh,
+                            ));
+                        }
+                        changed
+                    })
+                    .await;
+                if updates.is_empty() {
+                    continue;
+                }
+                if weak
+                    .update(cx, |this, cx| this.apply_md_stamp_check(updates, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     fn sync_watcher_project(&mut self, project_id: &str) {
-        let update = self.model.project_snapshot(project_id).map(|proj| {
-            (
-                proj.project.backend,
-                proj.known_paths.clone(),
-                proj.db_stamp.clone(),
-            )
-        });
-        if let Some((backend, known_paths, db_stamp)) = update {
+        let update = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| p.project.id == project_id)
+            .map(|proj| {
+                (
+                    proj.project.backend,
+                    proj.project.path.clone(),
+                    proj.known_paths.clone(),
+                    proj.db_stamp.clone(),
+                    proj.md_stamp.clone(),
+                )
+            });
+        if let Some((backend, path, known_paths, db_stamp, md_stamp)) = update {
             match backend {
                 BackendKind::Markdown => {
+                    if let Some(root) = path.as_deref() {
+                        self.md_known_rel_paths.insert(
+                            project_id.to_string(),
+                            relative_known_paths(root, &known_paths),
+                        );
+                    }
+                    if let Some(stamp) = md_stamp {
+                        self.md_stamps.insert(project_id.to_string(), stamp);
+                        self.bump_md_stamp_epoch(project_id);
+                    }
                     if let Some(watcher) = self.watcher.as_mut() {
                         watcher.set_known_paths(project_id, known_paths);
                     }
@@ -6364,7 +6815,20 @@ impl CadetWindow {
         notices
     }
 
-    fn render_detail_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn main_pane_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let viewport = window.viewport_size();
+        let sidebar = if self.model.sidebar_collapsed {
+            0.0
+        } else {
+            f32::from(self.prefs.sidebar_width)
+        };
+        size(
+            px((f32::from(viewport.width) - sidebar).max(0.0)),
+            viewport.height,
+        )
+    }
+
+    fn render_detail_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return div().into_any_element();
         };
@@ -6379,6 +6843,7 @@ impl CadetWindow {
             today: self.today(),
             blocked: self.render_edit_block(&task_ref.project_id, &weak),
             palette: &self.palette,
+            pane_size: self.main_pane_size(window),
             weak,
             cx,
         })
@@ -6499,7 +6964,12 @@ impl Render for CadetWindow {
         let today = self.today();
 
         let main_pane = if self.sync_page_open {
-            crate::views::sync::page(&self.model, &palette, weak.clone())
+            crate::views::sync::page(
+                &self.model,
+                self.main_pane_size(window),
+                &palette,
+                weak.clone(),
+            )
         } else {
             match self.model.route {
                 Route::List => render_list_view(ListViewProps {
@@ -13042,6 +13512,7 @@ type = "list<string>"
             reconciled_clean: true,
             known_paths: HashSet::new(),
             db_stamp: None,
+            md_stamp: None,
             remote: Some(crate::remote::RemoteState {
                 queue: Default::default(),
                 names: Default::default(),
@@ -14357,6 +14828,218 @@ type = "list<string>"
                     "removing the last local-db project must stop db_check_task"
                 );
                 assert!(w.db_stamps.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn md_check_task_lifecycle_and_guards(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let db_path = root.join("only.db");
+        let wf = "states = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]";
+        write_project_toml(&db_path.with_extension("toml"), "db", "DB", "DB", wf);
+        cadet_backend_local_db::LocalDbBackend::initialize(&cadet_backend_local_db::Place::new(
+            db_path.clone(),
+            db_path.with_extension("toml"),
+        ))
+        .unwrap();
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "db".into(),
+            path: Some(db_path),
+            place: None,
+            backend: BackendKind::LocalDb,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        });
+        reg.save().unwrap();
+
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let config = DesktopConfig {
+            cadet_home: home,
+            enable_global_hotkeys: false,
+            enable_watcher: true,
+            watcher_poll_interval: Some(Duration::from_millis(25)),
+        };
+        let mut slot = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| CadetWindow::new_with_silent_watcher(config, None, window, cx));
+            slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| w.model.workspace_loaded)
+        });
+        assert!(
+            view.read_with(&vcx, |w, _| w.md_check_task.is_none()),
+            "must not run markdown fallback timer when no markdown project exists"
+        );
+
+        let (_dir2, home2, md_dir2, _db_path2) = seed_md_and_db();
+        let config2 = DesktopConfig {
+            cadet_home: home2,
+            enable_global_hotkeys: false,
+            enable_watcher: true,
+            watcher_poll_interval: None,
+        };
+        let mut slot2 = None;
+        let win2 = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| CadetWindow::new_with_silent_watcher(config2, None, window, cx));
+            slot2 = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view2 = slot2.unwrap();
+        let mut vcx2 = VisualTestContext::from_window(win2.into(), cx);
+        wait_until(&mut vcx2, Duration::from_secs(5), |cx| {
+            view2.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+        assert!(view2.read_with(&vcx2, |w, _| w.md_check_task.is_some()));
+
+        vcx2.update(|_, cx| {
+            view2.update(cx, |w, cx| {
+                let targets_before = w.markdown_check_targets();
+                assert_eq!(targets_before.len(), 1);
+                let id = targets_before[0].project_id.clone();
+                let stale_epoch = targets_before[0].epoch;
+
+                w.unanswered_writes.push(Some(id.clone()));
+                assert!(
+                    w.markdown_check_targets().is_empty(),
+                    "in-flight write must exclude markdown project from fallback targets"
+                );
+                w.unanswered_writes.clear();
+
+                let current_epoch = w.md_stamp_epochs.get(&id).copied().unwrap_or(0);
+                let stamp_before = w.md_stamps.get(&id).cloned();
+                let cfg_path = md_dir2.join("project.toml");
+                let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+                std::fs::write(&cfg_path, format!("{cfg_text}\n# comment\n")).unwrap();
+                let changed_stamp = Arc::new(MarkdownStamp::read(&md_dir2));
+                assert_ne!(Some(&changed_stamp), stamp_before.as_ref());
+                let gen_before = w.model.project_gens.get(&id).copied().unwrap_or(0);
+
+                w.model
+                    .snapshot
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.project.id == id)
+                    .unwrap()
+                    .lock_busy = true;
+                assert!(w.markdown_check_targets().is_empty());
+                w.apply_md_stamp_check(
+                    vec![(id.clone(), current_epoch, Arc::clone(&changed_stamp), true)],
+                    cx,
+                );
+                assert_eq!(
+                    w.model.project_gens.get(&id).copied().unwrap_or(0),
+                    gen_before
+                );
+                assert_eq!(w.md_stamps.get(&id).cloned(), stamp_before);
+                w.model
+                    .snapshot
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.project.id == id)
+                    .unwrap()
+                    .lock_busy = false;
+
+                w.bump_md_stamp_epoch(&id);
+                w.apply_md_stamp_check(
+                    vec![(id.clone(), stale_epoch, Arc::clone(&changed_stamp), true)],
+                    cx,
+                );
+                assert_eq!(
+                    w.model.project_gens.get(&id).copied().unwrap_or(0),
+                    gen_before
+                );
+                assert_eq!(w.md_stamps.get(&id).cloned(), stamp_before);
+
+                let staged_uid = cadet_core::TaskUid::generate();
+                let now = jiff::Timestamp::now();
+                let staged_task = cadet_core::Task {
+                    uid: staged_uid.clone(),
+                    key: cadet_core::TaskKey::new("MD", 99),
+                    title: "Staged pending task".into(),
+                    state: "todo".into(),
+                    created: now,
+                    updated: now,
+                    due: None,
+                    priority: Priority::Normal,
+                    tags: vec![],
+                    depends_on: vec![],
+                    parent: None,
+                    fields: std::collections::BTreeMap::new(),
+                    body: String::new(),
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                };
+                w.model.pending_changes.stage(
+                    &id,
+                    gen_before + 10,
+                    cadet_app::outbox::TaskChange::create(staged_task),
+                    w.today(),
+                );
+                w.model.refresh_pending_changes(&id);
+                assert!(w.markdown_check_targets().is_empty());
+                let staged_epoch = w.md_stamp_epochs.get(&id).copied().unwrap_or(0);
+                w.apply_md_stamp_check(vec![(id.clone(), staged_epoch, changed_stamp, true)], cx);
+                assert_eq!(
+                    w.model.project_gens.get(&id).copied().unwrap_or(0),
+                    gen_before
+                );
+                assert_eq!(w.md_stamps.get(&id).cloned(), stamp_before);
+                assert!(w.model.project_snapshot(&id).is_some_and(|p| {
+                    p.tasks.iter().any(|t| t.summary.uid == staged_uid.as_str())
+                }));
+                let mut refreshed = w
+                    .model
+                    .snapshot
+                    .projects
+                    .iter()
+                    .find(|p| p.project.id == id)
+                    .unwrap()
+                    .clone();
+                refreshed.warnings.push("external refresh".into());
+                assert!(w.model.apply_project_snapshot(gen_before + 1, refreshed));
+                assert!(w.model.project_snapshot(&id).is_some_and(|p| {
+                    p.tasks.iter().any(|t| t.summary.uid == staged_uid.as_str())
+                        && p.warnings.iter().any(|m| m == "external refresh")
+                }));
+                w.model.pending_changes.finish(&id, gen_before + 10);
+                w.model.refresh_pending_changes(&id);
+            });
+        });
+
+        vcx2.update(|window, cx| {
+            view2.update(cx, |w, cx| {
+                let ws_gen = w.model.next_workspace_gen();
+                let mut ws = w.model.snapshot.clone();
+                ws.projects
+                    .retain(|p| p.project.backend != BackendKind::Markdown);
+                w.handle_worker_event(
+                    WorkerEvent::WorkspaceLoaded {
+                        generation: ws_gen,
+                        snapshot: ws,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    w.md_check_task.is_none(),
+                    "removing the last markdown project must stop md_check_task"
+                );
+                assert!(w.md_stamps.is_empty());
+                assert!(w.md_known_rel_paths.is_empty());
             });
         });
     }

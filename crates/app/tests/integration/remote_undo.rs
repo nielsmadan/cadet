@@ -1511,3 +1511,121 @@ fn remote_undo_preview_and_verify_refuse_excluded_tasks_without_path_leak_and_re
     assert_eq!(preview_after.op_id, preview_before.op_id);
     assert_eq!(preview_after.preview_token, preview_before.preview_token);
 }
+
+struct SequenceForeignReader {
+    peers: Vec<ForeignProjectInfo>,
+    responses: std::sync::Mutex<
+        std::collections::VecDeque<Result<ForeignProjectSnapshot, cadet_app::AppError>>,
+    >,
+}
+
+impl ForeignProjectReader for SequenceForeignReader {
+    fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, cadet_app::AppError> {
+        Ok(self.peers.clone())
+    }
+
+    fn read_project_fresh(
+        &self,
+        _project_id: &str,
+    ) -> Result<ForeignProjectSnapshot, cadet_app::AppError> {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected extra peer read")
+    }
+}
+
+#[test]
+fn preview_remote_undo_marks_transient_peer_unavailable_as_unavailable_without_touching_vault() {
+    let f = Fixture::new();
+    let _seed = f.seed_history();
+    let cmd = TaskUid::generate();
+    let created = f.remote_create(&cmd, "Transient peer check", "", None);
+    let before = f.vault_snapshot();
+
+    let f = f.with_foreign_reader(Arc::new(SequenceForeignReader {
+        peers: vec![ForeignProjectInfo {
+            id: "base".into(),
+            prefix: Some("BAS".into()),
+            is_local: true,
+            is_served: true,
+        }],
+        responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+            Err(cadet_core::BackendError::Unavailable(
+                "database file /srv/secret/base.db changed during inspection, retry the command"
+                    .into(),
+            )
+            .into()),
+            Ok(empty_peer_snapshot()),
+        ])),
+    }));
+
+    let err = f.app.preview_remote_undo(&cmd).unwrap_err();
+    assert_eq!(
+        err,
+        RemoteUndoRefusal::Unavailable(
+            "project dependencies could not be verified for undo".into()
+        )
+    );
+    f.assert_no_path_leak(&err, &["/srv/secret", "base.db"]);
+    assert_eq!(f.vault_snapshot(), before);
+
+    let preview = f.app.preview_remote_undo(&cmd).unwrap();
+    assert_eq!(preview.keys, vec![created.key]);
+    assert_eq!(f.vault_snapshot(), before);
+}
+
+#[test]
+fn preview_remote_undo_refuses_real_peer_dependency_after_transient_unavailable() {
+    let f = Fixture::new();
+    let _seed = f.seed_history();
+    let cmd = TaskUid::generate();
+    let created = f.remote_create(&cmd, "Referenced task", "", None);
+    let before = f.vault_snapshot();
+
+    let mut dep_snap = empty_peer_snapshot();
+    dep_snap.tasks.push(peer_task(
+        TaskUid::generate(),
+        "BAS",
+        1,
+        vec![created.uid.as_str().to_string()],
+        None,
+    ));
+
+    let f = f.with_foreign_reader(Arc::new(SequenceForeignReader {
+        peers: vec![ForeignProjectInfo {
+            id: "base".into(),
+            prefix: Some("BAS".into()),
+            is_local: true,
+            is_served: true,
+        }],
+        responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+            Err(cadet_core::BackendError::Unavailable(
+                "database file /srv/secret/base.db changed during inspection, retry the command"
+                    .into(),
+            )
+            .into()),
+            Ok(dep_snap),
+        ])),
+    }));
+
+    let first = f.app.preview_remote_undo(&cmd).unwrap_err();
+    assert_eq!(
+        first,
+        RemoteUndoRefusal::Unavailable(
+            "project dependencies could not be verified for undo".into()
+        )
+    );
+    assert_eq!(f.vault_snapshot(), before);
+
+    let second = f.app.preview_remote_undo(&cmd).unwrap_err();
+    assert_eq!(
+        second,
+        RemoteUndoRefusal::Dependency(format!(
+            "cannot delete {}: BAS-1 (in base) depends on it; remove the prerequisite first",
+            created.key
+        ))
+    );
+    assert_eq!(f.vault_snapshot(), before);
+}
