@@ -24,14 +24,16 @@ use gpui_shortcutkit::core::define_actions;
 use gpui_shortcutkit::core_registry::{RegistryError, ShortcutRegistry};
 use gpui_shortcutkit::headless::{Command, CommandId, FuzzyFilter};
 use gpui_shortcutkit::persistence::{FileStore, ShortcutReloadResult, ShortcutSaveResult};
+use gpui_shortcutkit::shortcut::Platform;
 use gpui_shortcutkit::{
     ActiveContextGuard, CommandPalette, CommandPaletteAppearance, CommandPaletteSize,
-    CommandPaletteView, CommandProvider, CommandShortcutStyle, ContextLayout, GlobalBindingStatus,
-    GlobalFailureReason, GpuiCommand, GpuiCommandAction, GpuiShortcutRegistry, HintHUDOptions,
-    KeyBindingsLegendView, KeyBindingsPresentation, KeyBindingsStyle, LegendColumns, LegendOptions,
-    LegendSize, LegendStyle, RegistryEvent, ShortcutHintPresenter, ShortcutHost,
-    ShortcutPreferencesView, SystemGlobalActivator, WindowKeyboardOwnership, context::ContextSpec,
-    init_registry, is_text_input_focused, open_command_palette_sheet,
+    CommandPaletteView, CommandProvider, CommandShortcutStyle, ContextLayout, FocusGateConfig,
+    GlobalBindingStatus, GlobalFailureReason, GpuiCommand, GpuiCommandAction, GpuiShortcutRegistry,
+    HintHUDOptions, KeyBindingsLegendView, KeyBindingsPresentation, KeyBindingsStyle,
+    LegendColumns, LegendOptions, LegendSize, LegendStyle, RegistryEvent, ShortcutHintPresenter,
+    ShortcutHost, ShortcutPreferencesView, SystemGlobalActivator, WindowKeyboardOwnership,
+    context::ContextSpec, init_registry, is_standard_text_editing_shortcut, is_text_input_focused,
+    keystroke_to_shortcut, keystroke_to_step, open_command_palette_sheet,
 };
 
 use crate::prefs::{DesktopPrefs, ThemeMode};
@@ -950,8 +952,9 @@ fn block_delete_in_text_input(
         return true;
     };
     let reg = registry.read(cx);
+    // Gate only real text inputs (Input/Editor), not CadetControl focusable widgets.
     !reg.is_window_owned(w.window_handle().window_id())
-        && is_text_input_focused(w, reg.focus_gate_config())
+        && is_text_input_focused(w, &FocusGateConfig::default())
 }
 
 struct OpenPaletteSheet {
@@ -1013,7 +1016,15 @@ pub fn build_shortcut_registry(
     let store_path = cadet_home.join(SHORTCUTS_FILE);
     let (core, initial_notice) =
         build_core_registry(&store_path).expect("cadet shortcut registry definition must be valid");
-    let registry = cx.new(|_| GpuiShortcutRegistry::new(core));
+    let registry = cx.new(|_| {
+        let mut reg = GpuiShortcutRegistry::new(core);
+        let mut focus_gate = FocusGateConfig::default();
+        focus_gate
+            .text_input_contexts
+            .push(crate::views::a11y::CADET_CONTROL_CONTEXT.to_string());
+        reg.set_focus_gate_config(focus_gate);
+        reg
+    });
     init_registry(registry.clone(), cx);
 
     let persistence_notice = Rc::new(RefCell::new(initial_notice));
@@ -1291,6 +1302,41 @@ impl ShortcutRuntime {
             &ActionRef::new(CTX_GLOBAL, action.id()),
             cx,
         );
+    }
+
+    pub fn primary_shortcut_label(
+        &self,
+        context_id: &str,
+        action_id: &str,
+        cx: &App,
+    ) -> Option<String> {
+        self.registry
+            .read(cx)
+            .display_strings_for(&ActionRef::new(context_id, action_id), Platform::current())
+            .into_iter()
+            .next()
+    }
+
+    pub fn matches_text_editing_binding(
+        &self,
+        context_id: &str,
+        action_id: &str,
+        keystroke: &gpui::Keystroke,
+        cx: &App,
+    ) -> bool {
+        let Some(step) = keystroke_to_step(keystroke) else {
+            return false;
+        };
+        if !is_standard_text_editing_shortcut(&step) {
+            return false;
+        }
+        let Some(pressed) = keystroke_to_shortcut(keystroke) else {
+            return false;
+        };
+        self.registry
+            .read(cx)
+            .shortcuts_for(&ActionRef::new(context_id, action_id))
+            .contains(&pressed)
     }
 }
 
@@ -2766,5 +2812,130 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[gpui::test]
+    fn delete_shortcut_fires_on_cadet_control_while_text_inputs_stay_gated(
+        cx: &mut TestAppContext,
+    ) {
+        struct ControlAndInputHost {
+            registry: Entity<GpuiShortcutRegistry>,
+            host_focus: FocusHandle,
+            control_focus: FocusHandle,
+            input: Entity<InputState>,
+        }
+
+        impl Render for ControlAndInputHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let content = v_flex()
+                    .size_full()
+                    .track_focus(&self.host_focus)
+                    .child(
+                        div()
+                            .id("test-cadet-control")
+                            .key_context(crate::views::a11y::CADET_CONTROL_CONTEXT)
+                            .track_focus(&self.control_focus),
+                    )
+                    .child(Input::new(&self.input));
+                ShortcutHost::new(self.registry.clone(), content)
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = cx.update(|cx| build_shortcut_registry(dir.path(), false, cx));
+        let fired = Rc::new(RefCell::new(Vec::<WindowCommand>::new()));
+        let fired_cb = Rc::clone(&fired);
+        cx.update(|cx| {
+            runtime.set_command_handler(
+                move |cmd, _, _| {
+                    fired_cb.borrow_mut().push(cmd);
+                },
+                cx,
+            );
+        });
+
+        let mut host_slot = None;
+        let window = cx.add_window(|window, cx| {
+            let host = cx.new(|cx| ControlAndInputHost {
+                registry: runtime.registry.clone(),
+                host_focus: cx.focus_handle(),
+                control_focus: cx.focus_handle().tab_stop(true),
+                input: cx.new(|cx| InputState::new(window, cx)),
+            });
+            host_slot = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        let host = host_slot.unwrap();
+        let window_id = window.window_id();
+        let window_handle: AnyWindowHandle = window.into();
+        let mut vcx = VisualTestContext::from_window(window_handle, cx);
+
+        let app_guard =
+            vcx.update(|_, cx| runtime.activate_context(window_id, CTX_APP, cx).unwrap());
+        let list_guard =
+            vcx.update(|_, cx| runtime.activate_context(window_id, CTX_LIST, cx).unwrap());
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let control = host.read(cx).control_focus.clone();
+            control.focus(window, cx);
+        });
+        vcx.simulate_keystrokes("j");
+        vcx.run_until_parked();
+        assert!(
+            fired.borrow().is_empty(),
+            "plain single-key shortcuts must stay gated on CadetControl"
+        );
+
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::List(ListAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+
+        let detail_guard = vcx.update(|_, cx| {
+            list_guard.deactivate(cx);
+            runtime.activate_context(window_id, CTX_DETAIL, cx).unwrap()
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::Detail(DetailAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+
+        vcx.update(|window, cx| {
+            let input = host.read(cx).input.clone();
+            input.update(cx, |i, cx| i.focus(window, cx));
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            fired.borrow().is_empty(),
+            "shift-cmd-backspace must remain blocked in real text Input"
+        );
+
+        vcx.update(|_, cx| {
+            detail_guard.deactivate(cx);
+            app_guard.deactivate(cx);
+        });
     }
 }

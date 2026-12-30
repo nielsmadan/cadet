@@ -39,5 +39,6 @@ cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-server = { path = "../server" }
 gpui = { version = "0.3.0", features = ["test-support"] }
 rusqlite.workspace = true
+serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true

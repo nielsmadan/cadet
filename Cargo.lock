@@ -1024,6 +1024,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",

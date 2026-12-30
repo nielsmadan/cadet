@@ -2,6 +2,7 @@ use crate::service::ProjectSnapshot;
 use crate::state::AppModel;
 use crate::task_changes::task_number_label;
 use crate::theme::CadetPalette;
+use crate::views::a11y::accessible_toggle;
 use crate::views::conflict::{
     ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
     ordered_task_fields, render_comparison, task_field_content, task_field_label,
@@ -154,31 +155,49 @@ pub(crate) fn status_button(
     } else {
         "Sync problems"
     };
+    let a11y_label = if problems > 0 {
+        format!("Task sync, {}", problem_label(problems))
+    } else if count > 0 {
+        format!("Task sync, {}", waiting_label(count))
+    } else {
+        "Task sync".into()
+    };
     Some(
-        h_flex()
-            .id("titlebar-sync-status")
-            .debug_selector(|| "titlebar-sync-status".into())
-            .h(px(24.))
-            .px(px(6.))
-            .gap(px(4.))
-            .items_center()
-            .rounded(px(5.))
-            .cursor_pointer()
-            .text_size(px(11.))
-            .text_color(color)
-            .hover(|style| style.bg(palette.surface_hover))
-            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
+        accessible_toggle(
+            h_flex().id("titlebar-sync-status"),
+            a11y_label,
+            opened,
+            true,
+            palette,
+            move |window, cx| {
                 let _ = weak.update(cx, |view, cx| view.set_sync_page(!opened, window, cx));
-            })
-            .child(svg_icon(icon, 14., color))
-            .when(count > 0, |item| item.child(count.to_string()))
-            .into_any_element(),
+            },
+        )
+        .debug_selector(|| "titlebar-sync-status".into())
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(4.))
+        .items_center()
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .text_color(color)
+        .hover(|style| style.bg(palette.surface_hover))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(svg_icon(icon, 14., color))
+        .when(count > 0, |item| item.child(count.to_string()))
+        .into_any_element(),
     )
+}
+
+fn problem_label(count: usize) -> String {
+    if count == 1 {
+        "1 sync problem".into()
+    } else {
+        format!("{count} sync problems")
+    }
 }
 
 pub(crate) fn page(

@@ -8,6 +8,7 @@ use cadet_app::outbox::{ChangeId, OutboxProject, ProblemResolution};
 use gpui::{
     AppContext as _, Context, IntoElement as _, ParentElement as _, Styled as _, Window, div, px,
 };
+use gpui_component::WindowExt as _;
 use gpui_component::input::{Input, InputState};
 use std::{cell::RefCell, rc::Rc};
 
@@ -264,7 +265,10 @@ impl CadetWindow {
         cx: &mut Context<Self>,
     ) {
         self.sync_page_open = opened;
-        self.focus_handle.focus(window, cx);
+        if !window.has_active_dialog(cx) {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
+        }
         cx.notify();
     }
 
