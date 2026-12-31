@@ -566,7 +566,9 @@ fn task_sync_can_take_back_a_change_and_wake_a_paused_project(cx: &mut TestAppCo
         cadet_sources::outbox::sync_project(&queue, &change.project, future, &|_| {})
             .is_ok_and(|step| matches!(step, cadet_app::outbox::SyncStep::Blocked { .. }))
     });
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
+    desk.wait_control(&format!("take-back-{}", change.id.as_str()));
     desk.click(&format!("take-back-{}", change.id.as_str()));
     desk.wait("a withdrawal to leave the workspace", |view| {
         find(view, WORK, "withdraw this order").is_none()
@@ -579,6 +581,54 @@ fn task_sync_can_take_back_a_change_and_wake_a_paused_project(cx: &mut TestAppCo
         |view| find(view, WORK, "send this order").is_some_and(|task| task.key.number > 0),
     );
     assert_eq!(machines.work_files().len(), 2);
+}
+
+fn save_order_unseen_by_window(desk: &mut Desk, machines: &Machines) -> String {
+    machines.set_mode(Mode::WorkBusy);
+    let view = desk.view.clone();
+    desk.cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.request_create_task(WORK.into(), draft("late order"), cx);
+        })
+    });
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(change) = queue.waiting_changes().unwrap().first() {
+            return format!("take-back-{}", change.id.as_str());
+        }
+        assert!(Instant::now() < deadline, "the order was never saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn a_saved_change_offers_its_control_once_the_window_hears_of_it(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let take_back = save_order_unseen_by_window(&mut desk, &machines);
+    assert_eq!(desk.control_bounds("titlebar-sync-status"), None);
+    desk.wait_control("titlebar-sync-status");
+    desk.click("titlebar-sync-status");
+    desk.wait_control(&take_back);
+}
+
+#[gpui::test]
+#[should_panic(expected = "timed out waiting for the unheard change (`take-back-")]
+fn a_control_for_a_change_the_window_never_hears_of_times_out(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let elsewhere = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    ready(&mut desk);
+    let own = save_order_unseen_by_window(&mut desk, &machines);
+    let mut other = Desk::with_source(&elsewhere, cx);
+    ready(&mut other);
+    let unheard = save_order_unseen_by_window(&mut other, &elsewhere);
+    desk.wait_control("titlebar-sync-status");
+    desk.click("titlebar-sync-status");
+    desk.wait_control(&own);
+    desk.wait_control_for("the unheard change", &unheard, Duration::from_millis(500));
 }
 
 #[gpui::test]
@@ -727,7 +777,9 @@ fn when_the_server_knows_of_a_new_child_the_problem_offers_close_anyway(cx: &mut
         .problems()
         .unwrap()
         .remove(0);
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
+    desk.wait_control(&format!("sync-retry-{}", issue.id.as_str()));
     desk.click(&format!("sync-retry-{}", issue.id.as_str()));
     desk.wait("the forced close to reach the server", |_| {
         server
@@ -1462,6 +1514,7 @@ fn named_source_individual_identity_edits_restart_deliver_and_refuse_identity_ch
             .title,
         "Alice offline edit"
     );
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     let refused_id = Outbox::open(&srv.client_home)
         .unwrap()
@@ -1471,6 +1524,7 @@ fn named_source_individual_identity_edits_restart_deliver_and_refuse_identity_ch
         .find(|p| p.project == alice_target)
         .unwrap()
         .id;
+    desk.wait_control(&format!("sync-drop-{}", refused_id.as_str()));
     desk.click(&format!("sync-drop-{}", refused_id.as_str()));
     desk.click("sync-confirm-drop");
     desk.wait("refused problem dropped from sync page", |_| {
