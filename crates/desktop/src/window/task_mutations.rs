@@ -7,6 +7,7 @@ use crate::views::a11y::{accessible_label_node, is_cadet_control_context, live_a
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, open_owned_dialog};
 use crate::worker::CommandReply;
 use cadet_app::outbox::{ChangeId, OutboxProject, ProblemResolution};
+use cadet_core::Capability;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
@@ -171,12 +172,9 @@ impl CadetWindow {
     }
 
     pub(crate) fn refresh_project_now(&mut self, project_id: &str, cx: &mut Context<Self>) {
-        if let Some(target) = self
-            .model
-            .project_snapshot(project_id)
-            .and_then(|project| project.outbox_target())
-        {
-            self.task_sync.try_now(RetryTargets::Project(target));
+        if self.is_remote(project_id) {
+            self.task_sync
+                .try_now(RetryTargets::ClientProject(project_id.to_owned()));
         }
         self.request_refresh_project(project_id, cx);
     }
@@ -476,8 +474,7 @@ impl CadetWindow {
     pub(super) fn queue_enabled(&self, project_id: &str) -> bool {
         self.model
             .project_snapshot(project_id)
-            .and_then(|project| project.remote.as_ref())
-            .is_some_and(|remote| remote.queue.enabled())
+            .is_some_and(|project| project.outbox_target().is_some())
     }
 
     pub(super) fn send_task_change(
@@ -575,16 +572,28 @@ impl CadetWindow {
                 .model
                 .project_snapshot(&project_id)
                 .expect("known project");
-            match snapshot.outbox_target() {
+            if !snapshot
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.capabilities.supports(Capability::Outbox))
+            {
+                return self.rejected_change(
+                    &command,
+                    ServiceError::Message(format!(
+                        "project `{project_id}` does not support queued task changes"
+                    )),
+                    cx,
+                );
+            }
+            match snapshot
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.queue.target())
+                .cloned()
+            {
                 Some(target) => Some(target),
                 None => {
-                    return self.rejected_change(
-                        &command,
-                        ServiceError::Message(format!(
-                            "project `{project_id}` does not support queued task changes"
-                        )),
-                        cx,
-                    );
+                    return self.rejected_change(&command, ServiceError::TaskTargetChanged, cx);
                 }
             }
         } else {
@@ -663,10 +672,14 @@ impl CadetWindow {
                     .model
                     .projects()
                     .filter_map(|project| {
-                        let target = project.outbox_target()?;
-                        projects
-                            .contains(&target)
-                            .then(|| project.project.id.clone())
+                        let matched = match project.outbox_target() {
+                            Some(target) => projects.contains(&target),
+                            None => projects.iter().any(|target| {
+                                cadet_sources::outbox::client_project_id(target)
+                                    == project.project.id
+                            }),
+                        };
+                        matched.then(|| project.project.id.clone())
                     })
                     .collect();
                 for project_id in ids {

@@ -1,4 +1,6 @@
-use crate::adapter::{AccountBinding, AdapterRegistry, SourceBinding, resolve_account_binding};
+use crate::adapter::{
+    AccountBinding, AdapterRegistry, SourceBackend, SourceBinding, resolve_account_binding,
+};
 use crate::discover::recover_empty_capabilities_for_binding;
 use crate::{SourceError, open_remote_with_adapters, project_capabilities_with_adapters};
 use cadet_app::AppError;
@@ -6,7 +8,7 @@ use cadet_app::outbox::{
     ChangeId, Outbox, OutboxError, OutboxProject, ProjectedTask, SyncStep, TaskChange,
 };
 use cadet_core::{Backend, BackendError, Capability, ProjectConfig, Task, TaskUid};
-use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
+use cadet_registry::{BackendKind, CADET_SOURCE, Project, Registry, parse_project_config};
 use cadet_store_sqlite::{IndexError, SavedProjectStatus, SqliteIndex};
 use jiff::Timestamp;
 use std::path::Path;
@@ -22,12 +24,22 @@ pub struct QueuedProject {
 }
 
 pub fn target(project: &Project) -> Result<OutboxProject, OutboxError> {
+    target_for_identity(project, None)
+}
+
+pub fn target_for_identity(
+    project: &Project,
+    identity: Option<&str>,
+) -> Result<OutboxProject, OutboxError> {
     if let (BackendKind::Remote, Some(address)) = (project.backend, project.url.as_deref()) {
         match project.source.as_deref() {
-            Some(source) => OutboxProject::new(source, address, project.remote_id()),
-            None => OutboxProject::new(
+            Some(source) => {
+                OutboxProject::for_identity(source, address, identity, project.remote_id())
+            }
+            None => OutboxProject::for_identity(
                 &format!("{EXPLICIT_PROJECT_PREFIX}{}", project.id),
                 address,
+                identity,
                 project.remote_id(),
             ),
         }
@@ -46,6 +58,40 @@ pub fn client_project_id(project: &OutboxProject) -> String {
             || format!("{}/{}", project.source(), project.project()),
             str::to_owned,
         )
+}
+
+fn clear_active_targets(
+    home: &Path,
+    clear: impl FnOnce(&Outbox) -> Result<(), OutboxError>,
+) -> Result<(), OutboxError> {
+    let path = home.join("outbox/changes.sqlite3");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let queue = Outbox::open(home)?;
+    clear(&queue)
+}
+
+pub fn clear_source_active_targets(home: &Path, source: &str) -> Result<(), OutboxError> {
+    clear_active_targets(home, |queue| queue.clear_active_targets_for_source(source))
+}
+
+pub fn clear_source_project_active_target(
+    home: &Path,
+    source: &str,
+    remote_project: &str,
+) -> Result<(), OutboxError> {
+    clear_active_targets(home, |queue| {
+        queue.clear_active_target_for_project(source, remote_project)
+    })
+}
+
+pub fn clear_explicit_project_active_target(
+    home: &Path,
+    project_id: &str,
+) -> Result<(), OutboxError> {
+    let source = format!("{EXPLICIT_PROJECT_PREFIX}{project_id}");
+    clear_active_targets(home, |queue| queue.clear_active_targets_for_source(&source))
 }
 
 pub fn target_for_registry(
@@ -136,6 +182,87 @@ pub fn enqueue_with_adapters(
     outbox.enqueue(&target, change)
 }
 
+fn project_expected_location(home: &Path, project: &Project) -> String {
+    Registry::load_from(home.to_path_buf())
+        .ok()
+        .as_ref()
+        .map_or_else(|| project.location(), |reg| reg.project_location(project))
+}
+
+struct CachedProjectMeta {
+    config: Option<ProjectConfig>,
+    synced_ms: Option<i64>,
+}
+
+fn load_cached_project(
+    home: &Path,
+    project: &Project,
+    expected_location: &str,
+) -> Result<(Vec<Task>, CachedProjectMeta), OutboxError> {
+    let path = home.join("index.db");
+    if !path.try_exists()? {
+        return Ok((
+            Vec::new(),
+            CachedProjectMeta {
+                config: None,
+                synced_ms: None,
+            },
+        ));
+    }
+    let index = SqliteIndex::open(&path).map_err(cache_error)?;
+    index
+        .read_together(|| -> Result<_, AppError> {
+            if !index.is_bound_to(&project.id, expected_location)? {
+                return Ok((
+                    Vec::new(),
+                    CachedProjectMeta {
+                        config: None,
+                        synced_ms: None,
+                    },
+                ));
+            }
+            let config = index
+                .cached_project_config(&project.id)?
+                .map(|text| parse_project_config(&text, Path::new("cached project.toml")))
+                .transpose()
+                .map_err(|err| AppError::Refused(err.to_string()))?;
+            Ok((
+                index.list_cached_tasks(&project.id)?,
+                CachedProjectMeta {
+                    config,
+                    synced_ms: index.last_sync(&project.id)?,
+                },
+            ))
+        })
+        .map_err(cache_error)
+}
+
+fn load_cached_task(
+    home: &Path,
+    project: &Project,
+    expected_location: &str,
+    uid: &TaskUid,
+) -> Result<(Option<Task>, Option<ProjectConfig>), OutboxError> {
+    let path = home.join("index.db");
+    if !path.try_exists()? {
+        return Ok((None, None));
+    }
+    let index = SqliteIndex::open(&path).map_err(cache_error)?;
+    index
+        .read_together(|| -> Result<_, AppError> {
+            if !index.is_bound_to(&project.id, expected_location)? {
+                return Ok((None, None));
+            }
+            let config = index
+                .cached_project_config(&project.id)?
+                .map(|text| parse_project_config(&text, Path::new("cached project.toml")))
+                .transpose()
+                .map_err(|error| AppError::Refused(error.to_string()))?;
+            Ok((index.get_cached_task(&project.id, uid)?, config))
+        })
+        .map_err(cache_error)
+}
+
 pub fn read_project(outbox: &Outbox, project: &Project) -> Result<QueuedProject, OutboxError> {
     read_project_with_adapters(outbox, project, &AdapterRegistry::default())
 }
@@ -149,54 +276,13 @@ pub fn read_project_with_adapters(
     let expected_location = reg
         .as_ref()
         .map_or_else(|| project.location(), |reg| reg.project_location(project));
-    struct CachedMeta {
-        config: Option<ProjectConfig>,
-        synced_ms: Option<i64>,
-    }
-    let load_cached = || -> Result<(Vec<cadet_core::Task>, CachedMeta), OutboxError> {
-        let path = outbox.home().join("index.db");
-        if !path.try_exists()? {
-            return Ok((
-                Vec::new(),
-                CachedMeta {
-                    config: None,
-                    synced_ms: None,
-                },
-            ));
-        }
-        let index = SqliteIndex::open(&path).map_err(cache_error)?;
-        index
-            .read_together(|| -> Result<_, AppError> {
-                if !index.is_bound_to(&project.id, &expected_location)? {
-                    return Ok((
-                        Vec::new(),
-                        CachedMeta {
-                            config: None,
-                            synced_ms: None,
-                        },
-                    ));
-                }
-                let config = index
-                    .cached_project_config(&project.id)?
-                    .map(|text| parse_project_config(&text, Path::new("cached project.toml")))
-                    .transpose()
-                    .map_err(|err| AppError::Refused(err.to_string()))?;
-                Ok((
-                    index.list_cached_tasks(&project.id)?,
-                    CachedMeta {
-                        config,
-                        synced_ms: index.last_sync(&project.id)?,
-                    },
-                ))
-            })
-            .map_err(cache_error)
-    };
     let target = match &reg {
         Some(reg) if project.source.is_some() => {
             let caps = project_capabilities_with_adapters(reg, project, adapters)
                 .map_err(|err| OutboxError::Change(err.to_string()))?;
             if !caps.supports(Capability::Outbox) {
-                let (cached_tasks, meta) = load_cached()?;
+                let (cached_tasks, meta) =
+                    load_cached_project(outbox.home(), project, &expected_location)?;
                 let tasks = cached_tasks
                     .into_iter()
                     .map(ProjectedTask::cached)
@@ -211,7 +297,34 @@ pub fn read_project_with_adapters(
         }
         _ => target(project)?,
     };
-    let (tasks, meta) = outbox.project_tasks(&target, load_cached)?;
+    let (tasks, meta) = outbox.project_tasks(&target, || {
+        load_cached_project(outbox.home(), project, &expected_location)
+    })?;
+    Ok(QueuedProject {
+        config: meta.config,
+        tasks,
+        synced_ms: meta.synced_ms,
+    })
+}
+
+pub fn read_project_for_identity(
+    outbox: &Outbox,
+    project: &Project,
+    identity: Option<&str>,
+) -> Result<QueuedProject, OutboxError> {
+    let target = target_for_identity(project, identity)?;
+    read_project_for_target(outbox, project, &target)
+}
+
+pub fn read_project_for_target(
+    outbox: &Outbox,
+    project: &Project,
+    target: &OutboxProject,
+) -> Result<QueuedProject, OutboxError> {
+    let expected_location = project_expected_location(outbox.home(), project);
+    let (tasks, meta) = outbox.project_tasks(target, || {
+        load_cached_project(outbox.home(), project, &expected_location)
+    })?;
     Ok(QueuedProject {
         config: meta.config,
         tasks,
@@ -237,39 +350,44 @@ pub fn read_task_with_adapters(
     let expected_location = reg
         .as_ref()
         .map_or_else(|| project.location(), |reg| reg.project_location(project));
-    let load_cached = || -> Result<(Option<Task>, Option<ProjectConfig>), OutboxError> {
-        let path = outbox.home().join("index.db");
-        if !path.try_exists()? {
-            return Ok((None, None));
-        }
-        let index = SqliteIndex::open(&path).map_err(cache_error)?;
-        index
-            .read_together(|| -> Result<_, AppError> {
-                if !index.is_bound_to(&project.id, &expected_location)? {
-                    return Ok((None, None));
-                }
-                let config = index
-                    .cached_project_config(&project.id)?
-                    .map(|text| parse_project_config(&text, Path::new("cached project.toml")))
-                    .transpose()
-                    .map_err(|error| AppError::Refused(error.to_string()))?;
-                Ok((index.get_cached_task(&project.id, uid)?, config))
-            })
-            .map_err(cache_error)
-    };
     let target = match &reg {
         Some(reg) if project.source.is_some() => {
             let caps = project_capabilities_with_adapters(reg, project, adapters)
                 .map_err(|err| OutboxError::Change(err.to_string()))?;
             if !caps.supports(Capability::Outbox) {
-                let (task, config) = load_cached()?;
+                let (task, config) =
+                    load_cached_task(outbox.home(), project, &expected_location, uid)?;
                 return Ok((task.map(ProjectedTask::cached), config));
             }
             target_for_registry(reg, project, adapters)?
         }
         _ => target(project)?,
     };
-    outbox.project_task(&target, uid, load_cached)
+    outbox.project_task(&target, uid, || {
+        load_cached_task(outbox.home(), project, &expected_location, uid)
+    })
+}
+
+pub fn read_task_for_identity(
+    outbox: &Outbox,
+    project: &Project,
+    identity: Option<&str>,
+    uid: &TaskUid,
+) -> Result<(Option<ProjectedTask>, Option<ProjectConfig>), OutboxError> {
+    let target = target_for_identity(project, identity)?;
+    read_task_for_target(outbox, project, &target, uid)
+}
+
+pub fn read_task_for_target(
+    outbox: &Outbox,
+    project: &Project,
+    target: &OutboxProject,
+    uid: &TaskUid,
+) -> Result<(Option<ProjectedTask>, Option<ProjectConfig>), OutboxError> {
+    let expected_location = project_expected_location(outbox.home(), project);
+    outbox.project_task(target, uid, || {
+        load_cached_task(outbox.home(), project, &expected_location, uid)
+    })
 }
 
 pub struct ServerTasks {
@@ -413,7 +531,14 @@ pub fn sync_project_with_adapters(
             for warning in remote.warnings {
                 warn(&warning);
             }
-            verify_live_outbox_binding(&reg, &project, target, remote.binding.as_ref(), adapters)?;
+            verify_live_outbox_binding(
+                &reg,
+                &project,
+                target,
+                remote.binding.as_ref(),
+                remote.backend.as_ref(),
+                adapters,
+            )?;
             if !remote.capabilities.supports(Capability::Outbox)
                 || !remote.backend.capabilities().supports(Capability::Outbox)
             {
@@ -447,24 +572,63 @@ pub fn sync_project_with_adapters(
     )
 }
 
+fn cadet_identity_mismatch_error(
+    project: &Project,
+    queued: &OutboxProject,
+    live_actor: Option<&str>,
+) -> BackendError {
+    let legacy_matches = target(project)
+        .as_ref()
+        .is_ok_and(|legacy| legacy == queued);
+    let subject = match queued.source().strip_prefix(EXPLICIT_PROJECT_PREFIX) {
+        Some(id) => format!("remote project `{id}`"),
+        None => format!("source `{}`", queued.source()),
+    };
+    BackendError::Refused(match (live_actor, legacy_matches) {
+        (Some(actor_id), true) => format!(
+            "{subject} now authenticates as identity `{actor_id}`, which does not match the earlier shared login for this queued change"
+        ),
+        (Some(actor_id), false) => format!(
+            "{subject} now authenticates as identity `{actor_id}`, which does not match the identity for this queued change"
+        ),
+        (None, _) => format!(
+            "{subject} now authenticates with a shared or unidentified login, which does not match the identity for this queued change"
+        ),
+    })
+}
+
 fn verify_live_outbox_binding(
     reg: &Registry,
     project: &Project,
     queued: &OutboxProject,
     live_binding: Option<&SourceBinding>,
+    backend: &dyn SourceBackend,
     adapters: &AdapterRegistry,
 ) -> Result<(), BackendError> {
     let Some(source_name) = project.source.as_deref() else {
-        if target(project)
-            .as_ref()
-            .is_ok_and(|current| current == queued)
-        {
+        let matches = project.backend == BackendKind::Remote
+            && project.remote_id() == queued.project()
+            && project
+                .url
+                .as_deref()
+                .is_some_and(|url| queued.matches_address(url).unwrap_or(false));
+        if !matches {
+            return Err(BackendError::Refused(format!(
+                "remote project `{}` has changed its target",
+                project.id
+            )));
+        }
+        let live_actor = backend.server_identity()?;
+        let live_target = target_for_identity(project, live_actor.as_deref())
+            .map_err(|err| BackendError::Refused(err.to_string()))?;
+        if &live_target == queued {
             return Ok(());
         }
-        return Err(BackendError::Refused(format!(
-            "remote project `{}` has changed its target",
-            project.id
-        )));
+        return Err(cadet_identity_mismatch_error(
+            project,
+            queued,
+            live_actor.as_deref(),
+        ));
     };
     let config = reg.source(source_name).map_err(BackendError::Refused)?;
     let adapter = adapters
@@ -484,6 +648,33 @@ fn verify_live_outbox_binding(
         binding.account.as_id(),
     )
     .map_err(|err| BackendError::Refused(err.to_string()))?;
+    if binding.provider == CADET_SOURCE && verified == AccountBinding::LegacyEndpoint {
+        let live_actor = backend.server_identity()?;
+        let live_target = OutboxProject::for_binding(
+            &binding.source,
+            &binding.provider,
+            &binding.endpoint,
+            live_actor.as_deref(),
+            project.remote_id(),
+        )
+        .map_err(|err| BackendError::Refused(err.to_string()))?;
+        if &live_target == queued {
+            return Ok(());
+        }
+        if !queued
+            .matches_address(&binding.endpoint)
+            .map_err(|err| BackendError::Refused(err.to_string()))?
+        {
+            return Err(BackendError::Refused(format!(
+                "source `{source_name}` now connects to a different account or endpoint — queued changes were not replayed"
+            )));
+        }
+        return Err(cadet_identity_mismatch_error(
+            project,
+            queued,
+            live_actor.as_deref(),
+        ));
+    }
     let live_target = SourceBinding {
         source: binding.source.clone(),
         provider: binding.provider.clone(),
@@ -521,10 +712,14 @@ fn bound_project(
         let project = reg.find(id).cloned().ok_or_else(|| {
             BackendError::Refused(format!("remote project `{id}` is no longer configured"))
         })?;
-        if target(&project)
-            .as_ref()
-            .is_ok_and(|current| current == queued)
-        {
+        let matches = project.backend == BackendKind::Remote
+            && project.source.is_none()
+            && project.remote_id() == queued.project()
+            && project
+                .url
+                .as_deref()
+                .is_some_and(|url| queued.matches_address(url).unwrap_or(false));
+        if matches {
             return Ok(project);
         }
         return Err(BackendError::Refused(format!(
@@ -608,6 +803,19 @@ fn bound_project(
         if &expected_target != queued {
             return Err(BackendError::Refused(format!(
                 "source `{}` has changed its account, provider, or address",
+                queued.source()
+            )));
+        }
+    } else if config.kind == CADET_SOURCE && !descriptor.requires_explicit_account {
+        let url = project.url.as_deref().ok_or_else(|| {
+            BackendError::Refused(format!("source `{}` has no address", queued.source()))
+        })?;
+        if !queued
+            .matches_address(url)
+            .map_err(|err| BackendError::Refused(err.to_string()))?
+        {
+            return Err(BackendError::Refused(format!(
+                "source `{}` has changed its address",
                 queued.source()
             )));
         }

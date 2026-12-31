@@ -12632,7 +12632,7 @@ type = "list<string>"
         let target = cadet_sources::outbox::target(&proj).unwrap();
         cadet_app::outbox::Outbox::open(&reg.root)
             .unwrap()
-            .record_queued_write_support(&target, true)
+            .record_project_target(&target, true)
             .unwrap();
 
         let (view, _handle, mut vcx) = open_test_window(home, cx);
@@ -16475,8 +16475,8 @@ type = "list<string>"
                     db_stamp: None,
                     md_stamp: None,
                     remote: Some(crate::remote::RemoteState {
-                        queue: Default::default(),
-                        outbox_target: None,
+                        queue: crate::service::TaskQueue::test_ready(target.clone()),
+                        outbox_target: Some(target.clone()),
                         names: Default::default(),
                         problem: None,
                         synced_ms: Some(1000),

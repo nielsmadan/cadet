@@ -880,3 +880,105 @@ fn config_304_preserves_storage_and_updates_or_clears_server_version() {
     let requests = handle.join().unwrap();
     assert_eq!(requests.len(), 3);
 }
+
+#[test]
+fn remote_server_identity_and_etag_handle_new_and_old_servers() {
+    let server = LiveServer::start();
+    let _backend = setup_project(&server, "id-check", "");
+    let remote = RemoteServer::new(&server.base_url, TEST_TOKEN).unwrap();
+
+    let ident = remote.identity().unwrap().unwrap();
+    assert_eq!(ident.id, None);
+    assert_eq!(ident.kind, cadet_backend_remote::ActorKindDto::Shared);
+
+    let rejected = RemoteServer::new(&server.base_url, "wrong-token").unwrap();
+    assert!(matches!(
+        rejected.identity(),
+        Err(BackendError::TokenRejected)
+    ));
+
+    let (old_url, old_handle) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"not_found","message":"route not found"}"#,
+    );
+    assert_eq!(
+        RemoteServer::new(old_url, TEST_TOKEN)
+            .unwrap()
+            .identity()
+            .unwrap(),
+        None
+    );
+    old_handle.join().unwrap();
+
+    let (proxy_url, proxy_handle) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "text/html")],
+        "<html><body>404 Not Found</body></html>",
+    );
+    assert!(matches!(
+        RemoteServer::new(proxy_url, TEST_TOKEN).unwrap().identity(),
+        Err(BackendError::Io(_))
+    ));
+    proxy_handle.join().unwrap();
+
+    for invalid_body in [
+        r#"{"kind":"individual"}"#,
+        r#"{"id":"alice","kind":"shared"}"#,
+        r#"{"id":"Alice","kind":"individual"}"#,
+    ] {
+        let (bad_url, bad_handle) = spawn_one_shot_http(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            invalid_body,
+        );
+        assert!(
+            matches!(
+                RemoteServer::new(bad_url, TEST_TOKEN).unwrap().identity(),
+                Err(BackendError::Malformed { .. })
+            ),
+            "{invalid_body}"
+        );
+        bad_handle.join().unwrap();
+    }
+
+    let toml = project_toml("md", "MD", "");
+    let body = serde_json::json!({
+        "config_toml": toml,
+        "version": 1,
+        "checks_operations": true,
+    })
+    .to_string();
+    let (url, handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"1:0\"".into()),
+            ],
+            body,
+        },
+        ScriptedResponse {
+            status: "304 Not Modified".into(),
+            headers: vec![("ETag".into(), "\"1:0\"".into())],
+            body: String::new(),
+        },
+    ]);
+    let client = RemoteBackend::new(url, "md", TEST_TOKEN).unwrap();
+    let cfg = client.load_project().unwrap();
+    assert_eq!(cfg.prefix, "MD");
+    let cfg2 = client.load_project().unwrap();
+    assert_eq!(cfg2.prefix, "MD");
+    let requests = handle.join().unwrap();
+    assert!(
+        requests[0].contains("identity_bound=true"),
+        "{:?}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains("if-none-match: \"1:0\"")
+            || requests[1].contains("If-None-Match: \"1:0\""),
+        "{:?}",
+        requests[1]
+    );
+}

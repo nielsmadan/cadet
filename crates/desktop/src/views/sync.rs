@@ -23,7 +23,7 @@ use gpui::{
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn task_key_accessible_name(key: &TaskKey) -> String {
     if key.number == 0 {
@@ -118,32 +118,10 @@ pub(crate) fn task_waiting_accessible(
     )
 }
 
-pub(crate) fn project_waiting_summary(
+fn project_waiting_state(
     model: &AppModel,
     project: &ProjectSnapshot,
-) -> Option<String> {
-    let target = project.outbox_target()?;
-    let count = model
-        .sync_status
-        .waiting
-        .iter()
-        .filter(|row| row.project == target)
-        .count();
-    if count == 0 {
-        return None;
-    }
-    let caption = waiting_label(count);
-    Some(
-        blocked_reason(model, &target)
-            .map_or_else(|| caption.clone(), |reason| format!("{caption}. {reason}")),
-    )
-}
-
-pub(crate) fn project_waiting(
-    model: &AppModel,
-    project: &ProjectSnapshot,
-    palette: &CadetPalette,
-) -> Option<AnyElement> {
+) -> Option<(usize, String, bool)> {
     let target = project.outbox_target()?;
     let count = model
         .sync_status
@@ -156,11 +134,28 @@ pub(crate) fn project_waiting(
     }
     let reason = blocked_reason(model, &target);
     let caption = waiting_label(count);
-    let tooltip: SharedString = reason
+    let summary = reason
         .as_ref()
-        .map_or_else(|| caption.clone(), |reason| format!("{caption}. {reason}"))
-        .into();
-    let color = if reason.is_some() {
+        .map_or_else(|| caption.clone(), |reason| format!("{caption}. {reason}"));
+    Some((count, summary, reason.is_some()))
+}
+
+pub(crate) fn project_waiting_summary(
+    model: &AppModel,
+    project: &ProjectSnapshot,
+) -> Option<String> {
+    let (_, summary, _) = project_waiting_state(model, project)?;
+    Some(summary)
+}
+
+pub(crate) fn project_waiting(
+    model: &AppModel,
+    project: &ProjectSnapshot,
+    palette: &CadetPalette,
+) -> Option<AnyElement> {
+    let (count, summary, blocked) = project_waiting_state(model, project)?;
+    let tooltip: SharedString = summary.into();
+    let color = if blocked {
         palette.warning
     } else {
         palette.text_muted
@@ -278,6 +273,13 @@ pub(crate) fn page(
         .map(|row| &row.project)
         .chain(status.problems.iter().map(|row| &row.project))
         .collect();
+    let mut queues_by_project: BTreeMap<String, Vec<&OutboxProject>> = BTreeMap::new();
+    for &target in &projects {
+        queues_by_project
+            .entry(client_project_id(target))
+            .or_default()
+            .push(target);
+    }
     v_flex()
         .id("sync-page-root")
         .flex_1()
@@ -333,87 +335,158 @@ pub(crate) fn page(
                             .text_size(px(13.)),
                     )
                 })
-                .children(projects.into_iter().enumerate().map(|(proj_idx, target)| {
-                    let waiting = status.waiting.iter().filter(|row| &row.project == target);
-                    let count = waiting.clone().count();
-                    let problems = status.problems.iter().filter(|row| &row.project == target);
-                    let name = target_project(model, target)
-                        .map(ProjectSnapshot::display_name)
-                        .unwrap_or_else(|| client_project_id(target));
-                    let reason = blocked_reason(model, target);
-                    let retry = weak.clone();
-                    let retry_target = target.clone();
-                    let try_aria = format!("Try syncing {name} now");
-                    v_flex()
-                        .id(format!("sync-project-section-{proj_idx}"))
-                        .role(Role::Region)
-                        .aria_label(name.clone())
-                        .gap(px(8.))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(10.))
+                .children(
+                    projects
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(proj_idx, target)| {
+                            let waiting =
+                                status.waiting.iter().filter(|row| &row.project == target);
+                            let count = waiting.clone().count();
+                            let problems =
+                                status.problems.iter().filter(|row| &row.project == target);
+                            let cid = client_project_id(target);
+                            let sibling_queues = &queues_by_project[&cid];
+                            let queue_index = sibling_queues
+                                .iter()
+                                .position(|item| *item == target)
+                                .unwrap_or(0);
+                            let name = target_project(model, target)
+                                .map(ProjectSnapshot::display_name)
+                                .unwrap_or(cid);
+                            let ProjectQueueControls {
+                                section_aria,
+                                try_id,
+                                try_selector,
+                                try_aria,
+                            } = project_queue_controls(
+                                model,
+                                target,
+                                &name,
+                                queue_index,
+                                sibling_queues.len(),
+                            );
+                            let reason = blocked_reason(model, target);
+                            let retry = weak.clone();
+                            let retry_target = target.clone();
+                            v_flex()
+                                .id(format!("sync-project-section-{proj_idx}"))
+                                .role(Role::Region)
+                                .aria_label(section_aria.clone())
+                                .gap(px(8.))
                                 .child(
-                                    accessible_heading(
-                                        format!("sync-project-heading-{proj_idx}"),
-                                        2,
-                                        name.clone(),
-                                    )
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(13.)),
-                                )
-                                .when(count > 0, |row| {
-                                    row.child(
-                                        accessible_label_node(
-                                            format!("sync-project-waiting-{proj_idx}"),
-                                            waiting_label(count),
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .id(format!("sync-project-heading-{proj_idx}"))
+                                                .role(Role::Heading)
+                                                .aria_level(2)
+                                                .aria_label(section_aria.clone())
+                                                .flex_1()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(13.))
+                                                .child(name),
                                         )
-                                        .text_color(palette.text_muted)
+                                        .when(count > 0, |row| {
+                                            row.child(
+                                                accessible_label_node(
+                                                    format!("sync-project-waiting-{proj_idx}"),
+                                                    waiting_label(count),
+                                                )
+                                                .text_color(palette.text_muted)
+                                                .text_size(px(12.)),
+                                            )
+                                            .child(
+                                                action_button_with_selector(
+                                                    try_id,
+                                                    try_selector,
+                                                    "Try now",
+                                                    try_aria,
+                                                    true,
+                                                    palette,
+                                                    move |_, cx| {
+                                                        let _ = retry.update(cx, |view, cx| {
+                                                            view.try_sync_project(
+                                                                retry_target.clone(),
+                                                                cx,
+                                                            )
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                        }),
+                                )
+                                .when_some(reason, |section, reason| {
+                                    section.child(
+                                        live_status(
+                                            format!("sync-project-blocked-{proj_idx}"),
+                                            reason,
+                                        )
+                                        .text_color(palette.warning)
                                         .text_size(px(12.)),
                                     )
-                                    .child({
-                                        let cid = client_project_id(target);
-                                        action_button_with_selector(
-                                            format!("sync-try-{proj_idx}-{cid}"),
-                                            format!("sync-try-{cid}"),
-                                            "Try now",
-                                            try_aria,
-                                            true,
-                                            palette,
-                                            move |_, cx| {
-                                                let _ = retry.update(cx, |view, cx| {
-                                                    view.try_sync_project(retry_target.clone(), cx)
-                                                });
-                                            },
-                                        )
-                                    })
-                                }),
-                        )
-                        .when_some(reason, |section, reason| {
-                            section.child(
-                                live_status(format!("sync-project-blocked-{proj_idx}"), reason)
-                                    .text_color(palette.warning)
-                                    .text_size(px(12.)),
-                            )
-                        })
-                        .child(
-                            v_flex()
-                                .id(format!("sync-project-cards-{proj_idx}"))
-                                .role(Role::List)
-                                .aria_label(format!("{name} sync items"))
-                                .gap(px(8.))
-                                .children(problems.map(|problem| {
-                                    problem_card(model, problem, pane_size, palette, &weak)
-                                }))
-                                .children(
-                                    waiting
-                                        .map(|change| waiting_card(model, change, palette, &weak)),
-                                ),
-                        )
-                })),
+                                })
+                                .child(
+                                    v_flex()
+                                        .id(format!("sync-project-cards-{proj_idx}"))
+                                        .role(Role::List)
+                                        .aria_label(format!("{section_aria} sync items"))
+                                        .gap(px(8.))
+                                        .children(problems.map(|problem| {
+                                            problem_card(model, problem, pane_size, palette, &weak)
+                                        }))
+                                        .children(waiting.map(|change| {
+                                            waiting_card(model, change, palette, &weak)
+                                        })),
+                                )
+                        }),
+                ),
         )
         .into_any_element()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectQueueControls {
+    section_aria: String,
+    try_id: String,
+    try_selector: String,
+    try_aria: String,
+}
+
+fn project_queue_controls(
+    model: &AppModel,
+    target: &OutboxProject,
+    name: &str,
+    queue_index: usize,
+    queue_total: usize,
+) -> ProjectQueueControls {
+    let cid = client_project_id(target);
+    let try_id = format!(
+        "sync-try-{}/{}-{}",
+        target.source(),
+        target.project(),
+        target.endpoint()
+    );
+    let try_selector = if target_project(model, target).is_some() {
+        format!("sync-try-{cid}")
+    } else {
+        try_id.clone()
+    };
+    let section_aria = if queue_total > 1 {
+        format!("{name} (queue {} of {queue_total})", queue_index + 1)
+    } else {
+        name.to_owned()
+    };
+    let try_aria = format!("Try syncing {section_aria} now");
+    ProjectQueueControls {
+        section_aria,
+        try_id,
+        try_selector,
+        try_aria,
+    }
 }
 
 fn target_project<'a>(model: &'a AppModel, project: &OutboxProject) -> Option<&'a ProjectSnapshot> {
@@ -925,7 +998,6 @@ mod tests {
     use cadet_app::outbox::{EditOptions, Outbox};
     use cadet_core::{Priority, TaskUid};
     use jiff::Timestamp;
-    use std::collections::BTreeMap;
 
     fn sample_task(title: &str, body: &str) -> Task {
         Task {
@@ -1008,5 +1080,258 @@ mod tests {
             version_copy_text(&create_fields, ComparisonSide::Mine).as_deref(),
             Some("Title: Base title\n\nDescription:\nMine line 1\n  Mine line 2")
         );
+    }
+
+    #[test]
+    fn project_waiting_badge_and_summary_isolate_identities_on_same_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = cadet_registry::Project {
+            id: "team/work".into(),
+            backend: cadet_registry::BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("team".into()),
+            dirs: Vec::new(),
+        };
+        let alice = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+        let bob = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+        let legacy = cadet_sources::outbox::target(&project).unwrap();
+
+        let queue = Outbox::open(dir.path()).unwrap();
+        queue
+            .enqueue(&bob, TaskChange::create(sample_task("Bob 1", "")))
+            .unwrap();
+        queue
+            .enqueue(&bob, TaskChange::create(sample_task("Bob 2", "")))
+            .unwrap();
+        queue
+            .enqueue(&legacy, TaskChange::create(sample_task("Legacy 1", "")))
+            .unwrap();
+
+        let snap_for = |queue_state: crate::service::TaskQueue| ProjectSnapshot {
+            project: project.clone(),
+            config: None,
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(crate::remote::RemoteState {
+                outbox_target: queue_state.target().cloned(),
+                queue: queue_state,
+                names: cadet_sources::ProjectNames::default(),
+                synced_ms: Some(100),
+                listed: true,
+                storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
+                problem: None,
+            }),
+        };
+
+        let mut model = AppModel::new(dir.path().to_path_buf(), crate::prefs::ThemeMode::Dark);
+        model.sync_status.waiting = std::sync::Arc::from(queue.waiting_changes().unwrap());
+        model
+            .sync_status
+            .blocked
+            .insert(bob.clone(), "bob blocked".into());
+        model
+            .sync_status
+            .blocked
+            .insert(legacy.clone(), "legacy blocked".into());
+        let palette = CadetPalette::dark();
+
+        let alice_snap = snap_for(crate::service::TaskQueue::test_ready(alice.clone()));
+        assert_eq!(project_waiting_state(&model, &alice_snap), None);
+        assert_eq!(project_waiting_summary(&model, &alice_snap), None);
+        assert!(project_waiting(&model, &alice_snap, &palette).is_none());
+
+        let unknown_snap = snap_for(crate::service::TaskQueue::Unknown);
+        assert_eq!(project_waiting_state(&model, &unknown_snap), None);
+        assert_eq!(project_waiting_summary(&model, &unknown_snap), None);
+        assert!(project_waiting(&model, &unknown_snap, &palette).is_none());
+
+        queue
+            .enqueue(&alice, TaskChange::create(sample_task("Alice 1", "")))
+            .unwrap();
+        model.sync_status.waiting = std::sync::Arc::from(queue.waiting_changes().unwrap());
+
+        assert_eq!(
+            project_waiting_state(&model, &alice_snap),
+            Some((1, "1 change waiting".into(), false))
+        );
+        assert_eq!(
+            project_waiting_summary(&model, &alice_snap).as_deref(),
+            Some("1 change waiting")
+        );
+        assert!(project_waiting(&model, &alice_snap, &palette).is_some());
+
+        model
+            .sync_status
+            .blocked
+            .insert(alice.clone(), "alice paused".into());
+        assert_eq!(
+            project_waiting_state(&model, &alice_snap),
+            Some((1, "1 change waiting. alice paused".into(), true))
+        );
+        assert_eq!(
+            project_waiting_summary(&model, &alice_snap).as_deref(),
+            Some("1 change waiting. alice paused")
+        );
+        assert!(project_waiting(&model, &alice_snap, &palette).is_some());
+
+        let bob_snap = snap_for(crate::service::TaskQueue::test_ready(bob));
+        assert_eq!(
+            project_waiting_state(&model, &bob_snap),
+            Some((2, "2 changes waiting. bob blocked".into(), true))
+        );
+        assert_eq!(
+            project_waiting_summary(&model, &bob_snap).as_deref(),
+            Some("2 changes waiting. bob blocked")
+        );
+        assert!(project_waiting(&model, &bob_snap, &palette).is_some());
+    }
+
+    #[test]
+    fn project_queue_controls_disambiguate_same_project_identities_without_leaking_identity_or_digest()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let project = cadet_registry::Project {
+            id: "studio/work".into(),
+            backend: cadet_registry::BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("studio".into()),
+            dirs: Vec::new(),
+        };
+        let alice = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+        let bob = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+        let legacy = cadet_sources::outbox::target(&project).unwrap();
+
+        let mut model = AppModel::new(dir.path().to_path_buf(), crate::prefs::ThemeMode::Dark);
+        model.snapshot.projects.push(ProjectSnapshot {
+            project,
+            config: None,
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(crate::remote::RemoteState {
+                queue: crate::service::TaskQueue::test_ready(alice.clone()),
+                outbox_target: Some(alice.clone()),
+                names: cadet_sources::ProjectNames::default(),
+                synced_ms: Some(100),
+                listed: true,
+                storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
+                problem: None,
+            }),
+        });
+
+        let single = project_queue_controls(&model, &alice, "Work", 0, 1);
+        assert_eq!(
+            single.try_id,
+            format!("sync-try-studio/work-{}", alice.endpoint())
+        );
+        assert_eq!(single.try_selector, "sync-try-studio/work");
+        assert_eq!(single.section_aria, "Work");
+        assert_eq!(single.try_aria, "Try syncing Work now");
+
+        let active_pair = project_queue_controls(&model, &alice, "studio/work", 0, 2);
+        let inactive_pair = project_queue_controls(&model, &bob, "studio/work", 1, 2);
+        assert_eq!(active_pair.try_id, single.try_id);
+        assert_ne!(active_pair.try_id, inactive_pair.try_id);
+        assert_eq!(active_pair.try_selector, "sync-try-studio/work");
+        assert_eq!(
+            inactive_pair.try_selector,
+            format!("sync-try-studio/work-{}", bob.endpoint())
+        );
+        assert_ne!(active_pair.try_selector, inactive_pair.try_selector);
+        assert_eq!(active_pair.section_aria, "studio/work (queue 1 of 2)");
+        assert_eq!(inactive_pair.section_aria, "studio/work (queue 2 of 2)");
+        assert_eq!(
+            active_pair.try_aria,
+            "Try syncing studio/work (queue 1 of 2) now"
+        );
+        assert_eq!(
+            inactive_pair.try_aria,
+            "Try syncing studio/work (queue 2 of 2) now"
+        );
+
+        for label in [
+            &active_pair.section_aria,
+            &active_pair.try_aria,
+            &inactive_pair.section_aria,
+            &inactive_pair.try_aria,
+        ] {
+            assert!(!label.contains("alice"), "leaked raw identity: {label}");
+            assert!(!label.contains("bob"), "leaked raw identity: {label}");
+            assert!(!label.contains("v1:"), "leaked binding prefix: {label}");
+            assert!(
+                !label.contains(alice.endpoint()),
+                "leaked endpoint digest: {label}"
+            );
+            assert!(
+                !label.contains(bob.endpoint()),
+                "leaked endpoint digest: {label}"
+            );
+        }
+
+        let bob_inactive = project_queue_controls(&model, &bob, "studio/work", 0, 2);
+        let legacy_inactive = project_queue_controls(&model, &legacy, "studio/work", 1, 2);
+        assert_ne!(bob_inactive.try_id, legacy_inactive.try_id);
+        assert_ne!(bob_inactive.try_selector, legacy_inactive.try_selector);
+        assert_ne!(bob_inactive.try_selector, "sync-try-studio/work");
+        assert_ne!(legacy_inactive.try_selector, "sync-try-studio/work");
+        assert_ne!(bob_inactive.try_aria, legacy_inactive.try_aria);
+
+        let explicit_work_project = cadet_registry::Project {
+            id: "orders".into(),
+            backend: cadet_registry::BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        };
+        let explicit_base_project = cadet_registry::Project {
+            remote_project: Some("base".into()),
+            ..explicit_work_project.clone()
+        };
+        let explicit_work =
+            cadet_sources::outbox::target_for_identity(&explicit_work_project, Some("alice"))
+                .unwrap();
+        let explicit_base =
+            cadet_sources::outbox::target_for_identity(&explicit_base_project, Some("alice"))
+                .unwrap();
+        let explicit_first = project_queue_controls(&model, &explicit_work, "orders", 0, 2);
+        let explicit_second = project_queue_controls(&model, &explicit_base, "orders", 1, 2);
+        assert_ne!(explicit_first.try_id, explicit_second.try_id);
+        assert_ne!(explicit_first.try_selector, explicit_second.try_selector);
+        assert_ne!(explicit_first.try_aria, explicit_second.try_aria);
     }
 }

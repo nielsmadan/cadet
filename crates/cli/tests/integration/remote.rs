@@ -3567,3 +3567,137 @@ fn refresh_renumber_lost_reply_and_earlier_landed_write_never_say_nothing_was_ch
         .stderr(predicate::str::contains("nothing was changed").not());
     drop(srv_b);
 }
+
+#[test]
+fn cli_remote_project_and_source_mutations_clear_active_outbox_targets() {
+    use cadet_app::outbox::Outbox;
+    use cadet_registry::Registry;
+    use cadet_sources::outbox;
+
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "orders",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--remote-project",
+            "work",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let reg = Registry::load_from(home.path().to_path_buf()).unwrap();
+    let orders = reg.find("orders").unwrap().clone();
+    let orders_base = outbox::target(&orders).unwrap();
+    let orders_alice = outbox::target_for_identity(&orders, Some("alice")).unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+
+    queue.record_project_target(&orders_alice, true).unwrap();
+    assert_eq!(
+        queue.project_target_state(&orders_base).unwrap(),
+        Some((orders_alice.clone(), true))
+    );
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "orders",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--remote-project",
+            "work",
+            "--token",
+            TEST_TOKEN,
+            "--force",
+        ])
+        .assert()
+        .success();
+    assert_eq!(queue.project_target_state(&orders_base).unwrap(), None);
+
+    queue.record_project_target(&orders_alice, true).unwrap();
+    let local_db = local_dir.path().join("orders.db");
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "orders",
+            "--backend",
+            "local-db",
+            "--path",
+            local_db.to_str().unwrap(),
+            "--force",
+        ])
+        .assert()
+        .success();
+    assert_eq!(queue.project_target_state(&orders_base).unwrap(), None);
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "orders2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--remote-project",
+            "work",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    let reg = Registry::load_from(home.path().to_path_buf()).unwrap();
+    let orders2 = reg.find("orders2").unwrap().clone();
+    let orders2_base = outbox::target(&orders2).unwrap();
+    let orders2_alice = outbox::target_for_identity(&orders2, Some("alice")).unwrap();
+    queue.record_project_target(&orders2_alice, true).unwrap();
+    cadet(home.path())
+        .args(["project", "rm", "orders2"])
+        .assert()
+        .success();
+    assert_eq!(queue.project_target_state(&orders2_base).unwrap(), None);
+
+    cadet(home.path())
+        .args([
+            "source",
+            "add",
+            "team",
+            "--url",
+            &server.base_url,
+            "--token-stdin",
+        ])
+        .write_stdin(format!("{TEST_TOKEN}\n"))
+        .assert()
+        .success();
+    let reg = Registry::load_from(home.path().to_path_buf()).unwrap();
+    let team_work = reg.source_project("team", "work").unwrap();
+    let team_base = outbox::target(&team_work).unwrap();
+    let team_alice = outbox::target_for_identity(&team_work, Some("alice")).unwrap();
+
+    queue.record_project_target(&team_alice, true).unwrap();
+    cadet(home.path())
+        .args(["source", "token", "team", "--token-stdin"])
+        .write_stdin(format!("{TEST_TOKEN}\n"))
+        .assert()
+        .success();
+    assert_eq!(queue.project_target_state(&team_base).unwrap(), None);
+
+    queue.record_project_target(&team_alice, true).unwrap();
+    cadet(home.path())
+        .args(["source", "rm", "team"])
+        .assert()
+        .success();
+    assert_eq!(queue.project_target_state(&team_base).unwrap(), None);
+}

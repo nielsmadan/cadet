@@ -134,6 +134,222 @@ fn queued_write_support_survives_reopening_a_version_one_outbox() {
 }
 
 #[test]
+fn active_targets_seed_from_legacy_capabilities_track_identity_switches_and_clear_by_source() {
+    let home = tempfile::tempdir().unwrap();
+    let base = OutboxProject::new("source", "https://example.test", "work").unwrap();
+    let alice =
+        OutboxProject::for_identity("source", "https://example.test", Some("alice"), "work")
+            .unwrap();
+    let bob =
+        OutboxProject::for_identity("source", "https://example.test", Some("bob"), "work").unwrap();
+    let other_source =
+        OutboxProject::for_identity("other", "https://example.test", Some("alice"), "work")
+            .unwrap();
+    let external = OutboxProject::for_binding(
+        "ext",
+        "fixture",
+        "https://example.test",
+        Some("acct"),
+        "work",
+    )
+    .unwrap();
+
+    let queue = Outbox::open(home.path()).unwrap();
+    queue.record_queued_write_support(&base, true).unwrap();
+    queue.record_queued_write_support(&alice, true).unwrap();
+    queue.record_queued_write_support(&external, true).unwrap();
+    queue.db.execute("DROP TABLE active_targets", []).unwrap();
+    drop(queue);
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(
+        queue.project_target_state(&base).unwrap(),
+        Some((base.clone(), true))
+    );
+    assert_eq!(queue.project_target_state(&external).unwrap(), None);
+    assert_eq!(queue.queued_writes_supported(&alice).unwrap(), Some(true));
+    assert_eq!(
+        queue.queued_writes_supported(&external).unwrap(),
+        Some(true)
+    );
+    queue.record_project_target(&external, true).unwrap();
+    assert_eq!(
+        queue.project_target_state(&external).unwrap(),
+        Some((external, true))
+    );
+
+    queue.record_project_target(&alice, true).unwrap();
+    queue.record_project_target(&other_source, true).unwrap();
+    assert_eq!(
+        queue.project_target_state(&base).unwrap(),
+        Some((alice.clone(), true))
+    );
+    drop(queue);
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(
+        queue.project_target_state(&base).unwrap(),
+        Some((alice.clone(), true))
+    );
+    queue.record_project_target(&bob, false).unwrap();
+    assert_eq!(
+        queue.project_target_state(&base).unwrap(),
+        Some((bob, false))
+    );
+    assert_eq!(queue.queued_writes_supported(&alice).unwrap(), Some(true));
+
+    queue.clear_active_targets_for_source("source").unwrap();
+    assert_eq!(queue.project_target_state(&base).unwrap(), None);
+    let other_base = OutboxProject::new("other", "https://example.test", "work").unwrap();
+    assert_eq!(
+        queue.project_target_state(&other_base).unwrap(),
+        Some((other_source, true))
+    );
+}
+
+#[test]
+fn enqueue_for_active_target_commits_only_when_active_target_matches_and_is_supported() {
+    let home = tempfile::tempdir().unwrap();
+    let base = OutboxProject::new("source", "https://example.test", "work").unwrap();
+    let other_base = OutboxProject::new("source", "https://example.test", "other").unwrap();
+    let alice =
+        OutboxProject::for_identity("source", "https://example.test", Some("alice"), "work")
+            .unwrap();
+    let alice_other =
+        OutboxProject::for_identity("source", "https://example.test", Some("alice"), "other")
+            .unwrap();
+    let bob =
+        OutboxProject::for_identity("source", "https://example.test", Some("bob"), "work").unwrap();
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(
+        queue
+            .enqueue_for_active_target(&base, &alice, change())
+            .unwrap(),
+        None
+    );
+    assert!(queue.waiting_changes().unwrap().is_empty());
+
+    queue.record_project_target(&bob, true).unwrap();
+    assert_eq!(
+        queue
+            .enqueue_for_active_target(&base, &alice, change())
+            .unwrap(),
+        None
+    );
+    assert!(queue.waiting_changes().unwrap().is_empty());
+
+    queue.record_project_target(&alice, false).unwrap();
+    assert_eq!(
+        queue
+            .enqueue_for_active_target(&base, &alice, change())
+            .unwrap(),
+        None
+    );
+    assert!(queue.waiting_changes().unwrap().is_empty());
+
+    queue.record_project_target(&alice, true).unwrap();
+    queue.record_project_target(&alice_other, true).unwrap();
+    let saved = queue
+        .enqueue_for_active_target(&base, &alice, change())
+        .unwrap()
+        .expect("matching supported target should enqueue");
+    let waiting = queue.waiting_changes().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, saved);
+    assert_eq!(waiting[0].project, alice);
+
+    queue
+        .clear_active_target_for_project("source", "work")
+        .unwrap();
+    assert_eq!(queue.project_target_state(&base).unwrap(), None);
+    assert_eq!(
+        queue.project_target_state(&other_base).unwrap(),
+        Some((alice_other, true))
+    );
+    assert_eq!(
+        queue
+            .enqueue_for_active_target(&base, &alice, change())
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn active_target_state_rejects_malformed_and_mismatched_endpoints() {
+    let home = tempfile::tempdir().unwrap();
+    let base = OutboxProject::new("source", "https://example.test", "work").unwrap();
+    let external = OutboxProject::for_binding(
+        "ext",
+        "fixture",
+        "https://example.test",
+        Some("acct"),
+        "work",
+    )
+    .unwrap();
+    let addr = base.address_endpoint().to_string();
+    let cases = [
+        ("pre_v1_empty_suffix", &base, format!("{addr}:")),
+        ("unprefixed_suffix", &base, format!("{addr}:deadbeef")),
+        ("v1_empty_suffix", &base, format!("v1:{addr}:")),
+        ("v1_missing_suffix", &base, format!("v1:{addr}")),
+        ("v1_extra_colon", &base, format!("v1:{addr}:a:b")),
+        ("v1_wrong_address", &base, "v1:0000:deadbeef".to_string()),
+        (
+            "external_double_prefixed",
+            &external,
+            format!("v1:{}:bogus", external.endpoint()),
+        ),
+    ];
+
+    let queue = Outbox::open(home.path()).unwrap();
+    for (name, target_base, bad_endpoint) in cases {
+        queue
+            .db
+            .execute(
+                "INSERT INTO active_targets (source, address_endpoint, project, endpoint)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (source, address_endpoint, project) DO UPDATE SET endpoint = excluded.endpoint",
+                params![
+                    target_base.source(),
+                    target_base.address_endpoint(),
+                    target_base.project(),
+                    bad_endpoint,
+                ],
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                queue.project_target_state(target_base),
+                Err(OutboxError::Change(_))
+            ),
+            "{name} should fail validation"
+        );
+    }
+}
+
+#[test]
+fn opening_legacy_v1_outbox_missing_both_capability_and_target_tables_migrates_atomically() {
+    let home = tempfile::tempdir().unwrap();
+    let base = OutboxProject::new("source", "https://example.test", "work").unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+    queue.db.execute("DROP TABLE active_targets", []).unwrap();
+    queue
+        .db
+        .execute("DROP TABLE project_capabilities", [])
+        .unwrap();
+    drop(queue);
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(queue.project_target_state(&base).unwrap(), None);
+    queue.record_project_target(&base, true).unwrap();
+    assert_eq!(
+        queue.project_target_state(&base).unwrap(),
+        Some((base, true))
+    );
+}
+
+#[test]
 fn outbox_transaction_child() {
     let Some(home) = std::env::var_os("CADET_OUTBOX_TRANSACTION_HOME") else {
         return;

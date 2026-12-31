@@ -181,6 +181,10 @@ impl SourceBackend for CadetSourceBackend {
         self.backend.server_version()
     }
 
+    fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        Ok(self.backend.server().identity()?.and_then(|resp| resp.id))
+    }
+
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
         self.backend.load_project_toml()
     }

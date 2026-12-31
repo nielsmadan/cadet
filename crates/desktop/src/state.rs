@@ -1343,21 +1343,15 @@ fn merge_cached(
     } else {
         cached.storage.or(shown.storage)
     };
-    let remote = |synced_ms| {
-        let outbox_target = if !cached.capabilities.supports(Capability::Outbox)
-            || matches!(
-                cached.queue,
-                crate::service::TaskQueue::Unsupported | crate::service::TaskQueue::Unavailable(_)
-            ) {
-            None
+    let remote = |synced_ms, queue: crate::service::TaskQueue| {
+        let queue = if !cached.capabilities.supports(Capability::Outbox) {
+            crate::service::TaskQueue::Unsupported
         } else {
-            cached
-                .outbox_target
-                .clone()
-                .or_else(|| shown.outbox_target.clone())
+            queue
         };
+        let outbox_target = queue.target().cloned();
         Some(crate::remote::RemoteState {
-            queue: cached.queue.clone(),
+            queue,
             outbox_target,
             names: cached.names.clone(),
             synced_ms,
@@ -1376,12 +1370,12 @@ fn merge_cached(
     {
         return ProjectSnapshot {
             project: incoming.project.clone(),
-            remote: remote(shown.synced_ms),
+            remote: remote(shown.synced_ms, shown.queue.clone()),
             ..prev.clone()
         };
     }
     ProjectSnapshot {
-        remote: remote(cached.synced_ms),
+        remote: remote(cached.synced_ms, cached.queue.clone()),
         ..incoming
     }
 }
@@ -2228,5 +2222,232 @@ mod tests {
             after_accept_remote.capabilities,
             SourceCapabilities::read_only()
         );
+    }
+
+    #[test]
+    fn merge_cached_preserves_newer_snapshot_queue_and_adopts_changed_queue_at_same_sync_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cadet_registry::Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let project = Project {
+            id: "team/work".into(),
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("team".into()),
+            dirs: vec![],
+        };
+        let alice = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+        let bob = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+        let names = cadet_sources::ProjectNames::new(&reg, &project.id);
+
+        let snap = |title: &str, synced_ms: Option<i64>, queue: crate::service::TaskQueue| {
+            let outbox_target = queue.target().cloned();
+            ProjectSnapshot {
+                project: project.clone(),
+                config: Some(cfg("")),
+                tasks: vec![row("team/work", "u1", 1, title, "todo")],
+                warnings: vec![],
+                error: None,
+                lock_busy: false,
+                pending_adoption: 0,
+                earliest_pending_since_ms: None,
+                can_undo: false,
+                reconciled_clean: true,
+                known_paths: Default::default(),
+                db_stamp: None,
+                md_stamp: None,
+                remote: Some(crate::remote::RemoteState {
+                    queue,
+                    outbox_target,
+                    names: names.clone(),
+                    synced_ms,
+                    listed: true,
+                    storage: None,
+                    access: ProjectAccess::Listed,
+                    capabilities: SourceCapabilities::full(),
+                    binding: None,
+                    problem: None,
+                }),
+            }
+        };
+
+        let newer_bob = snap(
+            "Bob task",
+            Some(200),
+            crate::service::TaskQueue::test_ready(bob.clone()),
+        );
+        let stale_alice = snap(
+            "Alice task",
+            Some(100),
+            crate::service::TaskQueue::test_ready(alice.clone()),
+        );
+        let merged = merge_cached(&newer_bob, stale_alice, false);
+        assert_eq!(merged.tasks[0].summary.title, "Bob task");
+        assert_eq!(
+            merged.remote.as_ref().and_then(|r| r.queue.target()),
+            Some(&bob)
+        );
+        assert_eq!(merged.outbox_target().as_ref(), Some(&bob));
+
+        let stale_unknown = snap("Alice task", Some(100), crate::service::TaskQueue::Unknown);
+        let merged_unknown = merge_cached(&newer_bob, stale_unknown, false);
+        assert_eq!(merged_unknown.tasks[0].summary.title, "Bob task");
+        assert_eq!(
+            merged_unknown
+                .remote
+                .as_ref()
+                .and_then(|r| r.queue.target()),
+            Some(&bob)
+        );
+        assert_eq!(merged_unknown.outbox_target().as_ref(), Some(&bob));
+
+        let prev_alice = snap(
+            "Alice task",
+            Some(200),
+            crate::service::TaskQueue::test_ready(alice),
+        );
+        let cleared_same_ts = snap("Alice task", Some(200), crate::service::TaskQueue::Unknown);
+        let merged_cleared = merge_cached(&prev_alice, cleared_same_ts, false);
+        assert_eq!(merged_cleared.outbox_target(), None);
+        assert_eq!(
+            merged_cleared.remote.unwrap().queue,
+            crate::service::TaskQueue::Unknown
+        );
+    }
+
+    #[test]
+    fn merge_cached_disables_ready_queue_when_older_incoming_drops_outbox_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cadet_registry::Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let project = Project {
+            id: "team/work".into(),
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("team".into()),
+            dirs: vec![],
+        };
+        let alice = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+        let bob = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+        let names = cadet_sources::ProjectNames::new(&reg, &project.id);
+        let binding = Some("v1:account:cadet:http://127.0.0.1:18080".to_string());
+        let direct_only = SourceCapabilities {
+            outbox: false,
+            ..SourceCapabilities::full()
+        };
+
+        let make_snap = |title: &str,
+                         synced_ms: Option<i64>,
+                         queue: crate::service::TaskQueue,
+                         capabilities: SourceCapabilities| {
+            let outbox_target = capabilities
+                .supports(Capability::Outbox)
+                .then(|| queue.target().cloned())
+                .flatten();
+            ProjectSnapshot {
+                project: project.clone(),
+                config: Some(cfg("")),
+                tasks: vec![row("team/work", "u1", 1, title, "todo")],
+                warnings: vec![],
+                error: None,
+                lock_busy: false,
+                pending_adoption: 0,
+                earliest_pending_since_ms: None,
+                can_undo: false,
+                reconciled_clean: true,
+                known_paths: Default::default(),
+                db_stamp: None,
+                md_stamp: None,
+                remote: Some(crate::remote::RemoteState {
+                    queue,
+                    outbox_target,
+                    names: names.clone(),
+                    synced_ms,
+                    listed: true,
+                    storage: None,
+                    access: ProjectAccess::Listed,
+                    capabilities,
+                    binding: binding.clone(),
+                    problem: None,
+                }),
+            }
+        };
+
+        let newer_bob = make_snap(
+            "Bob newer task",
+            Some(200),
+            crate::service::TaskQueue::test_ready(bob.clone()),
+            SourceCapabilities::full(),
+        );
+        let older_no_outbox = make_snap(
+            "Older cached task",
+            Some(100),
+            crate::service::TaskQueue::Unsupported,
+            direct_only,
+        );
+
+        let merged = merge_cached(&newer_bob, older_no_outbox, false);
+        assert_eq!(merged.tasks[0].summary.title, "Bob newer task");
+        let merged_remote = merged.remote.as_ref().unwrap();
+        assert_eq!(merged_remote.synced_ms, Some(200));
+        assert_eq!(merged_remote.capabilities, direct_only);
+        assert_eq!(merged_remote.queue, crate::service::TaskQueue::Unsupported);
+        assert!(!merged_remote.queue.enabled());
+        assert_eq!(merged_remote.queue.target(), None);
+        assert_eq!(merged_remote.outbox_target, None);
+        assert_eq!(merged.outbox_target(), None);
+
+        let queue = cadet_app::outbox::Outbox::open(dir.path()).unwrap();
+        queue
+            .enqueue(
+                &bob,
+                cadet_app::outbox::TaskChange::create(cadet_core::Task {
+                    uid: cadet_core::TaskUid::generate(),
+                    key: cadet_core::TaskKey::new("WRK", 0),
+                    title: "Bob waiting change".into(),
+                    state: "todo".into(),
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    due: None,
+                    priority: Priority::Normal,
+                    tags: vec![],
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                    depends_on: vec![],
+                    parent: None,
+                    fields: Default::default(),
+                    body: String::new(),
+                }),
+            )
+            .unwrap();
+        let mut model = AppModel::new(dir.path().to_path_buf(), ThemeMode::Dark);
+        model.sync_status.waiting = std::sync::Arc::from(queue.waiting_changes().unwrap());
+        model.snapshot.projects.push(merged.clone());
+        assert_eq!(model.edit_block("team/work"), None);
+        assert_eq!(
+            crate::views::sync::project_waiting_summary(&model, &merged),
+            None
+        );
+
+        let older_alice_with_outbox = make_snap(
+            "Older alice task",
+            Some(100),
+            crate::service::TaskQueue::test_ready(alice),
+            SourceCapabilities::full(),
+        );
+        let preserved = merge_cached(&newer_bob, older_alice_with_outbox, false);
+        assert_eq!(preserved.tasks[0].summary.title, "Bob newer task");
+        let preserved_remote = preserved.remote.as_ref().unwrap();
+        assert_eq!(preserved_remote.synced_ms, Some(200));
+        assert!(preserved_remote.queue.enabled());
+        assert_eq!(preserved_remote.queue.target(), Some(&bob));
+        assert_eq!(preserved_remote.outbox_target.as_ref(), Some(&bob));
+        assert_eq!(preserved.outbox_target().as_ref(), Some(&bob));
     }
 }

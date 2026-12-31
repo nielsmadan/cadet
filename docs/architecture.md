@@ -161,18 +161,20 @@ otherwise stays a thin caller of `App`. The server applies client writes through
 
 ## Queued task changes
 
-`cadet_app::outbox` provides the desktop write path for projects of sources whose servers
-enforce workflow checks. The desktop stages each task change in the window, then saves it
-through its local worker. The project view combines the last server snapshot with the durable
-outbox and any changes still being saved on this machine. A failed local save rolls back the
-display and retains editor text. Local projects save directly using the same presentation.
-Commands and older servers use direct writes. Workflow support is recorded against the
-source address and project the first time Cadet reads it successfully.
-A new task has a client-chosen UID and a temporary display identity. Prerequisite and parent
-links use UIDs, so a link can wait for a creation in another project of the same source.
-`cadet_sources::outbox` resolves the current source, reads its bound cache and publishes
-fresh server state as changes settle. The desktop schedules one step at a time per project and
-honors its next retry time. Starting the app, saving a change and refreshing wake the scheduler.
+`cadet_app::outbox` provides the desktop write path for remote projects (both named sources and
+explicit remote projects) whose servers enforce workflow checks. The desktop stages each task
+change in the window, then saves it through its local worker. The project view combines the last
+server snapshot with the durable outbox and any changes still being saved on this machine. A failed
+local save rolls back the display and retains editor text. Local projects save directly using the
+same presentation. Commands and older servers use direct writes. Workflow support and the active
+outbox target are recorded against the server address, authenticated server identity (when
+configured), and project the first time Cadet reads it successfully; changing a source or remote
+project's credentials or target clears its active target until the next online read. A new task has
+a client-chosen UID and a temporary display identity. Prerequisite and parent links use UIDs, so a
+link can wait for a creation in another project of the same source. `cadet_sources::outbox` resolves
+the current source or explicit remote project, checks that the live server identity matches the
+queued change's binding before sending, reads its bound cache and publishes fresh server state as
+changes settle. The desktop schedules one step at a time per project and honors its next retry time. Starting the app, saving a change and refreshing wake the scheduler.
 An explicit refresh, a new token or **Try now** clears the matching retry deadlines. The outbox
 records a request before the network write. A pending change can be withdrawn up to that point.
 The cache and outbox use server keys. The caller applies `ProjectNames` when displaying

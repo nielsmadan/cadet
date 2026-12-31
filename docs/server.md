@@ -56,6 +56,8 @@ exclude = ["private-*"]
 | `exclude` | None | Project ids or `*` patterns to leave out. Exclusions always win over `projects` |
 | `allow_project_creation` | `false` | Allow clients to create new Markdown projects on this server without a restart. Requires `projects_dir` |
 | `projects_dir` | None | Existing directory where client-created Markdown projects are placed at `<projects_dir>/<id>`. A relative path starts at the server config file |
+| `identities` | None | Optional `[[identities]]` entries (`id`, `kind = "individual" \| "automated"`, `token_envs = [...]`) mapping named environment variables to immutable server identities. Loaded on startup only |
+| `retired_identities` | None | Optional list of retired identity ids that cannot be reassigned in `[[identities]]` |
 
 In both `projects` and `exclude`, `*` matches any run of characters and everything else is literal
 and case-sensitive, using the same characters as project ids (`ASCII letters, digits, -, _, .`, up
@@ -195,6 +197,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Current | Before configured project creation | Works. Attempting to create a project on an older configured server returns a `409` refusal without creating anything; standalone servers continue to accept `POST /v1/projects` |
 | Before storage/version metadata | Current | Works. Older clients ignore `storage` on `ProjectSummaryDto` / `ProjectConfigResponse` and ignore the `X-Cadet-Version` response header |
 | Current | Before storage/version metadata | Works. Absent `storage` or `X-Cadet-Version`, or an unfamiliar `storage` value from a newer server, displays as `unknown` in `cadet source ls` and the desktop app |
+| Before individual identities | Configured projects with `[[identities]]` | Works for ordinary reads and writes. Under an individual or automated login, `GET …/config` without `?identity_bound=true` returns `checks_operations: false`, so legacy clients refuse to send unbound queued outbox writes (and `claim` with prerequisites prints its non-recheck warning); shared `CADET_SERVER_TOKEN` logins keep `checks_operations: true` |
 
 ## Architecture
 
@@ -248,7 +251,7 @@ Every option can be passed as a CLI flag or environment variable:
 | `--bind` | `CADET_SERVER_BIND` | Port `$PORT`, else `8080`, on the address under [What it serves](#what-it-serves) | Socket address to listen on |
 | `--db` | `CADET_SERVER_DB` | — (`/data/cadet.db` in Docker) | Standalone SQLite database to serve |
 | `--config` | `CADET_SERVER_CONFIG` | `<cadet home>/server.toml` if present | Server config for configured projects |
-| `--token` | `CADET_SERVER_TOKEN` | *(required)* | Static bearer token; server refuses to start if unset, empty, or padded with whitespace. Prefer the variable: anyone on the machine can read an option with `ps` |
+| `--token` | `CADET_SERVER_TOKEN` | *(required unless configured `[[identities]]` provides active credentials)* | Static shared bearer token; required for standalone databases and for configured servers without active `[[identities]]`. Server refuses to start if unset (when required), empty, or padded with whitespace. Prefer the variable: anyone on the machine can read an option with `ps` |
 | `--tombstone-retention-secs` | `CADET_TOMBSTONE_RETENTION_SECS` | `2592000` (30 days) | Seconds a standalone database keeps delete tombstones before pruning (`0` retains forever) |
 | `--max-body-bytes` | `CADET_MAX_BODY_BYTES` | `2097152` (2 MiB) | Maximum request body size in bytes (must be `> 0`) |
 | `--version` | — | — | Prints `cadet-server <version>` and exits |
@@ -371,17 +374,29 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 - **Always terminate TLS in front of `cadet-server`** for any non-loopback deployment (Railway,
   Render, Fly.io, Cloudflare, or a reverse proxy such as Caddy/Nginx). The CLI warns on stderr
   whenever a token is sent over non-loopback `http://`, and says so when that goes through a proxy.
-- **Fail-closed auth**: `cadet-server` refuses to start if `CADET_SERVER_TOKEN` is unset or
-  empty. All `/v1/*` endpoints require `Authorization: Bearer <token>` (RFC 6750
-  case-insensitive scheme) checked with constant-time comparison. At startup, `cadet-server` also
-  logs informational warnings if the token is shorter than 16 characters or if it binds to a
-  non-loopback address without TLS, without preventing the server from starting.
-- **One token, all served projects**: anyone with the token can read and write every project the
-  server serves. Use `projects` and `exclude` to limit them. Responses leave out server paths; the log has them.
-- **No per-author remote identity**: because every remote client shares one static bearer token,
-  every Git safety-net commit uses the static `cadet` author, and `X-Cadet-Command` is an
-  unauthenticated client-supplied grouping header, the server cannot prove which user or client
-  authored a remote change. Remote `undo` therefore stays refused rather than guessing from the
+- **Fail-closed auth**: `cadet-server` refuses to start if no active credentials are configured
+  (`CADET_SERVER_TOKEN` / `--token`, or configured `[[identities]]` in `server.toml`). All `/v1/*`
+  endpoints require `Authorization: Bearer <token>` (RFC 6750 case-insensitive scheme) checked with
+  constant-time comparison. At startup, `cadet-server` also logs informational warnings if any
+  configured token is shorter than 16 characters or if it binds to a non-loopback address without
+  TLS, without preventing the server from starting.
+- **Optional individual and automated identities (configured servers)**: in `server.toml`,
+  configured servers may optionally declare `retired_identities = [...]` and `[[identities]]`
+  entries with immutable `id`, `kind = "individual" | "automated"`, and `token_envs = [...]`
+  referencing named environment variables only (no inline secrets). Each identity may hold multiple
+  device credentials for separate devices or rotation, and `CADET_SERVER_TOKEN` remains supported
+  as a shared login alongside or instead of `[[identities]]`. Startup refuses ambiguous
+  configuration (duplicate IDs, retired ID reuse, duplicate env vars, duplicate resolved tokens,
+  inline tokens, or missing/blank env vars). Project access rules (`projects` and `exclude`) remain
+  unchanged across all active credentials. Because `server.toml` and process environment variables
+  are loaded at startup, credential additions, rotations, and revocations take effect when
+  `cadet-server` restarts.
+- **One access scope, all served projects**: anyone with an active credential can read and write
+  every project the server serves. Use `projects` and `exclude` to limit them. Responses leave out
+  server paths; the log has them.
+- **Remote `undo` not yet enabled**: configured servers can authenticate individual and automated
+  identities, but Git safety-net commits do not yet record per-actor provenance and no remote undo
+  endpoints are exposed yet. Remote `undo` therefore stays refused rather than guessing from the
   latest project commit ([limitations.md](limitations.md#backend-parity)).
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
@@ -399,9 +414,10 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | No | Standalone: checks storage is open read-write and acquirable (`is_readonly` + `BEGIN IMMEDIATE; ROLLBACK`). Configured: checks the registry can be read, not each project. Returns `200` `HealthResponse` or `503` |
+| `GET /v1/identity` | Bearer | Returns `IdentityResponse` (`id` and `kind`: `individual`, `automated`, or `shared`) for the authenticated credential |
 | `GET /v1/projects` | Bearer | Lists projects (`200` `Vec<ProjectSummaryDto>`) |
 | `POST /v1/projects` | Bearer | Creates a project (`201` `ProjectSummaryDto`, `400`, `409`). Optional `force` allows creating outside a configured server's filter (returning `not_shared_reason`) |
-| `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304`, and `?check_transfer=true` to verify server-wide duplicate-check readiness before transferring (`409` on unreadable projects) |
+| `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag` and `Vary: Authorization`; supports `If-None-Match` -> `304`, `?check_transfer=true` to verify server-wide duplicate-check readiness before transferring (`409` on unreadable projects), and `?identity_bound=true` so legacy clients without identity-bound queues receive `checks_operations: false` under individual/automated logins |
 | `PUT /v1/projects/{project_id}/config` | Bearer | Updates `project.toml` with optional `expected_version` CAS (`200`, `400`, `404`, `409`) |
 | `POST /v1/projects/{project_id}/next-key` | Bearer | Allocates next key number for project prefix (`200`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/scan` | Bearer | Returns `Snapshot` or `Delta` given optional `?since=<cursor>` (`200`, `400`, `404`) |

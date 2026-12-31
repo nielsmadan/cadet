@@ -102,6 +102,21 @@ pub struct CreateProjectRequest {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKindDto {
+    Individual,
+    Automated,
+    Shared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: ActorKindDto,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfigResponse {
     pub config_toml: String,
@@ -498,6 +513,27 @@ pub enum TransferLookupResponse {
     },
 }
 
+pub fn validate_actor_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("identity id must not be empty".into());
+    }
+    if id.len() > 64 {
+        return Err("identity id must be at most 64 characters".into());
+    }
+    let bytes = id.as_bytes();
+    let starts_valid = matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9');
+    let rest_valid = bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'));
+    if !starts_valid || !rest_valid {
+        return Err(
+            "invalid identity id: start with an ASCII lowercase letter or digit and use only lowercase ASCII letters, digits, `-`, `_`, or `.`"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_project_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("project id must not be empty".into());
@@ -821,6 +857,51 @@ mod tests {
             serde_json::from_str::<ProjectConfigResponse>(&cfg_json).unwrap(),
             new_cfg
         );
+
+        let individual = IdentityResponse {
+            id: Some("alice".into()),
+            kind: ActorKindDto::Individual,
+        };
+        let individual_json = serde_json::to_string(&individual).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&individual_json).unwrap(),
+            serde_json::json!({"id": "alice", "kind": "individual"})
+        );
+        assert_eq!(
+            serde_json::from_str::<IdentityResponse>(&individual_json).unwrap(),
+            individual
+        );
+
+        let shared = IdentityResponse {
+            id: None,
+            kind: ActorKindDto::Shared,
+        };
+        let shared_json = serde_json::to_string(&shared).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&shared_json).unwrap(),
+            serde_json::json!({"kind": "shared"})
+        );
+        assert_eq!(
+            serde_json::from_str::<IdentityResponse>(&shared_json).unwrap(),
+            shared
+        );
+
+        assert!(validate_actor_id("alice").is_ok());
+        assert!(validate_actor_id("bot-01_sync.a").is_ok());
+        assert!(validate_actor_id(&"a".repeat(64)).is_ok());
+        for bad in [
+            "",
+            "Alice",
+            ".alice",
+            "-alice",
+            "_alice",
+            "alice/1",
+            "alice:1",
+            "alice bob",
+            &"a".repeat(65),
+        ] {
+            assert!(validate_actor_id(bad).is_err(), "{bad:?}");
+        }
 
         let dto = TaskDto::from_task_legacy(&full_task()).unwrap();
         let put = PutTaskRequest {

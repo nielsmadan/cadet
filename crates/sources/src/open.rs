@@ -16,14 +16,34 @@ use cadet_core::{
 use cadet_registry::{BackendKind, Project, ProjectFilter, Registry, parse_project_config};
 use cadet_store_sqlite::{SavedProjectStatus, SqliteIndex};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TokenFingerprint([u8; 32]);
+
+impl TokenFingerprint {
+    fn of(token: &str) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cadet-token-fingerprint-v1\0");
+        hasher.update(token.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+impl fmt::Debug for TokenFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenFingerprint(..)")
+    }
+}
 
 pub struct OpenedRemote {
     pub backend: Box<dyn SourceBackend>,
     pub capabilities: SourceCapabilities,
     pub binding: Option<SourceBinding>,
+    pub token_fingerprint: Option<TokenFingerprint>,
     pub warnings: Vec<String>,
 }
 
@@ -43,13 +63,57 @@ impl RemoteMetadata {
     pub fn server_version(&self) -> Option<String> {
         self.backend.server_version()
     }
+
+    pub fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        self.backend.server_identity()
+    }
 }
 
 pub struct OpenedProject {
     pub app: App,
     pub remote: Option<RemoteMetadata>,
     pub capabilities: SourceCapabilities,
+    pub token_fingerprint: Option<TokenFingerprint>,
     pub warnings: Vec<String>,
+}
+
+pub fn token_fingerprint(
+    reg: &Registry,
+    project: &Project,
+) -> Result<TokenFingerprint, SourceError> {
+    let Some(source_name) = project.source.as_deref() else {
+        let url = project.url.as_deref().ok_or_else(|| {
+            SourceError::Config(format!("remote project `{}` is missing `url`", project.id))
+        })?;
+        let token = credentials::resolve_token(
+            &reg.root,
+            Some(&project.id),
+            url,
+            project.token_env.as_deref(),
+        )?;
+        return Ok(TokenFingerprint::of(&token.value));
+    };
+    let config = reg.source(source_name).map_err(SourceError::Config)?;
+    let expected_cached = reg.open_index_if_present().ok().flatten().and_then(|idx| {
+        idx.listing_for_binding(
+            source_name,
+            &config.kind,
+            config.endpoint(),
+            config.account.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .and_then(|saved| saved.account_id)
+    });
+    let token = credentials::resolve_source_token_for_binding(
+        &reg.root,
+        source_name,
+        &config.kind,
+        config.endpoint(),
+        config.account.as_deref().or(expected_cached.as_deref()),
+        config.token_env.as_deref(),
+    )?;
+    Ok(TokenFingerprint::of(&token.value))
 }
 
 pub fn project_capabilities(
@@ -216,6 +280,7 @@ pub fn open_remote_with_adapters(
             url,
             project.token_env.as_deref(),
         )?;
+        let token_fingerprint = Some(TokenFingerprint::of(&token.value));
         let mut warnings = token.warnings.clone();
         warnings.extend(credentials::insecure_url_warning(url));
         let mut backend = credentials::connect_project(reg, project, url, token)?;
@@ -229,6 +294,7 @@ pub fn open_remote_with_adapters(
             capabilities: backend.capabilities(),
             backend: Box::new(CadetSourceBackend::new(backend, None)),
             binding: None,
+            token_fingerprint,
             warnings,
         });
     };
@@ -267,6 +333,7 @@ pub fn open_remote_with_adapters(
         config.account.as_deref().or(expected_cached),
         config.token_env.as_deref(),
     )?;
+    let token_fingerprint = Some(TokenFingerprint::of(&token.value));
     let bound_account = token.bound_account.clone();
     let warnings = Mutex::new(Vec::new());
     let conn = connect_with_adapters(reg, source_name, config, token, adapters, &|note| {
@@ -386,6 +453,7 @@ pub fn open_remote_with_adapters(
         backend,
         capabilities,
         binding: Some(binding),
+        token_fingerprint,
         warnings,
     })
 }
@@ -417,6 +485,10 @@ impl SourceBackend for ScopedCapabilitiesBackend {
 
     fn server_version(&self) -> Option<String> {
         self.inner.server_version()
+    }
+
+    fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        self.inner.server_identity()
     }
 
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
@@ -1033,6 +1105,7 @@ pub fn open_project_with_adapters(
             app,
             remote: None,
             capabilities: SourceCapabilities::full(),
+            token_fingerprint: None,
             warnings: Vec::new(),
         });
     }
@@ -1040,12 +1113,14 @@ pub fn open_project_with_adapters(
         backend,
         capabilities,
         binding,
+        token_fingerprint,
         warnings,
     } = match remote {
         Some(backend) => OpenedRemote {
             capabilities: backend.capabilities(),
             backend,
             binding: None,
+            token_fingerprint: None,
             warnings: Vec::new(),
         },
         None => open_remote_with_adapters(reg, project, adapters)?,
@@ -1071,6 +1146,7 @@ pub fn open_project_with_adapters(
         app,
         remote: remote_meta,
         capabilities,
+        token_fingerprint,
         warnings,
     })
 }
