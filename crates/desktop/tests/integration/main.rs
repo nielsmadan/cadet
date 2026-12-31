@@ -8,6 +8,7 @@ mod conflict_comparison;
 mod e2e;
 mod field_defaults;
 mod leave;
+mod list_items;
 mod shared_edits;
 mod sources;
 mod subtasks;

@@ -41,6 +41,7 @@ use crate::remote::RemoteProblem;
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::state::{AppModel, Route, SmartView, allowed_transitions};
 use crate::theme::CadetPalette;
+use crate::views::list_settings::{ListChangeHandler, ListSettings, ListSettingsView};
 use crate::views::sources::{SourceActions, SourceList, SourcesView};
 
 pub const CTX_APP: &str = "cadet.app";
@@ -1463,6 +1464,24 @@ pub enum SettingsTarget {
     Shortcuts,
     NewSource,
     Source(Option<String>),
+    List,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Shortcuts,
+    Sources,
+    List,
+}
+
+impl SettingsTarget {
+    fn section(&self) -> SettingsSection {
+        match self {
+            SettingsTarget::Shortcuts => SettingsSection::Shortcuts,
+            SettingsTarget::NewSource | SettingsTarget::Source(_) => SettingsSection::Sources,
+            SettingsTarget::List => SettingsSection::List,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1488,6 +1507,7 @@ pub struct SettingsData {
     pub persistence_notice: Option<String>,
     pub global_error: Option<String>,
     pub sources: Option<SourceList>,
+    pub list: Option<ListSettings>,
 }
 
 pub type ThemeModeSetter = Rc<dyn Fn(ThemeMode, &mut App)>;
@@ -1498,6 +1518,7 @@ pub struct SettingsCallbacks {
     pub data: Entity<SettingsData>,
     pub set_theme_mode: ThemeModeSetter,
     pub set_hints_enabled: HintsToggleHandler,
+    pub change_list: ListChangeHandler,
     pub source_actions: SourceActions,
 }
 
@@ -1505,7 +1526,8 @@ pub struct SettingsWindow {
     registry: Entity<GpuiShortcutRegistry>,
     preferences_view: Entity<ShortcutPreferencesView>,
     sources_view: Entity<SourcesView>,
-    shows_sources: bool,
+    list_view: Entity<ListSettingsView>,
+    section: SettingsSection,
     callbacks: SettingsCallbacks,
     last_hints_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -1546,11 +1568,15 @@ impl SettingsWindow {
         let sources_view = cx.new(|cx| {
             SourcesView::new(callbacks.data.clone(), callbacks.source_actions.clone(), cx)
         });
+        let list_view = cx.new(|cx| {
+            ListSettingsView::new(callbacks.data.clone(), callbacks.change_list.clone(), cx)
+        });
         Self {
             registry,
             preferences_view,
             sources_view,
-            shows_sources: false,
+            list_view,
+            section: SettingsSection::Shortcuts,
             callbacks,
             last_hints_enabled,
             _subscriptions: vec![reg_sub, data_sub],
@@ -1562,12 +1588,12 @@ impl SettingsWindow {
     }
 
     pub fn show(&mut self, target: SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.shows_sources = target != SettingsTarget::Shortcuts;
+        self.section = target.section();
         self.sources_view.update(cx, |view, cx| match target {
             SettingsTarget::NewSource => view.open_new(window, cx),
             SettingsTarget::Source(Some(name)) => view.open_source(&name, window, cx),
             SettingsTarget::Source(None) => view.focus_list(cx),
-            SettingsTarget::Shortcuts => {}
+            SettingsTarget::Shortcuts | SettingsTarget::List => {}
         });
         cx.notify();
     }
@@ -1628,9 +1654,9 @@ impl Render for SettingsWindow {
         let secondary = cx.theme().secondary;
         let muted = cx.theme().muted_foreground;
         let weak_theme = cx.weak_entity();
-        let shows_sources = self.shows_sources;
+        let current = self.section;
         let section = |label: &'static str, target: SettingsTarget| {
-            let is_shown = shows_sources == (target != SettingsTarget::Shortcuts);
+            let is_shown = current == target.section();
             let a11y_label = if is_shown {
                 format!("{label}, current")
             } else {
@@ -1646,10 +1672,10 @@ impl Render for SettingsWindow {
                     this.show(target.clone(), window, cx);
                 }))
         };
-        let body = if self.shows_sources {
-            self.sources_view.clone().into_any_element()
-        } else {
-            self.preferences_view.clone().into_any_element()
+        let body = match self.section {
+            SettingsSection::Shortcuts => self.preferences_view.clone().into_any_element(),
+            SettingsSection::Sources => self.sources_view.clone().into_any_element(),
+            SettingsSection::List => self.list_view.clone().into_any_element(),
         };
 
         let content = v_flex()
@@ -1672,7 +1698,8 @@ impl Render for SettingsWindow {
                             .aria_label("Preferences sections")
                             .gap_1()
                             .child(section("Shortcuts", SettingsTarget::Shortcuts))
-                            .child(section("Sources", SettingsTarget::Source(None))),
+                            .child(section("Sources", SettingsTarget::Source(None)))
+                            .child(section("List", SettingsTarget::List)),
                     )
                     .child(
                         h_flex().gap_4().items_center().child(
@@ -2519,6 +2546,7 @@ mod tests {
             data: cx.new(|_| SettingsData::default()),
             set_theme_mode: Rc::new(move |mode, _| *theme_set.borrow_mut() = mode),
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
+            change_list: Rc::new(|_, _| {}),
             source_actions: SourceActions {
                 save: Rc::new(|_, _| None),
                 remove: Rc::new(|_, _| false),
@@ -2631,6 +2659,7 @@ mod tests {
             data: cx.new(|_| SettingsData::default()),
             set_theme_mode: Rc::new(|_, _| {}),
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
+            change_list: Rc::new(|_, _| {}),
             source_actions: SourceActions {
                 save: Rc::new(|_, _| None),
                 remove: Rc::new(|_, _| false),

@@ -8,6 +8,7 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex};
 use gpui_shortcutkit::action::ShortcutAction as _;
 
+use crate::list_items::{FIELD_CHIP_MAX_WIDTH, ListItems, ListPart, ROW_GAP};
 use crate::remote::{ProblemKind, RemoteNotice, format_synced};
 use crate::service::{ProjectSnapshot, TaskRow};
 use crate::shortcuts::{AppAction, CTX_APP, ShortcutRuntime};
@@ -27,6 +28,8 @@ use crate::window::CadetWindow;
 
 pub struct ListViewProps<'a> {
     pub model: &'a AppModel,
+    pub items: &'a ListItems,
+    pub width: f32,
     pub palette: &'a CadetPalette,
     pub search_input: &'a Entity<InputState>,
     pub scroll_handle: &'a ScrollHandle,
@@ -64,6 +67,8 @@ pub fn selected_child_index(model: &AppModel) -> Option<usize> {
 pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
     let ListViewProps {
         model,
+        items,
+        width,
         palette,
         search_input,
         scroll_handle,
@@ -100,6 +105,7 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
     } else if groups.is_empty() {
         render_empty_tasks(model, palette, &weak)
     } else {
+        let fields_beside_title = items.fields_fit_beside_title(width);
         let mut children: Vec<AnyElement> = Vec::new();
         for group in &groups {
             let collapsed = model.collapsed_groups.contains(&group.id);
@@ -114,6 +120,8 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
                         is_selected,
                         root_focused,
                         model,
+                        items,
+                        fields_beside_title,
                         today,
                         palette,
                         &weak,
@@ -1050,11 +1058,48 @@ fn render_group_header(
     .into_any_element()
 }
 
+fn field_chip(uid: &str, name: &str, value: &str, palette: &CadetPalette) -> AnyElement {
+    let selector = format!("task-field-{uid}-{name}");
+    h_flex()
+        .debug_selector(move || selector)
+        .min_w_0()
+        .max_w(px(FIELD_CHIP_MAX_WIDTH))
+        .overflow_hidden()
+        .px(px(6.))
+        .py(px(2.))
+        .gap(px(4.))
+        .rounded(px(4.))
+        .bg(palette.surface_elevated)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .text_size(px(11.))
+        .line_height(px(13.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(palette.text_muted)
+                .child(format!("{name}:")),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(120.))
+                .truncate()
+                .text_color(palette.text_primary)
+                .child(value.to_string()),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_task_row(
     row: &TaskRow,
     is_selected: bool,
     root_focused: bool,
     model: &AppModel,
+    items: &ListItems,
+    fields_beside_title: bool,
     today: jiff::civil::Date,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
@@ -1064,7 +1109,9 @@ fn render_task_row(
     let category = task_status_category(row, cfg);
     let task_ref = AppModel::task_ref(row);
     let key_aria = super::sync::task_key_accessible_name(&row.summary.key);
-    let status_subject = if row.summary.key.number == 0 {
+    let has_number = row.summary.key.number != 0;
+    let shows_key = items.shows(ListPart::Key) || !has_number;
+    let status_subject = if !has_number || !shows_key {
         row.summary.title.as_str()
     } else {
         key_aria.as_str()
@@ -1079,8 +1126,24 @@ fn render_task_row(
         || format!("list-sync-{}", row.summary.uid),
         palette,
     );
-    let visible_tags = row.summary.tags.iter().take(3).cloned().collect::<Vec<_>>();
-    let extra_tags = row.summary.tags.len().saturating_sub(3);
+    let tags: &[String] = if items.shows(ListPart::Tags) {
+        &row.summary.tags
+    } else {
+        &[]
+    };
+    let visible_tags = tags.iter().take(3).cloned().collect::<Vec<_>>();
+    let extra_tags = tags.len().saturating_sub(3);
+    let field_values = items.values(row);
+    let field_chips: Vec<AnyElement> = field_values
+        .iter()
+        .map(|(name, value)| field_chip(&row.summary.uid, name, value, palette))
+        .collect();
+    let (inline_chips, chips_below) = if fields_beside_title {
+        (field_chips, Vec::new())
+    } else {
+        (Vec::new(), field_chips)
+    };
+    let has_line_below = !chips_below.is_empty();
 
     let weak_click = weak.clone();
     let ref_click = task_ref.clone();
@@ -1093,13 +1156,19 @@ fn render_task_row(
         .is_none();
     let status_id = format!("task-status-{}-{}", row.project_id, row.summary.uid);
     let is_terminal = row.is_terminal;
-    let is_blocked = !row.waits.is_empty();
-    let eligibility_unknown = row.eligibility_unknown;
+    let shows_prerequisites = items.shows(ListPart::Prerequisites);
+    let is_blocked = shows_prerequisites && !row.waits.is_empty();
+    let eligibility_unknown = shows_prerequisites && row.eligibility_unknown;
+    let progress = row
+        .progress
+        .as_ref()
+        .filter(|_| items.shows(ListPart::Progress));
     let wait_count = row.waits.len();
     let due_text = row
         .summary
         .due
         .as_deref()
+        .filter(|_| items.shows(ListPart::Due))
         .map(|raw| format_due_label(raw, today));
     let due_tint = due_color(row, palette);
     let priorities = cfg
@@ -1119,7 +1188,10 @@ fn render_task_row(
         )
     };
 
-    let mut row_aria_label = format!("{key_aria}, {}, {}", row.summary.title, row.summary.state);
+    let mut row_aria_label = format!("{}, {}", row.summary.title, row.summary.state);
+    if shows_key {
+        row_aria_label.insert_str(0, &format!("{key_aria}, "));
+    }
     if let Some(status) = waiting_status {
         row_aria_label.push_str(", ");
         row_aria_label.push_str(status);
@@ -1134,7 +1206,7 @@ fn render_task_row(
     } else if eligibility_unknown {
         row_aria_label.push_str(", eligibility unknown");
     }
-    if let Some(progress) = &row.progress {
+    if let Some(progress) = progress {
         row_aria_label.push_str(&format!(", {} sub-tasks done", progress.label()));
     }
     if let Some(due) = &due_text {
@@ -1144,9 +1216,14 @@ fn render_task_row(
             row_aria_label.push_str(&format!(", due {due}"));
         }
     }
-    row_aria_label.push_str(&format!(", {} priority", priority_label(priority)));
-    if !row.summary.tags.is_empty() {
-        row_aria_label.push_str(&format!(", tags {}", row.summary.tags.join(", ")));
+    if items.shows(ListPart::Priority) {
+        row_aria_label.push_str(&format!(", {} priority", priority_label(priority)));
+    }
+    if !tags.is_empty() {
+        row_aria_label.push_str(&format!(", tags {}", tags.join(", ")));
+    }
+    for (name, value) in &field_values {
+        row_aria_label.push_str(&format!(", {name}: {value}"));
     }
 
     let item_id = format!("task-item-{}-{}", row.project_id, row.summary.uid);
@@ -1179,13 +1256,153 @@ fn render_task_row(
         el.hover(|s| s.bg(palette.surface_elevated))
     })
     .when(!can_change_state, |el| el.opacity(0.45))
+    .when(has_line_below, |el| el.mt(px(4.)))
     .child(status_glyph(category, palette, 14.));
 
-    let incomplete_explanation = row
-        .progress
-        .as_ref()
+    let incomplete_explanation = progress
         .filter(|p| p.counts.incomplete && !p.explanation.is_empty())
         .map(|p| p.explanation.clone());
+    let title_selector = format!("task-title-{}", row.summary.uid);
+    let details_selector = format!("task-details-{}", row.summary.uid);
+    let title_line = h_flex()
+        .w_full()
+        .h(px(28.))
+        .gap(px(10.))
+        .items_center()
+        .when(shows_key, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(74.))
+                    .truncate()
+                    .font_family(palette.mono_font)
+                    .text_size(px(11.5))
+                    .text_color(palette.text_muted)
+                    .child(if row.summary.key.number == 0 {
+                        div()
+                            .id(format!("list-number-{}", row.summary.uid))
+                            .tooltip(super::sync::temporary_number_tooltip)
+                            .child("◇")
+                            .into_any_element()
+                    } else {
+                        row.summary.key.to_string().into_any_element()
+                    }),
+            )
+        })
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(7.))
+                .items_center()
+                .child(
+                    div()
+                        .debug_selector(move || title_selector)
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_terminal {
+                            palette.text_muted
+                        } else {
+                            palette.text_primary
+                        })
+                        .child(row.summary.title.clone()),
+                )
+                .when_some(progress, |el, progress| {
+                    el.child(super::subtasks::count_badge(
+                        progress,
+                        palette,
+                        &row.summary.uid,
+                    ))
+                }),
+        )
+        .child(
+            h_flex()
+                .debug_selector(move || details_selector)
+                .flex_shrink_0()
+                .gap(px(ROW_GAP))
+                .items_center()
+                .when_some(waiting, |el, mark| el.child(mark))
+                .when(is_blocked, |el| {
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(palette.status_blocked.alpha(0.14))
+                            .border_1()
+                            .border_color(palette.status_blocked.alpha(0.35))
+                            .text_size(px(11.))
+                            .line_height(px(13.))
+                            .text_color(palette.status_blocked)
+                            .child(format!("Waiting on {wait_count}")),
+                    )
+                })
+                .when(!is_blocked && eligibility_unknown, |el| {
+                    el.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(palette.warning.alpha(0.12))
+                            .border_1()
+                            .border_color(palette.warning.alpha(0.35))
+                            .text_size(px(11.))
+                            .line_height(px(13.))
+                            .text_color(palette.warning)
+                            .child("Eligibility ?"),
+                    )
+                })
+                .children(visible_tags.into_iter().map(|tag| {
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(palette.surface_elevated)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(palette.text_secondary)
+                        .child(tag)
+                }))
+                .when(extra_tags > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(palette.surface_elevated)
+                            .font_family(palette.mono_font)
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(format!("+{extra_tags}")),
+                    )
+                })
+                .children(inline_chips)
+                .when_some(due_text, |el, label| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .font_family(palette.mono_font)
+                            .text_size(px(11.))
+                            .text_color(due_tint)
+                            .child(label),
+                    )
+                })
+                .when(items.shows(ListPart::Priority), |el| {
+                    el.child(priority_list_mark(priority, priorities, palette))
+                }),
+        );
     let task_open_button = interactive_control(
         h_flex().id(row_id.clone()).debug_selector(move || row_id),
         Role::Button,
@@ -1210,151 +1427,40 @@ fn render_task_row(
     })
     .flex_1()
     .min_w_0()
-    .h(px(28.))
     .px(px(4.))
     .rounded(px(4.))
-    .gap(px(10.))
-    .items_center()
-    .child(
-        div()
-            .flex_shrink_0()
-            .w(px(74.))
-            .truncate()
-            .font_family(palette.mono_font)
-            .text_size(px(11.5))
-            .text_color(palette.text_muted)
-            .child(if row.summary.key.number == 0 {
-                div()
-                    .id(format!("list-number-{}", row.summary.uid))
-                    .tooltip(super::sync::temporary_number_tooltip)
-                    .child("◇")
-                    .into_any_element()
-            } else {
-                row.summary.key.to_string().into_any_element()
-            }),
-    )
-    .child(
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(7.))
-            .items_center()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_weight(if is_selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_terminal {
-                        palette.text_muted
-                    } else {
-                        palette.text_primary
-                    })
-                    .child(row.summary.title.clone()),
-            )
-            .when_some(row.progress.as_ref(), |el, progress| {
-                el.child(super::subtasks::count_badge(
-                    progress,
-                    palette,
-                    &row.summary.uid,
-                ))
-            }),
-    )
-    .child(
-        h_flex()
-            .flex_shrink_0()
-            .gap(px(6.))
-            .items_center()
-            .when_some(waiting, |el, mark| el.child(mark))
-            .when(is_blocked, |el| {
-                el.child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(palette.status_blocked.alpha(0.14))
-                        .border_1()
-                        .border_color(palette.status_blocked.alpha(0.35))
-                        .text_size(px(11.))
-                        .line_height(px(13.))
-                        .text_color(palette.status_blocked)
-                        .child(format!("Waiting on {wait_count}")),
-                )
-            })
-            .when(!is_blocked && eligibility_unknown, |el| {
-                el.child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(palette.warning.alpha(0.12))
-                        .border_1()
-                        .border_color(palette.warning.alpha(0.35))
-                        .text_size(px(11.))
-                        .line_height(px(13.))
-                        .text_color(palette.warning)
-                        .child("Eligibility ?"),
-                )
-            })
-            .children(visible_tags.into_iter().map(|tag| {
-                div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .bg(palette.surface_elevated)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .text_size(px(11.))
-                    .line_height(px(13.))
-                    .text_color(palette.text_secondary)
-                    .child(tag)
-            }))
-            .when(extra_tags > 0, |el| {
-                el.child(
-                    div()
-                        .px(px(4.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(palette.surface_elevated)
-                        .font_family(palette.mono_font)
-                        .text_size(px(10.))
-                        .line_height(px(12.))
-                        .text_color(palette.text_muted)
-                        .child(format!("+{extra_tags}")),
-                )
-            })
-            .when_some(due_text, |el, label| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .font_family(palette.mono_font)
-                        .text_size(px(11.))
-                        .text_color(due_tint)
-                        .child(label),
-                )
-            })
-            .child(priority_list_mark(priority, priorities, palette)),
-    );
+    .flex()
+    .flex_col()
+    .child(title_line)
+    .when(has_line_below, |el| {
+        el.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(6.))
+                .pb(px(4.))
+                .when(shows_key, |el| el.pl(px(84.)))
+                .children(chips_below),
+        )
+    });
 
     h_flex()
         .id(item_id)
         .role(Role::ListItem)
         .aria_selected(is_selected)
         .relative()
-        .h(px(34.))
+        .map(|el| {
+            if has_line_below {
+                el.min_h(px(34.)).py(px(3.)).items_start()
+            } else {
+                el.h(px(34.)).items_center()
+            }
+        })
         .w_full()
         .flex_shrink_0()
         .pl(px(16.))
         .pr(px(12.))
         .gap(px(6.))
-        .items_center()
         .border_b_1()
         .border_color(palette.border_subtle)
         .bg(if is_selected {

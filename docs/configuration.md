@@ -391,7 +391,8 @@ warning says when one is used. It cannot read one sent over `https://`.
   survive saves, and written via temp file and rename. Keys: `theme_mode` (`"system"`,
   `"dark"`, or `"light"`), `sidebar_collapsed` (bool), `sidebar_width` (integer pixels,
   clamped to `160..=440`), `last_nav` (`"smart:<view>"` or
-  `"project:<id>"`), and `hints_enabled` (bool). If `desktop.toml` fails to parse, the app
+  `"project:<id>"`), `hints_enabled` (bool), `list_hidden` and `list_fields` (see
+  [What a list item shows](#what-a-list-item-shows)). If `desktop.toml` fails to parse, the app
   falls back to defaults, surfaces a banner, and blocks saving so a malformed file is never
   overwritten.
 - **`desktop-shortcuts.toml`** (`crates/desktop/src/shortcuts.rs`): stores user overrides
@@ -402,6 +403,33 @@ warning says when one is used. It cannot read one sent over `https://`.
   a copy under `<cadet home>/edits/` outside the project folder and merges each save back into the
   task, an editor that only opens files inside its own folder (such as a vault-based notes app)
   will not find it.
+
+### What a list item shows
+
+Choose it in Preferences (`Cmd+,`) under **List**. The choice belongs to this user on this
+computer and applies to the task list of every project and view, local or served by a source. It
+is not part of a project and is not sent to a server. The sub-tasks and prerequisites on a task
+page look the same with any choice.
+
+```toml
+list_hidden = ["tags", "priority"]
+list_fields = ["review_ready", "points"]
+```
+
+- `list_hidden` names the built-in parts to leave out: `key`, `progress` (sub-task count),
+  `prerequisites`, `tags`, `due` and `priority`. State, title and sync marks always stay,
+  including the diamond of a new task that has no number yet.
+- `list_fields` names custom fields to add, in the order they appear. Preferences offers every
+  field that a loaded project declares and adds a newly chosen one at the end.
+
+A field is shown as `name: value` with the name from `project.toml`. A task without a value, or
+in a project without that field, shows nothing for it. Long names and values are shortened. When
+the list is too narrow for the number of chosen fields, they move to a line below the title. The
+row's accessible name has the same parts as the row.
+
+Both keys are absent by default, and then the list shows every built-in part and no custom field.
+Edit them by hand while the app is closed: it reads the file when it starts, and a later choice in
+Preferences writes both lists as the app knows them.
 
 ## Project selection
 
