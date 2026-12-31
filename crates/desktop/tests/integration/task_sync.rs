@@ -10,6 +10,8 @@ use cadet_desktop::state::{NavTarget, Route};
 use cadet_desktop::views::leave::Leave;
 use cadet_registry::{BackendKind, Project, Registry};
 use gpui::TestAppContext;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,6 +40,41 @@ fn wait_saved(desk: &mut Desk, machines: &Machines, count: usize) {
                 .len()
                 == count
     });
+}
+
+fn wait_drained(desk: &mut Desk, machines: &Machines) {
+    // Saves and sends overlap, so any change first seen saved, sent or gone counts as progress.
+    let seen = RefCell::new(BTreeSet::new());
+    let drained = Cell::new(false);
+    let started = Instant::now();
+    while !drained.get() {
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "the saved changes took too long to drain: {}",
+            desk.describe()
+        );
+        desk.wait("a change to be saved, sent or removed", |window| {
+            let waiting = Outbox::open(&machines.mac())
+                .unwrap()
+                .waiting_changes()
+                .unwrap();
+            drained.set(waiting.is_empty() && window.active_requests() == 0);
+            let mut seen = seen.borrow_mut();
+            let before = seen.len();
+            let gone: Vec<_> = seen
+                .iter()
+                .filter(|(id, _)| waiting.iter().all(|change| change.id != *id))
+                .map(|(id, _)| (id.clone(), None))
+                .collect();
+            seen.extend(gone);
+            seen.extend(
+                waiting
+                    .into_iter()
+                    .map(|change| (change.id, Some(change.can_take_back))),
+            );
+            drained.get() || seen.len() > before
+        });
+    }
 }
 
 fn point_orders_at(home: &Path, url: &str) {
@@ -1005,7 +1042,7 @@ fn mixes_window_actions_with_lost_answers_until_the_server_and_list_agree(cx: &m
     });
     machines.set_mode(Mode::Serve);
     desk.act(|view, _, cx| view.request_refresh_workspace(cx));
-    wait_saved(&mut desk, &machines, 0);
+    wait_drained(&mut desk, &machines);
     let show = |snapshot: cadet_desktop::service::ProjectSnapshot| {
         snapshot
             .tasks
