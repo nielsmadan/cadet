@@ -1,5 +1,5 @@
 use crate::support::desk::{Desk, WORK, draft, today};
-use crate::support::{Machines, write_project};
+use crate::support::{CachedTaskReadFault, Machines, write_project};
 use cadet_app::{
     TaskChanges,
     outbox::{Outbox, ProblemResolution},
@@ -1188,16 +1188,7 @@ fn sync_page_gates_drop_until_server_value_loads_and_retries_without_auto_resolu
     desk.click("titlebar-sync-status");
     wait_selector(&mut desk, "initial server comparison", &avail_selector);
 
-    // Corrupt SQLite triggers a real read error on every platform, including root runners.
-    let index_files = ["index.db", "index.db-wal", "index.db-shm"];
-    for name in index_files {
-        let path = machines.mac().join(name);
-        if path.exists() {
-            std::fs::rename(&path, machines.mac().join(format!("{name}.backup"))).unwrap();
-        }
-    }
-    let index_db = machines.mac().join("index.db");
-    std::fs::write(&index_db, b"not a sqlite database").unwrap();
+    let read_fault = CachedTaskReadFault::inject(&machines.mac(), WORK, &task.uid);
 
     wait_selector(&mut desk, "errored server comparison", &error_selector);
     assert!(has_bounds(&mut desk, &retry_load_id));
@@ -1216,16 +1207,7 @@ fn sync_page_gates_drop_until_server_value_loads_and_retries_without_auto_resolu
     desk.click(&copy_mine_id);
     assert_eq!(clipboard_text(&desk).as_deref(), Some(mine_body));
 
-    for name in index_files {
-        let path = machines.mac().join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).unwrap();
-        }
-        let backup = machines.mac().join(format!("{name}.backup"));
-        if backup.exists() {
-            std::fs::rename(&backup, &path).unwrap();
-        }
-    }
+    read_fault.restore();
     desk.click(&retry_load_id);
     wait_selector(&mut desk, "recovered server comparison", &avail_selector);
 

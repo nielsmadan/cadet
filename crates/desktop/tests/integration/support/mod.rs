@@ -372,3 +372,286 @@ async fn rewrite_config(response: Response, from: &str, to: &str) -> Response {
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(json.replace(from, to)))
 }
+
+const FAULT_CREATED_TIMESTAMP: &str = "not-a-timestamp";
+
+// Invalidates only the target row's created timestamp so ServerTasks::read returns a malformed-cache error.
+pub struct CachedTaskReadFault {
+    index_path: PathBuf,
+    project: String,
+    uid: String,
+    original_created: String,
+}
+
+fn open_index_rw(index_path: &Path, purpose: &str) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_with_flags(
+        index_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap_or_else(|err| panic!("open {} for {purpose}: {err}", index_path.display()));
+    conn.busy_timeout(Duration::from_secs(15))
+        .unwrap_or_else(|err| panic!("busy_timeout {}: {err}", index_path.display()));
+    conn
+}
+
+fn begin_immediate<'a>(
+    conn: &'a mut rusqlite::Connection,
+    index_path: &Path,
+    purpose: &str,
+) -> rusqlite::Transaction<'a> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap_or_else(|err| panic!("begin {purpose} on {}: {err}", index_path.display()))
+}
+
+impl CachedTaskReadFault {
+    pub fn inject(home: &Path, project: &str, uid: &str) -> Self {
+        let index_path = home.join("index.db");
+        let mut conn = open_index_rw(&index_path, "read fault");
+        let tx = begin_immediate(&mut conn, &index_path, "read fault");
+        let original_created: String = tx
+            .query_row(
+                "SELECT created FROM tasks WHERE project = ?1 AND uid = ?2",
+                rusqlite::params![project, uid],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "select created for {project}/{uid} in {}: {err}",
+                    index_path.display()
+                )
+            });
+        assert_ne!(
+            original_created,
+            FAULT_CREATED_TIMESTAMP,
+            "double-injected read fault for {project}/{uid} in {}",
+            index_path.display()
+        );
+        let updated = tx
+            .execute(
+                "UPDATE tasks SET created = ?1 WHERE project = ?2 AND uid = ?3",
+                rusqlite::params![FAULT_CREATED_TIMESTAMP, project, uid],
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "inject read fault for {project}/{uid} in {}: {err}",
+                    index_path.display()
+                )
+            });
+        assert_eq!(
+            updated,
+            1,
+            "inject read fault for {project}/{uid} in {}: expected 1 row, updated {updated}",
+            index_path.display()
+        );
+        tx.commit()
+            .unwrap_or_else(|err| panic!("commit read fault on {}: {err}", index_path.display()));
+        Self {
+            index_path,
+            project: project.to_owned(),
+            uid: uid.to_owned(),
+            original_created,
+        }
+    }
+
+    pub fn restore(self) {
+        let mut conn = open_index_rw(&self.index_path, "read fault restore");
+        let tx = begin_immediate(&mut conn, &self.index_path, "read fault restore");
+        let updated = tx
+            .execute(
+                "UPDATE tasks SET created = ?1 WHERE project = ?2 AND uid = ?3 AND created = ?4",
+                rusqlite::params![
+                    self.original_created,
+                    self.project,
+                    self.uid,
+                    FAULT_CREATED_TIMESTAMP
+                ],
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "restore read fault for {}/{} in {}: {err}",
+                    self.project,
+                    self.uid,
+                    self.index_path.display()
+                )
+            });
+        assert_eq!(
+            updated,
+            1,
+            "restore read fault for {}/{} in {}: expected 1 faulted row, updated {updated}",
+            self.project,
+            self.uid,
+            self.index_path.display()
+        );
+        tx.commit().unwrap_or_else(|err| {
+            panic!(
+                "commit read fault restore on {}: {err}",
+                self.index_path.display()
+            )
+        });
+    }
+}
+
+fn synthetic_cached_task(
+    uid: &str,
+    key_num: u32,
+    title: &str,
+    ts: jiff::Timestamp,
+) -> cadet_core::Task {
+    cadet_core::Task {
+        uid: cadet_core::TaskUid::parse(uid).unwrap(),
+        key: cadet_core::TaskKey::new("WRK", key_num),
+        title: title.into(),
+        state: "todo".into(),
+        created: ts,
+        updated: ts,
+        due: None,
+        priority: cadet_core::Priority::default(),
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        parent: None,
+        fields: std::collections::BTreeMap::new(),
+        body: format!("body for {title}"),
+    }
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "<non-string panic>".into())
+}
+
+#[test]
+fn cached_task_read_fault_triggers_real_read_error_and_restores_with_live_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let index_path = dir.path().join("index.db");
+    let live = cadet_store_sqlite::SqliteIndex::open(&index_path).unwrap();
+    let ts: jiff::Timestamp = "2026-08-10T09:00:00Z".parse().unwrap();
+    let later_ts: jiff::Timestamp = "2026-08-10T10:00:00Z".parse().unwrap();
+    let target = synthetic_cached_task("01J00000000000000000000001", 1, "Target", ts);
+    let unrelated = synthetic_cached_task("01J00000000000000000000002", 2, "Unrelated", ts);
+    let concurrent = synthetic_cached_task("01J00000000000000000000003", 3, "Concurrent", later_ts);
+    live.cache_upsert_tasks("studio/work", &[target.clone(), unrelated.clone()])
+        .unwrap();
+
+    let fault = CachedTaskReadFault::inject(dir.path(), "studio/work", target.uid.as_str());
+    let err = live
+        .get_cached_task("studio/work", &target.uid)
+        .expect_err("faulted task must fail get_cached_task rather than returning None");
+    assert!(
+        matches!(err, cadet_store_sqlite::IndexError::Malformed(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        live.get_cached_task("studio/work", &unrelated.uid).unwrap(),
+        Some(unrelated.clone())
+    );
+    live.cache_upsert_tasks("studio/work", std::slice::from_ref(&concurrent))
+        .unwrap();
+
+    fault.restore();
+    assert_eq!(
+        live.get_cached_task("studio/work", &target.uid).unwrap(),
+        Some(target)
+    );
+    assert_eq!(
+        live.get_cached_task("studio/work", &unrelated.uid).unwrap(),
+        Some(unrelated)
+    );
+    assert_eq!(
+        live.get_cached_task("studio/work", &concurrent.uid)
+            .unwrap(),
+        Some(concurrent)
+    );
+}
+
+#[test]
+fn cached_task_read_fault_fails_for_missing_index() {
+    let missing_dir = tempfile::tempdir().unwrap();
+    let missing_db = missing_dir.path().join("index.db");
+    let err = std::panic::catch_unwind(|| {
+        CachedTaskReadFault::inject(
+            missing_dir.path(),
+            "studio/work",
+            "01J00000000000000000000001",
+        );
+    })
+    .expect_err("missing index.db must fail loudly");
+    let msg = panic_text(err);
+    assert!(msg.contains(&missing_db.display().to_string()), "{msg}");
+    assert!(
+        !missing_db.exists(),
+        "inject must not create missing index.db"
+    );
+}
+
+#[test]
+fn cached_task_read_fault_fails_for_missing_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let _index = cadet_store_sqlite::SqliteIndex::open(&db).unwrap();
+    let err = std::panic::catch_unwind(|| {
+        CachedTaskReadFault::inject(dir.path(), "studio/work", "01J00000000000000000000099");
+    })
+    .expect_err("missing task row must fail loudly");
+    let msg = panic_text(err);
+    assert!(msg.contains(&db.display().to_string()), "{msg}");
+}
+
+#[test]
+fn cached_task_read_fault_refuses_double_inject() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let index = cadet_store_sqlite::SqliteIndex::open(&db).unwrap();
+    let ts: jiff::Timestamp = "2026-08-10T09:00:00Z".parse().unwrap();
+    let target = synthetic_cached_task("01J00000000000000000000001", 1, "Target", ts);
+    index
+        .cache_upsert_tasks("studio/work", std::slice::from_ref(&target))
+        .unwrap();
+
+    let fault = CachedTaskReadFault::inject(dir.path(), "studio/work", target.uid.as_str());
+    let err = std::panic::catch_unwind(|| {
+        CachedTaskReadFault::inject(dir.path(), "studio/work", target.uid.as_str());
+    })
+    .expect_err("double-inject must fail loudly");
+    let msg = panic_text(err);
+    assert!(msg.contains(&db.display().to_string()), "{msg}");
+    fault.restore();
+    assert_eq!(
+        index.get_cached_task("studio/work", &target.uid).unwrap(),
+        Some(target)
+    );
+}
+
+#[test]
+fn cached_task_read_fault_restore_refuses_unexpected_row_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let index = cadet_store_sqlite::SqliteIndex::open(&db).unwrap();
+    let ts: jiff::Timestamp = "2026-08-10T09:00:00Z".parse().unwrap();
+    let target = synthetic_cached_task("01J00000000000000000000001", 1, "Target", ts);
+    index
+        .cache_upsert_tasks("studio/work", std::slice::from_ref(&target))
+        .unwrap();
+
+    let fault = CachedTaskReadFault::inject(dir.path(), "studio/work", target.uid.as_str());
+    let updated = cadet_core::Task {
+        created: "2026-08-11T09:00:00Z".parse().unwrap(),
+        ..target.clone()
+    };
+    index
+        .cache_upsert_tasks("studio/work", std::slice::from_ref(&updated))
+        .unwrap();
+
+    let err = std::panic::catch_unwind(|| fault.restore())
+        .expect_err("restore must refuse to overwrite a row changed while faulted");
+    let msg = panic_text(err);
+    assert!(msg.contains(&db.display().to_string()), "{msg}");
+    assert_eq!(
+        index.get_cached_task("studio/work", &target.uid).unwrap(),
+        Some(updated)
+    );
+}
