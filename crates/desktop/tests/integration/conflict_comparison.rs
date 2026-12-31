@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::Root;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const OWN: &str = "own";
 const SHELF: &str = "shelf";
@@ -85,30 +85,9 @@ fn open_sized_desk(
     desk
 }
 
-fn intern_selector(id: &str) -> &'static str {
-    static INTERNED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<&'static str>>,
-    > = std::sync::OnceLock::new();
-    let mut set = INTERNED
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-        .lock()
-        .unwrap();
-    if let Some(&existing) = set.get(id) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(id.to_owned().into_boxed_str());
-    set.insert(leaked);
-    leaked
-}
-
 fn assert_button_in_viewport(desk: &mut Desk, id: &str, viewport: Size<Pixels>) {
-    desk.cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
     let bounds = desk
-        .cx
-        .debug_bounds(intern_selector(id))
+        .control_bounds(id)
         .unwrap_or_else(|| panic!("expected `{id}` to be rendered"));
     assert!(
         bounds.size.width > px(0.) && bounds.size.height > px(0.),
@@ -124,27 +103,11 @@ fn assert_button_in_viewport(desk: &mut Desk, id: &str, viewport: Size<Pixels>) 
 }
 
 fn has_bounds(desk: &mut Desk, id: &str) -> bool {
-    desk.cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
-    });
-    desk.cx.debug_bounds(intern_selector(id)).is_some()
+    desk.control_bounds(id).is_some()
 }
 
 fn wait_selector(desk: &mut Desk, what: &str, id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        desk.cx.run_until_parked();
-        if has_bounds(desk, id) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what} (`{id}`): {}",
-            desk.describe()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    desk.wait_control_for(what, id, Duration::from_secs(15));
 }
 
 fn own_markdown_file(machines: &Machines) -> PathBuf {
@@ -432,6 +395,7 @@ fn sync_page_conflict_copies_both_versions_handles_missing_server_and_resolves(
         .find(|issue| issue.retry_action == Some(ProblemResolution::UseMine))
         .unwrap();
 
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,
@@ -504,6 +468,7 @@ fn sync_page_conflict_copies_both_versions_handles_missing_server_and_resolves(
         .find(|issue| issue.change.task().uid.as_str() == del_ref.uid)
         .unwrap();
 
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,
@@ -572,6 +537,7 @@ fn sync_page_conflict_copies_both_versions_handles_missing_server_and_resolves(
         .find(|issue| issue.change.task().uid.as_str() == second_ref.uid)
         .unwrap();
 
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,
@@ -741,6 +707,7 @@ fn small_window_keeps_all_conflict_actions_reachable_on_both_surfaces(cx: &mut T
     });
     let issue = queue.problems().unwrap().remove(0);
 
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,
@@ -756,7 +723,7 @@ fn small_window_keeps_all_conflict_actions_reachable_on_both_surfaces(cx: &mut T
         assert_button_in_viewport(&mut desk, button, viewport);
     }
 
-    let bounds = desk.cx.debug_bounds(intern_selector(&copy_other)).unwrap();
+    let bounds = desk.control_bounds(&copy_other).unwrap();
     desk.cx
         .simulate_click(bounds.center(), Modifiers::default());
     desk.cx.run_until_parked();
@@ -1217,6 +1184,7 @@ fn sync_page_gates_drop_until_server_value_loads_and_retries_without_auto_resolu
     let copy_mine_id = format!("sync-conflict-{}-copy-mine", issue.id.as_str());
     let copy_other_id = format!("sync-conflict-{}-copy-other", issue.id.as_str());
 
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(&mut desk, "initial server comparison", &avail_selector);
 
@@ -1346,6 +1314,7 @@ fn sync_page_gates_drop_until_server_value_loads_and_retries_without_auto_resolu
         .into_iter()
         .find(|problem| problem.change.task().uid.as_str() == kept_ref.uid)
         .unwrap();
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,
@@ -1398,6 +1367,7 @@ fn sync_page_gates_drop_until_server_value_loads_and_retries_without_auto_resolu
         .into_iter()
         .find(|problem| problem.change.task().uid.as_str() == single_ref.uid)
         .unwrap();
+    desk.wait_control("titlebar-sync-status");
     desk.click("titlebar-sync-status");
     wait_selector(
         &mut desk,

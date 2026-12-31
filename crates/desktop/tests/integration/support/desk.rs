@@ -5,7 +5,8 @@ use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
 use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
 use cadet_desktop::window::{CadetWindow, MainWindowController};
 use gpui::{
-    AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext,
+    VisualTestContext,
 };
 use gpui_component::Root;
 use std::rc::Rc;
@@ -37,6 +38,22 @@ pub fn draft(title: &str) -> CreateDraft {
         title: title.into(),
         ..Default::default()
     }
+}
+
+fn intern_selector(id: &str) -> &'static str {
+    static INTERNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    > = std::sync::OnceLock::new();
+    let mut set = INTERNED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap();
+    if let Some(&existing) = set.get(id) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(id.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
 }
 
 pub struct Desk {
@@ -241,13 +258,26 @@ impl Desk {
         self.cx.run_until_parked();
     }
 
-    pub fn click(&mut self, id: &str) {
+    pub fn control_bounds(&mut self, id: &str) -> Option<Bounds<Pixels>> {
         self.cx.update(|window, cx| {
             window.refresh();
             let _ = window.draw(cx);
         });
-        let id: &'static str = Box::leak(id.to_string().into_boxed_str());
-        let bounds = self.cx.debug_bounds(id).expect(id);
+        self.cx.debug_bounds(intern_selector(id))
+    }
+
+    pub fn wait_control(&mut self, id: &str) {
+        self.wait_control_for("the control", id, Duration::from_secs(25));
+    }
+
+    pub fn wait_control_for(&mut self, what: &str, id: &str, limit: Duration) {
+        self.wait_until(&format!("{what} (`{id}`)"), limit, |desk| {
+            desk.control_bounds(id).is_some()
+        });
+    }
+
+    pub fn click(&mut self, id: &str) {
+        let bounds = self.control_bounds(id).expect(id);
         self.cx
             .simulate_click(bounds.center(), Modifiers::default());
         self.cx.run_until_parked();

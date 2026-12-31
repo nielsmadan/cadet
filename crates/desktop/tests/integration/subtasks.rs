@@ -588,6 +588,7 @@ fn server_links_and_refusals_use_client_keys_across_projects(cx: &mut TestAppCon
     assert_eq!(issue.change.task().uid.as_str(), parent.uid);
     desk.wait_task(WORK, "Prepare a guide");
     desk.click("titlebar-sync-status");
+    desk.wait_control(&format!("sync-drop-{}", issue.id.as_str()));
     let remote = desk.read(|w| {
         w.model()
             .project_snapshot(WORK)
