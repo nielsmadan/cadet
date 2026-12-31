@@ -622,6 +622,8 @@ persist theirs in `meta.high_water`, and standalone servers store theirs in `pro
 | `key_reservations` | Key numbers `cadet-server` handed out that no task uses yet |
 | `snapshots` | Hash and sequence number of the last snapshot `cadet-server` sent |
 | `source_listings`, `source_projects` | When each configured source last answered, from which URL, and the projects it has listed. A listing from another URL is ignored |
+| `source_streams`, `source_stream_records` | For a source with one change stream per account: the provider's records, and the checkpoint they stand for. One transaction writes the records, the rows of every affected project and the checkpoint, and only if no other process has moved the stream on since the request started and the source is still configured. Forgetting a project clears the checkpoint, so the next refresh reads everything once |
+| `source_waits` | Until when a provider asked not to be contacted again, one row per account |
 | `syncs` | When a remote project's rows last matched its server |
 
 When a project's registry entry points at another backend, path or URL, or a local-db file is
@@ -634,7 +636,7 @@ immediately.
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes a project's task, cache, and reconcile
 tables while keeping `high_water`, `sources`, and `snapshots` (as well as the source-level
-`source_listings` and `source_projects` tables); `SqliteIndex::purge_project` removes every
+`source_listings`, `source_projects` and `source_stream*` tables); `SqliteIndex::purge_project` removes every
 per-project table including `high_water`, `sources`, `snapshots`, and `project_configs` when
 `cadet project rm` forgets a project. Deleting `index.db` is the user-facing rebuild.
 
