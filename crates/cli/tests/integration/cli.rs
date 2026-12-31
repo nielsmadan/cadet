@@ -2471,6 +2471,30 @@ fn add_set_due_empty_is_rejected_as_nothing_to_clear() {
         .stderr(predicates::str::contains("cannot clear").and(predicates::str::contains("due")));
 }
 
+#[test]
+fn add_refuses_to_clear_a_field_default_and_says_what_to_do() {
+    let h = project_harness();
+    let config = h.vault.path().join("project.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[fields]]\nname = \"origin\"\ntype = \"string\"\ndefault = \"app\"\n\n\
+             [[fields]]\nname = \"team\"\ntype = \"string\"\nrequired = true\ndefault = \"core\"\n"
+        ),
+    )
+    .unwrap();
+    for (assignment, advice) in [
+        ("origin=", "run `cadet set <key> origin=`"),
+        ("team=", "give a value to replace its default"),
+    ] {
+        h.cadet(&["add", "x", "--set", assignment])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(advice));
+    }
+}
+
 /// Also-do: `--priority` is a clap `ValueEnum`, so its choices show in
 /// `--help` and an invalid value is rejected before the app even opens.
 #[test]

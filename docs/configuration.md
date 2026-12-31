@@ -491,7 +491,8 @@ due = "+7d"
 name = "size"
 type = "enum"
 values = ["s", "m", "l"]
-required = false
+required = true
+default = "m"
 ```
 
 - **`[project] prefix`** and **`[project] prefix_aliases`** form the keys (`WORK-12`). `prefix` is trimmed and must not be empty.
@@ -554,6 +555,24 @@ required = false
   a removed required field (`validate_task_edit`), so a pre-existing invalid value or newly added
   required field does not block claiming, moving, completing, linking, or repairing one field at a
   time.
+
+  `default` *(optional)* is the value a new task gets when none is given. Cadet writes it into the
+  task, so a later change of the default leaves existing tasks as they are. It has the type of the
+  field: a string for `string`, `text` and `enum`, a number, `true` or `false`, a list of strings,
+  or a fixed date (`2026-08-10`, quoted or not; relative dates such as `+7d` work only for
+  `[defaults] due`). A default that is empty, has another type or is not among the `values` of an
+  `enum` stops the project from loading and names the field.
+
+  - `cadet add` needs no `--set` for a required field with a default, and `cadet add --interactive`
+    offers it. The desktop app's New Task form shows required fields with their default selected.
+    Optional fields get their default without being shown; clear one afterwards with
+    `cadet set <key> <field>=`.
+  - Only new tasks get defaults. Edits, hand-written files that Cadet adopts, and transfers do
+    not: a transfer into a project whose required field the task lacks is refused, also when the
+    field has a default.
+  - `cadet-server` adds missing defaults to tasks created by older clients
+    ([server.md](server.md#client-versions)). Earlier versions of Cadet ignore `default` and leave
+    it in the file.
 
 `cadet done` (and marking a task done in `cadet-desktop`) uses `done` when `done` is in
 `workflow.terminal`, otherwise the sole terminal state. When several terminal states remain,

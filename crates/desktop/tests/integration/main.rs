@@ -6,6 +6,7 @@ mod adapters;
 mod completion;
 mod conflict_comparison;
 mod e2e;
+mod field_defaults;
 mod leave;
 mod shared_edits;
 mod sources;

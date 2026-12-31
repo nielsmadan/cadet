@@ -191,7 +191,7 @@ impl App {
                 Ok(revision(&current))
             }
             None if write.transfer_from.is_none()
-                && revision(&write.task) == revision(&current) =>
+                && self.is_repeated_create(&write.task, &current)? =>
             {
                 Ok(revision(&current))
             }
@@ -293,6 +293,19 @@ impl App {
         }))
     }
 
+    fn is_repeated_create(&self, sent: &Task, stored: &Task) -> Result<bool, AppError> {
+        let stored = revision(stored);
+        if revision(sent) == stored {
+            return Ok(true);
+        }
+        let mut filled = sent.clone();
+        filled.fields = self
+            .backend
+            .load_project()?
+            .with_field_defaults(filled.fields);
+        Ok(revision(&filled) == stored)
+    }
+
     fn create_for_client(
         &self,
         mut task: Task,
@@ -317,6 +330,9 @@ impl App {
         let cfg = self.backend.load_project()?;
         task.renumbered_from = None;
         task.possible_duplicate_of = None;
+        if transfer_from.is_none() {
+            task.fields = cfg.with_field_defaults(task.fields);
+        }
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;

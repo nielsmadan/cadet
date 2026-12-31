@@ -1,6 +1,9 @@
 use crate::error::CoreError;
-use crate::model::{Priority, TaskKey};
+use crate::fieldparse::reject_newlines;
+use crate::model::{FieldValue, Priority, TaskKey};
 use crate::pathfilter::TaskPathFilter;
+use crate::validate::{expected_type, validate_field_value};
+use std::collections::BTreeMap;
 
 pub const RESERVED_FIELDS: &[&str] = &[
     "uid",
@@ -37,6 +40,89 @@ pub struct FieldDef {
     pub name: String,
     pub ty: FieldType,
     pub required: bool,
+    pub default: Option<FieldValue>,
+}
+
+impl FieldDef {
+    fn with_default(self, item: Option<&toml_edit::Item>) -> Result<Self, CoreError> {
+        let Some(item) = item else {
+            return Ok(self);
+        };
+        let default = self
+            .parse_default(item)
+            .map_err(|e| CoreError::ConfigParse(format!("invalid `default`: {e}")))?;
+        Ok(Self {
+            default: Some(default),
+            ..self
+        })
+    }
+
+    fn parse_default(&self, item: &toml_edit::Item) -> Result<FieldValue, CoreError> {
+        let expects = |expected: String| CoreError::FieldType {
+            field: self.name.clone(),
+            expected,
+        };
+        let mismatch = || {
+            let found = item.as_value().map_or_else(
+                || item.type_name().to_string(),
+                |value| value.clone().decorated("", "").to_string(),
+            );
+            expects(format!("{} (got `{found}`)", expected_type(&self.ty)))
+        };
+        let value = match &self.ty {
+            FieldType::Str | FieldType::Text | FieldType::Enum(_) => {
+                item.as_str().map(|s| FieldValue::Str(s.to_string()))
+            }
+            FieldType::Int => item.as_integer().map(FieldValue::Int),
+            FieldType::Float => item
+                .as_float()
+                .or_else(|| item.as_integer().map(|n| n as f64))
+                .map(FieldValue::Float),
+            FieldType::Bool => item.as_bool().map(FieldValue::Bool),
+            FieldType::Date | FieldType::DateTime => item
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| item.as_datetime().map(ToString::to_string))
+                .map(FieldValue::Date),
+            FieldType::ListStr => item
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|entry| entry.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .map(FieldValue::List),
+        }
+        .ok_or_else(mismatch)?;
+        let texts: Option<&[String]> = match &value {
+            FieldValue::Str(s) => Some(std::slice::from_ref(s)),
+            FieldValue::List(items) => Some(items),
+            _ => None,
+        };
+        if let Some(texts) = texts {
+            if texts.is_empty() || texts.iter().any(|s| s.trim().is_empty()) {
+                return Err(expects("a default that is not empty".into()));
+            }
+            if self.ty != FieldType::Text {
+                for text in texts {
+                    reject_newlines(&self.name, text)?;
+                }
+            }
+        }
+        validate_field_value(self, &value)?;
+        Ok(value)
+    }
+}
+
+fn default_to_toml(value: &FieldValue) -> toml_edit::Item {
+    match value {
+        FieldValue::Str(s) | FieldValue::Date(s) => toml_edit::value(s.as_str()),
+        FieldValue::Int(n) => toml_edit::value(*n),
+        FieldValue::Float(n) => toml_edit::value(*n),
+        FieldValue::Bool(b) => toml_edit::value(*b),
+        FieldValue::List(items) => toml_edit::value(to_array(items)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -572,11 +658,13 @@ impl ProjectConfig {
                         });
                     }
                 };
-                fields.push(FieldDef {
+                let def = FieldDef {
                     name,
                     ty,
                     required: t.get("required").and_then(|v| v.as_bool()).unwrap_or(false),
-                });
+                    default: None,
+                };
+                fields.push(def.with_default(t.get("default"))?);
             }
         }
 
@@ -649,6 +737,17 @@ impl ProjectConfig {
             .then(|| TaskKey::new(self.prefix.clone(), key.number))
     }
 
+    pub fn with_field_defaults(
+        &self,
+        given: BTreeMap<String, FieldValue>,
+    ) -> BTreeMap<String, FieldValue> {
+        self.fields
+            .iter()
+            .filter_map(|def| Some((def.name.clone(), def.default.clone()?)))
+            .chain(given)
+            .collect()
+    }
+
     pub fn render_toml(&self) -> String {
         let mut doc = toml_edit::DocumentMut::new();
 
@@ -715,6 +814,9 @@ impl ProjectConfig {
                 }
                 if def.required {
                     t["required"] = toml_edit::value(true);
+                }
+                if let Some(default) = &def.default {
+                    t["default"] = default_to_toml(default);
                 }
                 arr.push(t);
             }
@@ -1024,51 +1126,61 @@ doing = ["done"]
                     name: "s".into(),
                     ty: FieldType::Str,
                     required: true,
+                    default: None,
                 },
                 FieldDef {
                     name: "t".into(),
                     ty: FieldType::Text,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "i".into(),
                     ty: FieldType::Int,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "f".into(),
                     ty: FieldType::Float,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "b".into(),
                     ty: FieldType::Bool,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "d".into(),
                     ty: FieldType::Date,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "dt".into(),
                     ty: FieldType::DateTime,
                     required: false,
+                    default: None,
                 },
                 FieldDef {
                     name: "e".into(),
                     ty: FieldType::Enum(vec!["alpha".into(), "beta".into()]),
                     required: true,
+                    default: None,
                 },
                 FieldDef {
                     name: "l".into(),
                     ty: FieldType::ListStr,
                     required: true,
+                    default: None,
                 },
                 FieldDef {
                     name: "hold_reason".into(),
                     ty: FieldType::Text,
                     required: false,
+                    default: None,
                 },
             ],
             require_hold_reason: true,
@@ -1217,5 +1329,110 @@ default = "normal"
                 "expected invalid aliases to fail: {bad}"
             );
         }
+    }
+
+    fn with_field(field: &str) -> Result<ProjectConfig, CoreError> {
+        ProjectConfig::parse(&format!("{SAMPLE}\n[[fields]]\nname = \"f\"\n{field}\n"))
+    }
+
+    #[test]
+    fn field_defaults_of_every_type_are_read_and_survive_rendering() {
+        let text = |s: &str| FieldValue::Str(s.into());
+        for (field, expected) in [
+            ("type = \"str\"\ndefault = \"a: b\"", text("a: b")),
+            ("type = \"text\"\ndefault = \"one\\ntwo\"", text("one\ntwo")),
+            (
+                "type = \"enum\"\nvalues = [\"yes\", \"no\"]\ndefault = \"no\"",
+                text("no"),
+            ),
+            ("type = \"int\"\ndefault = 3", FieldValue::Int(3)),
+            ("type = \"float\"\ndefault = 2", FieldValue::Float(2.0)),
+            ("type = \"bool\"\ndefault = false", FieldValue::Bool(false)),
+            (
+                "type = \"date\"\ndefault = 2026-08-10",
+                FieldValue::Date("2026-08-10".into()),
+            ),
+            (
+                "type = \"datetime\"\ndefault = \"2026-08-10T12:00:00Z\"",
+                FieldValue::Date("2026-08-10T12:00:00Z".into()),
+            ),
+            (
+                "type = \"list<string>\"\ndefault = [\"a\", \"b, c\"]",
+                FieldValue::List(vec!["a".into(), "b, c".into()]),
+            ),
+        ] {
+            let cfg = with_field(field).unwrap_or_else(|e| panic!("{field}: {e}"));
+            assert_eq!(cfg.fields[1].default, Some(expected), "{field}");
+            assert_eq!(
+                ProjectConfig::parse(&cfg.render_toml()).unwrap(),
+                cfg,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_default_that_does_not_fit_its_field_is_refused() {
+        for (field, reason) in [
+            (
+                "type = \"enum\"\nvalues = [\"yes\", \"no\"]\ndefault = \"maybe\"",
+                "field `f` expects one of: yes, no (got `maybe`)",
+            ),
+            (
+                "type = \"bool\"\ndefault = \"yes\" # note",
+                "field `f` expects true or false (got `\"yes\"`)",
+            ),
+            (
+                "type = \"int\"\ndefault = 1.5",
+                "field `f` expects a whole number (got `1.5`)",
+            ),
+            (
+                "type = \"float\"\ndefault = nan",
+                "field `f` expects a finite number",
+            ),
+            (
+                "type = \"date\"\ndefault = \"+7d\"",
+                "field `f` is not a valid date: `+7d`",
+            ),
+            (
+                "type = \"str\"\ndefault = \"a\\nb\"",
+                "field `f` expects text without newlines",
+            ),
+            (
+                "type = \"str\"\ndefault = \" \"",
+                "field `f` expects a default that is not empty",
+            ),
+            (
+                "type = \"list<string>\"\ndefault = []",
+                "field `f` expects a default that is not empty",
+            ),
+            (
+                "type = \"list<string>\"\ndefault = [\"a\", 1]",
+                "field `f` expects a list of strings",
+            ),
+        ] {
+            let error = with_field(field).unwrap_err().to_string();
+            assert!(
+                error.contains("invalid `default`") && error.contains(reason),
+                "{field}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_defaults_fill_only_values_that_were_not_given() {
+        let cfg = ProjectConfig::parse(&format!(
+            "{SAMPLE}default = \"admin\"\n[[fields]]\nname = \"points\"\ntype = \"int\"\ndefault = 1\n\
+             [[fields]]\nname = \"note\"\ntype = \"str\"\n"
+        ))
+        .unwrap();
+        let given = BTreeMap::from([("category".to_string(), FieldValue::Str("shopping".into()))]);
+        assert_eq!(
+            cfg.with_field_defaults(given),
+            BTreeMap::from([
+                ("category".to_string(), FieldValue::Str("shopping".into())),
+                ("points".to_string(), FieldValue::Int(1)),
+            ])
+        );
     }
 }

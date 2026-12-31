@@ -198,6 +198,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Before storage/version metadata | Current | Works. Older clients ignore `storage` on `ProjectSummaryDto` / `ProjectConfigResponse` and ignore the `X-Cadet-Version` response header |
 | Current | Before storage/version metadata | Works. Absent `storage` or `X-Cadet-Version`, or an unfamiliar `storage` value from a newer server, displays as `unknown` in `cadet source ls` and the desktop app |
 | Before individual identities | Configured projects with `[[identities]]` | Works for ordinary reads and writes. Under an individual or automated login, `GET …/config` without `?identity_bound=true` returns `checks_operations: false`, so legacy clients refuse to send unbound queued outbox writes (and `claim` with prerequisites prints its non-recheck warning); shared `CADET_SERVER_TOKEN` logins keep `checks_operations: true` |
+| Before field defaults | Current | Works. The client ignores `default` and keeps asking for a required field, or refusing a task without it. The server stores the default of an optional field the client left out. If the server's answer is lost, `cadet add` then reports that the change may have been saved instead of confirming it, so check with `cadet show` before adding the task again |
+| Current | Before field defaults | Works. The client sends the default as part of the new task; the server ignores `default` in `project.toml` |
 
 ## Architecture
 
@@ -435,6 +437,13 @@ sent with a task `PUT`, and `ProjectConfigResponse.supports_transfer` tells a cl
 server handles `PutTaskRequest.transfer_from` (idempotent create ignoring key number, key
 reallocation if the reserved key was taken meanwhile, duplicate-UID rejection across projects,
 and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`. `ProjectConfigResponse.supports_parent` tells a client that the server stores and validates `parent` links (with `parent_aware` and `allow_open_sub_tasks` on `PUT`, and `parent_aware` on `DELETE`); a standalone database stores parent links in a `task_parents` side table so rolling back to an older server binary keeps parent rows intact on edits.
+
+On a standalone database, a task `PUT` without `expected_revision` replaces an existing task, and a
+declared field it leaves out is cleared. Field defaults are added only while the UID does not exist
+yet: a create that is sent again looks the same as a request to clear the field, so the second one
+removes a default that the first one stored. After a lost answer, read the task by its UID before
+sending the create again, and edit with `expected_revision` and every field value that should stay.
+A configured server recognises a repeated create and answers with the stored revision.
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
 requests of one command. Configured Markdown projects record it, so one `cadet undo` (once

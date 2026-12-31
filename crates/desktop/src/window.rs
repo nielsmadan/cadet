@@ -10471,6 +10471,263 @@ type = "list<string>"
         );
     }
 
+    fn home_with_fields(dir: &std::path::Path, projects: &[(&str, &str)]) -> PathBuf {
+        let home = dir.join("cadet");
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        for (id, fields) in projects {
+            let store = dir.join(id);
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(
+                store.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{}\"\n\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n{fields}",
+                    id.to_uppercase()
+                ),
+            )
+            .unwrap();
+            reg.upsert_project(Project {
+                id: (*id).into(),
+                path: Some(store),
+                place: None,
+                backend: BackendKind::Markdown,
+                url: None,
+                remote_project: None,
+                token_env: None,
+                source: None,
+                dirs: vec![],
+            });
+        }
+        reg.set_default(projects[0].0).unwrap();
+        reg.save().unwrap();
+        home
+    }
+
+    fn stored_fields(
+        home: &std::path::Path,
+        project: &str,
+        title: &str,
+    ) -> std::collections::BTreeMap<String, FieldValue> {
+        let svc = CadetService::new(home.to_path_buf());
+        let snap = svc.load_project(project, test_today()).unwrap();
+        let row = snap
+            .tasks
+            .iter()
+            .find(|t| t.summary.title == title)
+            .unwrap();
+        svc.load_task_detail(project, &row.summary.uid)
+            .unwrap()
+            .task
+            .fields
+    }
+
+    #[gpui::test]
+    fn quick_create_prefills_required_fields_from_their_defaults(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_fields(
+            dir.path(),
+            &[(
+                "rq",
+                "[[fields]]\nname = \"kind\"\ntype = \"enum\"\nvalues = [\"bug\", \"feat\"]\nrequired = true\ndefault = \"feat\"\n\n\
+                 [[fields]]\nname = \"points\"\ntype = \"int\"\nrequired = true\ndefault = 2\n\n\
+                 [[fields]]\nname = \"approved\"\ntype = \"bool\"\nrequired = true\ndefault = false\n\n\
+                 [[fields]]\nname = \"areas\"\ntype = \"list<string>\"\nrequired = true\ndefault = [\"a, b\", \"c\"]\n\n\
+                 [[fields]]\nname = \"origin\"\ntype = \"str\"\ndefault = \"app\"\n",
+            )],
+        );
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        assert!(!modal.read_with(&vcx, |m, cx| m.has_form_text(cx)));
+
+        vcx.update(|_, cx| modal.update(cx, |m, cx| m.set_create_more(true, cx)));
+        vcx.simulate_input("Plain");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            modal.read_with(vcx, |m, _| m.status_notice() == Some("Created RQ-1"))
+        });
+
+        vcx.simulate_input("Changed");
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_required_enum("kind", "bug", cx);
+                m.required_field_input("points")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("5", window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            modal.read_with(vcx, |m, _| m.status_notice() == Some("Created RQ-2"))
+        });
+
+        let expected = |kind: &str, points: i64| {
+            std::collections::BTreeMap::from([
+                ("approved".to_string(), FieldValue::Bool(false)),
+                (
+                    "areas".to_string(),
+                    FieldValue::List(vec!["a, b".into(), "c".into()]),
+                ),
+                ("kind".to_string(), FieldValue::Str(kind.into())),
+                ("origin".to_string(), FieldValue::Str("app".into())),
+                ("points".to_string(), FieldValue::Int(points)),
+            ])
+        };
+        assert_eq!(stored_fields(&home, "rq", "Plain"), expected("feat", 2));
+        assert_eq!(stored_fields(&home, "rq", "Changed"), expected("bug", 5));
+    }
+
+    #[gpui::test]
+    fn quick_create_stores_untouched_text_number_and_date_defaults_exactly(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_fields(
+            dir.path(),
+            &[(
+                "rq",
+                "[[fields]]\nname = \"label\"\ntype = \"string\"\nrequired = true\ndefault = \"a\\tb\"\n\n\
+                 [[fields]]\nname = \"notes\"\ntype = \"text\"\nrequired = true\ndefault = \"one\\n\\ttwo\"\n\n\
+                 [[fields]]\nname = \"ratio\"\ntype = \"float\"\nrequired = true\ndefault = 2\n\n\
+                 [[fields]]\nname = \"day\"\ntype = \"date\"\nrequired = true\ndefault = 2026-08-10\n\n\
+                 [[fields]]\nname = \"at\"\ntype = \"datetime\"\nrequired = true\ndefault = \"2026-08-10T14:30:00Z\"\n",
+            )],
+        );
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        assert!(!modal.read_with(&vcx, |m, cx| m.has_form_text(cx)));
+
+        vcx.simulate_input("Plain");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.quick_create_view().is_none())
+        });
+
+        assert_eq!(
+            stored_fields(&home, "rq", "Plain"),
+            std::collections::BTreeMap::from([
+                (
+                    "at".to_string(),
+                    FieldValue::Date("2026-08-10T14:30:00Z".into())
+                ),
+                ("day".to_string(), FieldValue::Date("2026-08-10".into())),
+                ("label".to_string(), FieldValue::Str("a\tb".into())),
+                ("notes".to_string(), FieldValue::Str("one\n\ttwo".into())),
+                ("ratio".to_string(), FieldValue::Float(2.0)),
+            ])
+        );
+    }
+
+    #[gpui::test]
+    fn quick_create_refuses_a_cleared_default_of_a_required_field(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_fields(
+            dir.path(),
+            &[(
+                "rq",
+                "[[fields]]\nname = \"team\"\ntype = \"string\"\nrequired = true\ndefault = \"core\"\n",
+            )],
+        );
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+
+        vcx.simulate_input("Cleared");
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.required_field_input("team")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                m.submit(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m
+                .required_field_error("team")
+                .map(str::to_string)),
+            Some("Required field.".into())
+        );
+    }
+
+    #[gpui::test]
+    fn quick_create_counts_a_changed_default_as_entered_text(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_fields(
+            dir.path(),
+            &[(
+                "rq",
+                "[[fields]]\nname = \"team\"\ntype = \"string\"\nrequired = true\ndefault = \"core\"\n",
+            )],
+        );
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+
+        vcx.update(|window, cx| {
+            modal
+                .read(cx)
+                .required_field_input("team")
+                .unwrap()
+                .clone()
+                .update(cx, |s, cx| s.set_value("web", window, cx));
+        });
+
+        assert!(modal.read_with(&vcx, |m, cx| m.has_form_text(cx)));
+    }
+
+    #[gpui::test]
+    fn quick_create_shows_the_default_of_the_project_it_is_switched_to(cx: &mut TestAppContext) {
+        let team = |default: &str| {
+            format!(
+                "[[fields]]\nname = \"team\"\ntype = \"string\"\nrequired = true\ndefault = \"{default}\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_fields(dir.path(), &[("aa", &team("core")), ("bb", &team("web"))]);
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        let shown = |vcx: &VisualTestContext| {
+            modal.read_with(vcx, |m, cx| {
+                m.required_field_input("team")
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        assert_eq!(shown(&vcx), "core");
+
+        vcx.update(|window, cx| modal.update(cx, |m, cx| m.select_project_by_id("bb", window, cx)));
+        vcx.run_until_parked();
+
+        assert_eq!(shown(&vcx), "web");
+        assert!(!modal.read_with(&vcx, |m, cx| m.has_form_text(cx)));
+    }
+
     #[gpui::test]
     fn quick_create_more_keeps_modal_open_clears_inputs_and_keeps_project(cx: &mut TestAppContext) {
         let (_dir, home, _, _) = seed_md_and_db();
@@ -12558,11 +12815,13 @@ type = "list<string>"
             name: "owner".into(),
             ty: cadet_core::FieldType::Str,
             required: false,
+            default: None,
         };
         let new_def = cadet_core::FieldDef {
             name: "owner".into(),
             ty: cadet_core::FieldType::Enum(vec!["alice".into(), "bob".into()]),
             required: false,
+            default: None,
         };
         let mut with_old_schema = read_v7.clone();
         with_old_schema.config.fields.push(old_def);

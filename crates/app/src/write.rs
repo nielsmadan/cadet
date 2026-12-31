@@ -39,7 +39,7 @@ impl TaskDraft {
             possible_duplicate_of: None,
             depends_on: Vec::new(),
             parent: self.parent,
-            fields: self.fields,
+            fields: cfg.with_field_defaults(self.fields),
             body: self.body,
         }
     }

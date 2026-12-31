@@ -872,6 +872,7 @@ impl Storage for SqliteStorage {
                             sqlite_validate_parent_link(&tx, &task.uid, &task.key, parent_uid)?;
                         }
                     } else {
+                        task.fields = cfg.with_field_defaults(task.fields);
                         if !cfg.priorities.contains(&task.priority) {
                             return Err(StorageError::BadRequest(
                                 CoreError::UnknownPriority {

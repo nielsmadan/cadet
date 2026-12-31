@@ -224,9 +224,18 @@ fn resolve_seed(
                 fields.insert(name, value);
             }
             None => {
-                return Err(format!(
-                    "cannot clear `{name}` — there is nothing to clear on a new task"
-                ));
+                let def = cfg.fields.iter().find(|def| def.name == name);
+                return Err(match def.filter(|def| def.default.is_some()) {
+                    Some(def) if def.required => format!(
+                        "cannot clear `{name}` on a new task — it is required; give a value to replace its default"
+                    ),
+                    Some(_) => format!(
+                        "cannot clear `{name}` on a new task — it gets its default; add the task, then run `cadet set <key> {name}=`"
+                    ),
+                    None => {
+                        format!("cannot clear `{name}` — there is nothing to clear on a new task")
+                    }
+                });
             }
         }
     }
@@ -422,12 +431,22 @@ fn collect<R: BufRead, W: Write>(
         })
         .collect();
     for field in missing_fields {
+        let shown = field.default.as_ref().map(cadet_app::render_field_value);
         loop {
-            match ask(reader, writer, &format!("{} (required)", field.name), None)? {
+            match ask(
+                reader,
+                writer,
+                &format!("{} (required)", field.name),
+                shown.as_deref(),
+            )? {
                 PromptInput::Eof => return cancelled(writer),
-                PromptInput::DefaultAccepted => {
-                    show_error(writer, &format!("`{}` is required", field.name))?;
-                }
+                PromptInput::DefaultAccepted => match &field.default {
+                    Some(value) => {
+                        seed.fields.insert(field.name.clone(), value.clone());
+                        break;
+                    }
+                    None => show_error(writer, &format!("`{}` is required", field.name))?,
+                },
                 PromptInput::Value(raw) => match cadet_core::parse_field_value(field, &raw) {
                     Ok(value) => {
                         seed.fields.insert(field.name.clone(), value);
@@ -443,11 +462,9 @@ fn collect<R: BufRead, W: Write>(
 }
 
 fn validate_required_fields(seed: &Seed, cfg: &ProjectConfig) -> Result<(), String> {
-    if let Some(field) = cfg
-        .fields
-        .iter()
-        .find(|field| field.required && !seed.fields.contains_key(&field.name))
-    {
+    if let Some(field) = cfg.fields.iter().find(|field| {
+        field.required && field.default.is_none() && !seed.fields.contains_key(&field.name)
+    }) {
         return Err(format!(
             "required field `{}` must be supplied with `--set {}=VALUE`",
             field.name, field.name
@@ -761,6 +778,64 @@ required = true
         let shown = String::from_utf8(writer).unwrap();
         assert!(shown.contains("estimate (required)"), "{shown}");
         assert!(shown.contains("whole number"), "{shown}");
+    }
+
+    fn cfg_with_required_default() -> ProjectConfig {
+        ProjectConfig::parse(
+            r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["todo", "done"]
+initial = "todo"
+terminal = ["done"]
+[[fields]]
+name = "size"
+type = "enum"
+values = ["s", "m"]
+required = true
+default = "m"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn size_from_wizard(answer: &str) -> (Option<FieldValue>, String) {
+        let cfg = cfg_with_required_default();
+        let mut writer = Vec::new();
+        let draft = prepare_with(
+            options(&[]),
+            Context {
+                cfg: &cfg,
+                today: "2026-08-09".parse().unwrap(),
+                is_tty: true,
+            },
+            "/tmp/project.toml",
+            None,
+            &mut Cursor::new(format!("Task\n\nnone\n\n\n{answer}\n").as_bytes()),
+            &mut writer,
+        )
+        .unwrap()
+        .unwrap();
+        (
+            draft.fields.get("size").cloned(),
+            String::from_utf8(writer).unwrap(),
+        )
+    }
+
+    #[test]
+    fn wizard_offers_the_default_of_a_required_field() {
+        let (size, shown) = size_from_wizard("");
+        assert_eq!(size, Some(FieldValue::Str("m".into())));
+        assert!(shown.contains("size (required)  [m]"), "{shown}");
+    }
+
+    #[test]
+    fn wizard_takes_an_answer_over_the_default_of_a_required_field() {
+        let (size, _) = size_from_wizard("s");
+        assert_eq!(size, Some(FieldValue::Str("s".into())));
     }
 
     #[test]
