@@ -110,11 +110,16 @@ impl RemoteProblem {
 impl From<SourceError> for RemoteProblem {
     fn from(err: SourceError) -> Self {
         let kind = match err {
-            SourceError::Config(_) => ProblemKind::Config,
+            SourceError::Config(_)
+            | SourceError::AccountMismatch(_)
+            | SourceError::Unsupported(_) => ProblemKind::Config,
             SourceError::NoToken(_) => ProblemKind::NoToken,
             SourceError::TokenRejected(_) => ProblemKind::TokenRejected,
-            SourceError::Unreachable(_) => ProblemKind::Unreachable,
+            SourceError::Unreachable(_) | SourceError::RateLimited { .. } => {
+                ProblemKind::Unreachable
+            }
             SourceError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
+            SourceError::AccessLost(_) | SourceError::ProjectDeleted(_) => ProblemKind::NotServed,
             SourceError::NotServed(_) => ProblemKind::NotServed,
             SourceError::Failed(_) => ProblemKind::Failed,
         };

@@ -1,5 +1,5 @@
 use crate::{jiff_now_ms, local_time, print_note, prompt, terminal_safe};
-use cadet_registry::{CadetSource, ProjectRename, Registry};
+use cadet_registry::{CADET_SOURCE, ProjectRename, Registry, SourceConfig};
 use cadet_sources::{SourceError, StorageKind, credentials};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
@@ -11,9 +11,15 @@ pub enum SourceCmd {
     Add {
         /// Local name for this source (projects appear as `<name>/<project>`)
         name: String,
-        /// Base URL of its cadet-server
+        /// Source provider type (default: `cadet`)
+        #[arg(long = "type", default_value = CADET_SOURCE)]
+        kind: String,
+        /// Base URL of the source
         #[arg(long)]
         url: String,
+        /// Account identity for providers that scope sources to an account
+        #[arg(long)]
+        account: Option<String>,
         /// Show only matching projects of the source (supports `*` wildcards). Repeatable.
         #[arg(long = "only", value_name = "PATTERN")]
         only: Vec<String>,
@@ -97,15 +103,19 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
     match cmd {
         SourceCmd::Add {
             name,
+            kind,
             url,
+            account,
             only,
             exclude,
             token_stdin,
             token_env,
             force,
         } => {
-            let config = CadetSource {
-                url,
+            let config = SourceConfig {
+                kind,
+                url: Some(url),
+                account,
                 projects: (!only.is_empty()).then_some(only),
                 exclude,
                 token_env,
@@ -124,8 +134,16 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             }
             let token = read_token(token_stdin, &name)?
                 .ok_or("a token is required — run this in a terminal, or pass --token-stdin")?;
-            cadet_sources::replace_source_token(&mut reg, &name, token, jiff_now_ms(), &print_note)
-                .map_err(|e| rejected_new_token(&name, e))?;
+            let adapters = crate::adapters();
+            cadet_sources::replace_source_token_with_adapters(
+                &mut reg,
+                &name,
+                token,
+                jiff_now_ms(),
+                &adapters,
+                &print_note,
+            )
+            .map_err(|e| rejected_new_token(&name, e))?;
             crate::output::write_stdout_line(&format!("source `{name}` accepted the new token"))
                 .map_err(|e| {
                     crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
@@ -198,7 +216,8 @@ fn note_unlisted(reg: &Registry, source: &str, project: &str) {
         print_note(&error);
         return;
     }
-    match cadet_sources::known_sources(reg) {
+    let adapters = crate::adapters();
+    match cadet_sources::known_sources_with_adapters(reg, &adapters) {
         Ok(sources) => {
             let id = format!("{source}/{project}");
             if !sources
@@ -217,7 +236,8 @@ fn note_unlisted(reg: &Registry, source: &str, project: &str) {
 }
 
 fn warn_prefixes(reg: &Registry) {
-    match cadet_sources::prefix_warnings(reg) {
+    let adapters = crate::adapters();
+    match cadet_sources::prefix_warnings_with_adapters(reg, &adapters) {
         Ok(warnings) => crate::print_notes(&warnings),
         Err(err) => crate::print_note(&format!("could not check prefixes: {err}")),
     }
@@ -246,14 +266,16 @@ fn rejected_new_token(name: &str, err: SourceError) -> String {
 fn add(
     reg: &mut Registry,
     name: &str,
-    config: CadetSource,
+    config: SourceConfig,
     token_stdin: bool,
     force: bool,
 ) -> Result<(), String> {
-    // Refuse a bad name or URL before asking for a token.
+    let adapters = crate::adapters();
+    // Refuse a bad name, unknown type, or bad URL before asking for a token.
     let mut preview = reg.clone();
     preview.put_source(name, &config, force)?;
     let config = preview.source(name)?.clone();
+    adapters.resolve(name, &config).map_err(|e| e.to_string())?;
 
     let new_token = if token_stdin {
         read_token(true, name)?
@@ -261,7 +283,14 @@ fn add(
         credentials::resolve_token_option(var)?;
         None
     } else {
-        match credentials::resolve_source_token(&reg.root, name, &config.url, None) {
+        match credentials::resolve_source_token_for_binding(
+            &reg.root,
+            name,
+            &config.kind,
+            config.endpoint(),
+            config.account.as_deref(),
+            None,
+        ) {
             Ok(_) => None,
             Err(credentials::TokenError::Missing(_)) => Some(read_token(false, name)?.ok_or(
                 "a token is required — run this in a terminal, or pass --token-stdin or --token-env <VAR>",
@@ -270,35 +299,65 @@ fn add(
         }
     };
     let existed = reg.has_source(name);
-    let checked =
-        cadet_sources::check_source(reg, name, config.clone(), new_token, force, &print_note)
-            .map_err(|e| rejected_new_token(name, e))?;
+    let checked = cadet_sources::check_source_with_adapters(
+        reg,
+        name,
+        config.clone(),
+        new_token,
+        force,
+        &adapters,
+        &print_note,
+    )
+    .map_err(|e| rejected_new_token(name, e))?;
     cadet_sources::save_source(reg, &checked, jiff_now_ms()).map_err(|e| e.to_string())?;
     warn_prefixes(reg);
     let filter = config.filter()?;
+    let is_cadet = config.kind == CADET_SOURCE;
     let ids: Vec<String> = checked
         .listed_projects()
         .iter()
         .filter(|project| filter.matches(&project.id))
         .map(|project| {
-            let storage = project.storage.map_or("unknown", StorageKind::as_str);
+            let storage = if is_cadet {
+                format!(
+                    "  {}",
+                    project.storage.map_or("unknown", StorageKind::as_str)
+                )
+            } else {
+                project
+                    .storage
+                    .map(|kind| format!("  {}", kind.as_str()))
+                    .unwrap_or_default()
+            };
             let details = config
                 .renames
                 .get(&project.id)
                 .map(rename_details)
                 .unwrap_or_default();
-            format!("{name}/{}  {storage}{details}", project.id)
+            format!("{name}/{}{storage}{details}", project.id)
         })
         .collect();
     let action = if existed { "updated" } else { "added" };
-    let version = checked.server_version().unwrap_or("unknown");
+    let version = if is_cadet {
+        let shown = checked.server_version().unwrap_or("unknown");
+        format!("  version {}", terminal_safe(shown))
+    } else {
+        checked
+            .server_version()
+            .map(|v| format!("  version {}", terminal_safe(v)))
+            .unwrap_or_default()
+    };
     let mut out = String::new();
+    let ro = if checked.discovery().capabilities.is_read_only() {
+        "  [read-only]"
+    } else {
+        ""
+    };
     crate::output::push_line(
         &mut out,
         format_args!(
-            "{action} source `{name}` at {}  version {}",
-            config.url,
-            terminal_safe(version)
+            "{action} source `{name}` at {}{version}{ro}",
+            config.endpoint()
         ),
     );
     if ids.is_empty() {
@@ -347,30 +406,52 @@ fn list(reg: &Registry) -> Result<(), String> {
             .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
         return Ok(());
     }
-    let answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, jiff_now_ms(), &print_note)
-        .into_iter()
-        .collect();
+    let adapters = crate::adapters();
+    let answers: BTreeMap<_, _> =
+        cadet_sources::refresh_sources_with_adapters(reg, jiff_now_ms(), &adapters, &print_note)
+            .into_iter()
+            .collect();
     warn_prefixes(reg);
     let mut out = String::new();
-    for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
-        let url = source.config.as_ref().map_or("", |c| c.url.as_str());
-        let version = (source.config.is_ok() && source.synced_ms.is_some()).then(|| {
-            let shown = source.server_version.as_deref().unwrap_or("unknown");
-            format!("  version {}", terminal_safe(shown))
-        });
-        let version = version.as_deref().unwrap_or("");
+    for source in
+        cadet_sources::known_sources_with_adapters(reg, &adapters).map_err(|e| e.to_string())?
+    {
+        let url = source.config.as_ref().map_or("", SourceConfig::endpoint);
+        let is_cadet = source
+            .config
+            .as_ref()
+            .is_ok_and(|config| config.kind == CADET_SOURCE);
+        let version = if source.config.is_ok() && source.synced_ms.is_some() {
+            if is_cadet {
+                let shown = source.server_version.as_deref().unwrap_or("unknown");
+                format!("  version {}", terminal_safe(shown))
+            } else {
+                source
+                    .server_version
+                    .as_deref()
+                    .map(|v| format!("  version {}", terminal_safe(v)))
+                    .unwrap_or_default()
+            }
+        } else {
+            String::new()
+        };
+        let ro_badge = if source.config.is_ok() && source.capabilities.is_read_only() {
+            "  [read-only]"
+        } else {
+            ""
+        };
         let answered = match answers.get(&source.name) {
             Some(Ok(())) => {
                 crate::output::push_line(
                     &mut out,
-                    format_args!("{:<12} {url}{version}", source.name),
+                    format_args!("{:<12} {url}{version}{ro_badge}", source.name),
                 );
                 true
             }
             Some(Err(err)) => {
                 crate::output::push_line(
                     &mut out,
-                    format_args!("{:<12} {url}{version}", source.name),
+                    format_args!("{:<12} {url}{version}{ro_badge}", source.name),
                 );
                 crate::output::push_line(
                     &mut out,
@@ -380,6 +461,17 @@ fn list(reg: &Registry) -> Result<(), String> {
             }
             None => false,
         };
+        if source.completeness.is_partial() {
+            let detail = source
+                .completeness
+                .reason()
+                .map(|r| format!(": {}", terminal_safe(r)))
+                .unwrap_or_default();
+            crate::output::push_line(
+                &mut out,
+                format_args!("  ⚠ partial listing{detail} — cached projects kept"),
+            );
+        }
         if !answered && source.config.is_ok() {
             match source.synced_ms {
                 Some(ms) => crate::output::push_line(
@@ -390,19 +482,41 @@ fn list(reg: &Registry) -> Result<(), String> {
             }
         }
         for known in &source.projects {
-            let storage = known.storage.map_or("unknown", StorageKind::as_str);
+            let storage = if is_cadet {
+                format!("  {}", known.storage.map_or("unknown", StorageKind::as_str))
+            } else {
+                known
+                    .storage
+                    .map(|kind| format!("  {}", kind.as_str()))
+                    .unwrap_or_default()
+            };
             let details = reg
                 .project_rename(&known.project.id)
                 .map(rename_details)
                 .unwrap_or_default();
-            let listed = if known.listed { "" } else { "  not listed now" };
+            let status = known
+                .access
+                .status_label()
+                .map(|label| format!("  {label}"))
+                .unwrap_or_default();
+            let proj_ro = if !source.capabilities.is_read_only()
+                && known.listed
+                && known.capabilities.is_read_only()
+            {
+                "  [read-only]"
+            } else {
+                ""
+            };
             let synced = match known.synced_ms {
                 Some(ms) => format!("  tasks as of {}", local_time(ms)),
                 None => String::new(),
             };
             crate::output::push_line(
                 &mut out,
-                format_args!("  {}  {storage}{details}{listed}{synced}", known.project.id),
+                format_args!(
+                    "  {}{storage}{details}{status}{proj_ro}{synced}",
+                    known.project.id
+                ),
             );
         }
         for id in &source.hidden {

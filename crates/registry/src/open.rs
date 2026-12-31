@@ -283,7 +283,7 @@ impl Registry {
         let index = SqliteIndex::open(&self.index_path())?;
         index.bind_source(
             &project.id,
-            &project.location(),
+            &self.project_location(project),
             backend.store_id()?.as_deref(),
         )?;
         Ok(App::new(backend, index, git, project.id.clone())

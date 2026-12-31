@@ -16342,13 +16342,9 @@ type = "list<string>"
                 w.model.sources.push(crate::state::SourceState {
                     source: crate::remote::SourceSnapshot {
                         name: "studio".into(),
-                        config: Ok(cadet_registry::CadetSource {
-                            url: "https://studio.example:7485".into(),
-                            projects: None,
-                            exclude: Vec::new(),
-                            token_env: None,
-                            renames: Default::default(),
-                        }),
+                        config: Ok(cadet_registry::CadetSource::cadet(
+                            "https://studio.example:7485",
+                        )),
                         synced_ms: Some(1000),
                         server_version: None,
                         hidden: Vec::new(),

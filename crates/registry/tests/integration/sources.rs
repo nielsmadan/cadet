@@ -11,13 +11,7 @@ fn saved(home: &Path) -> String {
 }
 
 fn source(url: &str) -> CadetSource {
-    CadetSource {
-        url: url.into(),
-        projects: None,
-        exclude: Vec::new(),
-        token_env: None,
-        renames: Default::default(),
-    }
+    CadetSource::cadet(url)
 }
 
 const LOCAL: &str = "[projects.notes]\npath = \"/tmp/notes\"\n";
@@ -25,7 +19,12 @@ const LOCAL: &str = "[projects.notes]\npath = \"/tmp/notes\"\n";
 #[test]
 fn a_bad_source_leaves_local_projects_and_other_sources_usable() {
     let cases = [
-        ("type = \"todoist\"", "unknown type `todoist`"),
+        ("type = \"bad type\"", "invalid source `type`"),
+        ("type = \"\"", "invalid source `type`"),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\naccount = \"  \"",
+            "`account` must be a non-empty string",
+        ),
         ("url = \"http://h\"", "missing `type`"),
         ("type = \"cadet\"", "missing `url`"),
         ("type = \"cadet\"\nurl = \"h\"", "invalid `url`"),
@@ -91,7 +90,10 @@ fn a_bad_source_leaves_local_projects_and_other_sources_usable() {
             ),
         );
         assert!(reg.find("notes").is_some());
-        assert_eq!(reg.source("good").unwrap().url, "https://good.example");
+        assert_eq!(
+            reg.source("good").unwrap().endpoint(),
+            "https://good.example"
+        );
         let err = reg.source("bad").unwrap_err();
         assert!(err.contains("source `bad`"), "{err}");
         assert!(err.contains(expected), "{entry}: {err}");
@@ -170,8 +172,8 @@ fn a_source_can_be_added_beside_inline_sources_and_to_an_empty_home() {
     reg.update(|reg| reg.put_source("b", &source("http://b"), false))
         .unwrap();
     let reg = Registry::load_from(home.path().to_path_buf()).unwrap();
-    assert_eq!(reg.source("a").unwrap().url, "http://a");
-    assert_eq!(reg.source("b").unwrap().url, "http://b");
+    assert_eq!(reg.source("a").unwrap().endpoint(), "http://a");
+    assert_eq!(reg.source("b").unwrap().endpoint(), "http://b");
 
     let fresh = tempfile::tempdir().unwrap();
     let mut reg = Registry::load_from(fresh.path().to_path_buf()).unwrap();
@@ -298,13 +300,9 @@ fn source_wildcards_and_exclusions_apply_and_refusals_name_the_setting() {
 fn put_source_round_trips_wildcards_and_exclude() {
     let home = tempfile::tempdir().unwrap();
     let mut reg = Registry::load_from(home.path().to_path_buf()).unwrap();
-    let src = CadetSource {
-        url: "http://h:1".into(),
-        projects: Some(vec!["*".into()]),
-        exclude: vec!["private-*".into()],
-        token_env: None,
-        renames: Default::default(),
-    };
+    let mut src = CadetSource::cadet("http://h:1");
+    src.projects = Some(vec!["*".into()]);
+    src.exclude = vec!["private-*".into()];
     reg.update(|reg| reg.put_source("studio", &src, false))
         .unwrap();
     let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
@@ -378,4 +376,36 @@ fn a_source_in_an_inline_table_can_gain_and_lose_a_rename() {
         .unwrap();
     let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
     assert_eq!(reloaded.project_rename("office/work"), None);
+}
+
+#[test]
+fn non_cadet_source_types_and_accounts_round_trip_and_bind_distinct_locations() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = load(
+        home.path(),
+        "[sources.demo]\ntype = \"example\"\nurl = \"http://127.0.0.1:9\"\naccount = \"acct-1\"\n",
+    );
+    let cfg = reg.source("demo").unwrap();
+    assert_eq!(cfg.kind, "example");
+    assert_eq!(cfg.endpoint(), "http://127.0.0.1:9");
+    assert_eq!(cfg.account.as_deref(), Some("acct-1"));
+
+    let proj1 = reg.source_project("demo", "board").unwrap();
+    let loc1 = reg.project_location(&proj1);
+    assert_eq!(
+        loc1,
+        "source:v1:7=example:8=explicit:6=acct-1:18=http://127.0.0.1:9:5=board"
+    );
+
+    let mut updated = cfg.clone();
+    updated.account = Some("acct-2".into());
+    reg.update(|r| r.put_source("demo", &updated, true))
+        .unwrap();
+    let proj2 = reg.source_project("demo", "board").unwrap();
+    let loc2 = reg.project_location(&proj2);
+    assert_ne!(loc1, loc2);
+    assert_eq!(
+        loc2,
+        "source:v1:7=example:8=explicit:6=acct-2:18=http://127.0.0.1:9:5=board"
+    );
 }

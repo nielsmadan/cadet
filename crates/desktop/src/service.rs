@@ -10,8 +10,8 @@ use cadet_core::{
 };
 use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
 use cadet_sources::{
-    ProjectNames, RemoteBackend, SourceError, StorageKind, credentials, known_sources, open_cached,
-    open_project,
+    ProjectNames, RemoteMetadata, SourceError, StorageKind, credentials, known_sources,
+    open_cached, open_project,
 };
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::cell::Cell;
@@ -733,7 +733,7 @@ enum Step {
 
 struct Opened {
     app: Option<App>,
-    remote: Option<RemoteBackend>,
+    remote: Option<RemoteMetadata>,
     names: ProjectNames,
     project: Project,
     reg: Registry,
@@ -940,7 +940,7 @@ impl Opened {
         let storage = self
             .remote
             .as_ref()
-            .and_then(RemoteBackend::server_storage)
+            .and_then(RemoteMetadata::server_storage)
             .or_else(|| {
                 self.project
                     .source
@@ -1341,7 +1341,9 @@ impl CadetService {
     ) -> Result<bool, RemoteProblem> {
         let mut reg = self.registry()?;
         let config = CadetSource {
-            url: form.url,
+            kind: cadet_registry::CADET_SOURCE.to_string(),
+            url: Some(form.url),
+            account: None,
             projects: form.projects,
             exclude: form.exclude,
             token_env: form.token_env,
@@ -2686,7 +2688,7 @@ fn source_load(
     let warnings = known
         .config
         .iter()
-        .filter_map(|config| credentials::insecure_url_warning(&config.url))
+        .filter_map(|config| credentials::insecure_url_warning(config.endpoint()))
         .collect();
     SourceLoad {
         source: SourceSnapshot {
@@ -2716,7 +2718,13 @@ fn cached_project_storage(reg: &Registry, project: &Project) -> Option<StorageKi
             .as_ref()
             .ok()?;
         return index
-            .source_project_storage(source_name, &config.url, project.remote_id())
+            .source_project_storage_for_binding(
+                source_name,
+                &config.kind,
+                config.endpoint(),
+                config.account.as_deref(),
+                project.remote_id(),
+            )
             .ok()?
             .map(|raw| StorageKind::parse(&raw));
     }

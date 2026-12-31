@@ -1,12 +1,11 @@
 use cadet_app::App;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, ChangeSet, ProjectConfig, TaskFilter, TaskKey, TransferRecords,
 };
 use cadet_registry::{BackendKind, Project, Registry};
-use cadet_sources::{ProjectNames, ServerKeys, SourceError};
+use cadet_sources::{ProjectNames, ServerKeys, SourceBackend, SourceError};
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,7 +60,19 @@ impl CommandSpec {
     }
 }
 
-pub(crate) fn remote_source_transfer_error(project_id: &str, source_name: &str) -> String {
+pub(crate) fn remote_source_transfer_error(
+    reg: &Registry,
+    project_id: &str,
+    source_name: &str,
+) -> String {
+    let adapters = crate::adapters();
+    if reg.source(source_name).is_ok_and(|cfg| {
+        !adapters
+            .capabilities_for(cfg)
+            .supports(cadet_core::Capability::TransferOut)
+    }) {
+        return format!("project `{project_id}` does not support transferring tasks out");
+    }
     format!(
         "cannot transfer from remote project `{project_id}` — run `cadet transfer` on the machine that hosts source `{source_name}`"
     )
@@ -108,7 +119,7 @@ struct CurrentLiveKeys {
 
 enum RemoteProbeState {
     Ready {
-        backend: Box<RemoteBackend>,
+        backend: Box<dyn SourceBackend>,
         fresh_prefix: String,
         fresh_aliases: Vec<String>,
         live_keys: Option<CurrentLiveKeys>,
@@ -245,11 +256,12 @@ impl<'a> LookupCache<'a> {
     fn source_projects(&mut self) -> Result<&(Vec<Project>, Vec<String>), Error> {
         if self.source_projects.is_none() {
             let reg = self.reg;
+            let adapters = crate::adapters();
             let loaded = if !reg.sources.is_empty() {
                 let index = self.index()?;
-                cadet_sources::known_source_projects_with_index(reg, index)?
+                cadet_sources::known_source_projects_with_index_and_adapters(reg, index, &adapters)?
             } else {
-                cadet_sources::known_source_projects_with_index(reg, None)?
+                cadet_sources::known_source_projects_with_index_and_adapters(reg, None, &adapters)?
             };
             self.source_projects = Some(loaded);
         }
@@ -292,7 +304,8 @@ impl<'a> LookupCache<'a> {
         matched_others: &[Project],
     ) -> Result<RemoteCurrentCheck, Error> {
         if self.remote_current_probe.is_none() {
-            let state = match cadet_sources::open_remote(self.reg, cur) {
+            let adapters = crate::adapters();
+            let state = match cadet_sources::open_remote_with_adapters(self.reg, cur, &adapters) {
                 Ok(opened) => {
                     for w in opened.warnings {
                         self.push_warning(format!("⚠ {}", crate::terminal_safe(&w)));
@@ -304,7 +317,7 @@ impl<'a> LookupCache<'a> {
                     };
                     match backend.load_project() {
                         Ok(cfg) => RemoteProbeState::Ready {
-                            backend: Box::new(backend),
+                            backend,
                             fresh_prefix: cfg.prefix,
                             fresh_aliases: cfg.prefix_aliases,
                             live_keys: None,
@@ -312,7 +325,7 @@ impl<'a> LookupCache<'a> {
                         Err(err) => classify_remote_backend_err(cur, err),
                     }
                 }
-                Err(err) => RemoteProbeState::Failed(err.to_string()),
+                Err(err) => classify_remote_source_err(err),
             };
             self.remote_current_probe = Some(state);
         }
@@ -499,7 +512,7 @@ impl<'a> LookupCache<'a> {
             && self.reg.find(id).is_none()
             && let Some((src_name, _)) = self.reg.split_source_id(id)
         {
-            return Err(remote_source_transfer_error(id, src_name).into());
+            return Err(remote_source_transfer_error(self.reg, id, src_name).into());
         }
         let project = match crate::find_project(self.reg, id)? {
             Some(project) => project,
@@ -536,6 +549,33 @@ pub(crate) fn parse_bare_full_key(named: &str) -> Option<TaskKey> {
     TaskKey::parse(named)
 }
 
+fn classify_remote_source_err(err: SourceError) -> RemoteProbeState {
+    let detail = err.to_string();
+    match err {
+        SourceError::Unreachable(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::Unreachable(msg),
+            detail,
+        },
+        SourceError::ProjectUnavailable(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::ProjectUnavailable(msg),
+            detail,
+        },
+        SourceError::RateLimited { message, .. } => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::Unreachable(message),
+            detail,
+        },
+        SourceError::AccessLost(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::AccessLost(msg),
+            detail,
+        },
+        SourceError::ProjectDeleted(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::ProjectDeleted(msg),
+            detail,
+        },
+        _ => RemoteProbeState::Failed(detail),
+    }
+}
+
 fn classify_remote_backend_err(project: &Project, err: BackendError) -> RemoteProbeState {
     let detail = match project.source.as_deref() {
         Some(source)
@@ -543,6 +583,9 @@ fn classify_remote_backend_err(project: &Project, err: BackendError) -> RemotePr
                 err,
                 BackendError::Unavailable(_)
                     | BackendError::ProjectUnavailable(_)
+                    | BackendError::RateLimited { .. }
+                    | BackendError::AccessLost(_)
+                    | BackendError::ProjectDeleted(_)
                     | BackendError::TokenRejected
             ) =>
         {
@@ -557,6 +600,18 @@ fn classify_remote_backend_err(project: &Project, err: BackendError) -> RemotePr
         },
         BackendError::ProjectUnavailable(msg) => RemoteProbeState::Unavailable {
             reason: crate::OfflineReason::ProjectUnavailable(msg),
+            detail,
+        },
+        BackendError::RateLimited { reason, .. } => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::Unreachable(reason),
+            detail,
+        },
+        BackendError::AccessLost(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::AccessLost(msg),
+            detail,
+        },
+        BackendError::ProjectDeleted(msg) => RemoteProbeState::Unavailable {
+            reason: crate::OfflineReason::ProjectDeleted(msg),
             detail,
         },
         _ => RemoteProbeState::Failed(detail),

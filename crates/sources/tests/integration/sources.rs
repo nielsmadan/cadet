@@ -114,13 +114,7 @@ impl Drop for Server {
 }
 
 fn source(url: &str) -> CadetSource {
-    CadetSource {
-        url: url.into(),
-        projects: None,
-        exclude: Vec::new(),
-        token_env: None,
-        renames: Default::default(),
-    }
+    CadetSource::cadet(url)
 }
 
 fn registry(home: &Path) -> Registry {

@@ -1207,6 +1207,12 @@ impl SqliteIndex {
             )?;
         } else if is_complete {
             tx.execute(
+                "UPDATE source_projects
+                    SET capabilities = 'v1:none'
+                  WHERE source = ?1 AND capabilities = ''",
+                params![record.source],
+            )?;
+            tx.execute(
                 "UPDATE source_projects SET listed = 0, status = 'unlisted' WHERE source = ?1 AND status = 'listed'",
                 params![record.source],
             )?;
@@ -1410,6 +1416,85 @@ impl SqliteIndex {
                 projects,
             }))
         })
+    }
+
+    pub fn has_empty_capabilities_for_binding(
+        &self,
+        source: &str,
+        provider: &str,
+        url: &str,
+        expected_account: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<bool, IndexError> {
+        self.read_together(|| {
+            let Some((account_id, listing_caps_raw)) = self
+                .conn
+                .query_row(
+                    "SELECT account_id, capabilities
+                       FROM source_listings
+                      WHERE source = ?1 AND provider = ?2 AND url = ?3",
+                    params![source, provider, url],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            if account_id.as_deref() != expected_account {
+                return Ok(false);
+            }
+            if !listing_caps_raw.is_empty()
+                && SourceCapabilities::decode_token(&listing_caps_raw).is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(project_id) = project
+                && let Some((status_raw, project_caps_raw)) = self
+                    .conn
+                    .query_row(
+                        "SELECT status, capabilities
+                           FROM source_projects
+                          WHERE source = ?1 AND project = ?2",
+                        params![source, project_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+            {
+                let status = SavedProjectStatus::parse(&status_raw);
+                if matches!(
+                    status,
+                    SavedProjectStatus::LostAccess | SavedProjectStatus::Deleted
+                ) {
+                    return Ok(false);
+                }
+                if !project_caps_raw.is_empty()
+                    && SourceCapabilities::decode_token(&project_caps_raw).is_none()
+                {
+                    return Ok(false);
+                }
+                return Ok(listing_caps_raw.is_empty() || project_caps_raw.is_empty());
+            }
+            Ok(listing_caps_raw.is_empty())
+        })
+    }
+
+    pub fn listing_account_for_source(
+        &self,
+        source: &str,
+        provider: &str,
+        url: &str,
+    ) -> Result<Option<String>, IndexError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT account_id
+                   FROM source_listings
+                  WHERE source = ?1 AND provider = ?2 AND url = ?3",
+                params![source, provider, url],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn source_project_storage(
@@ -4757,7 +4842,164 @@ default = "p1"
                 SourceCapabilities::read_only(),
                 "corrupt project token `{corrupt}` must fail closed"
             );
+            assert_eq!(
+                reopened
+                    .has_empty_capabilities_for_binding(
+                        "studio",
+                        "cadet",
+                        "https://studio.example",
+                        None,
+                        Some("work"),
+                    )
+                    .unwrap(),
+                corrupt.is_empty(),
+                "token `{corrupt}` empty-capabilities detection"
+            );
         }
+    }
+
+    #[test]
+    fn empty_capabilities_detection_distinguishes_legacy_empty_from_narrowed_corrupt_and_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let index = SqliteIndex::open(&db_path).unwrap();
+        let narrowed = SourceCapabilities {
+            create: true,
+            edit: true,
+            outbox: true,
+            ..SourceCapabilities::read_only()
+        };
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "studio",
+                provider: "cadet",
+                url: "https://studio.example",
+                account_id: None,
+                server_version: Some("0.2.0"),
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                projects: &[
+                    DiscoveredProjectRecord {
+                        id: "work".into(),
+                        storage: Some("sqlite".into()),
+                        status: SavedProjectStatus::Listed,
+                        provider_id: Some("work".into()),
+                        display_name: None,
+                        capabilities: narrowed,
+                    },
+                    DiscoveredProjectRecord {
+                        id: "gone".into(),
+                        storage: Some("sqlite".into()),
+                        status: SavedProjectStatus::LostAccess,
+                        provider_id: Some("gone".into()),
+                        display_name: None,
+                        capabilities: SourceCapabilities::read_only(),
+                    },
+                ],
+                now_ms: 100,
+            })
+            .unwrap();
+        assert!(
+            !index
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://studio.example",
+                    None,
+                    Some("work"),
+                )
+                .unwrap()
+        );
+        drop(index);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO source_projects (source, project, listed, storage)
+             VALUES ('studio', 'work', 1, 'sqlite')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO source_listings (source, url, synced_ms, server_version)
+             VALUES ('studio', 'https://studio.example', 200, '0.1.9')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE source_projects SET capabilities = '' WHERE source = 'studio' AND project = 'gone'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reopened = SqliteIndex::open(&db_path).unwrap();
+        assert!(
+            reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://studio.example",
+                    None,
+                    Some("work"),
+                )
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://studio.example",
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://studio.example",
+                    None,
+                    Some("gone"),
+                )
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://other.example",
+                    None,
+                    Some("work"),
+                )
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "cadet",
+                    "https://studio.example",
+                    Some("acct-1"),
+                    Some("work"),
+                )
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .has_empty_capabilities_for_binding(
+                    "studio",
+                    "fixture",
+                    "https://studio.example",
+                    None,
+                    Some("work"),
+                )
+                .unwrap()
+        );
     }
 
     #[test]

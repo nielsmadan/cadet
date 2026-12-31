@@ -3,7 +3,7 @@ use cadet_backend_remote::{
     RemoteBackend, is_non_loopback_http, is_same_address, normalize_base_url, uses_proxy,
 };
 pub use cadet_registry::validate_token_env;
-use cadet_registry::{Project, Registry, replace_file};
+use cadet_registry::{CADET_SOURCE, Project, Registry, replace_file};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
@@ -39,6 +39,7 @@ pub struct Token {
     pub(crate) warnings: Vec<String>,
     // Stored without the address it was given for.
     pub(crate) unbound: bool,
+    pub(crate) bound_account: Option<String>,
 }
 
 impl Token {
@@ -51,11 +52,53 @@ impl Token {
             value,
             warnings: Vec::new(),
             unbound: false,
+            bound_account: None,
         }
     }
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+}
+
+enum GivenProvider {
+    Explicit(String),
+    NotRecorded,
+    Unreadable,
+}
+
+impl GivenProvider {
+    fn covers(&self, provider: &str) -> bool {
+        match self {
+            Self::Explicit(saved) => saved == provider,
+            Self::NotRecorded => provider == CADET_SOURCE,
+            Self::Unreadable => false,
+        }
+    }
+}
+
+enum GivenAccount {
+    Explicit(String),
+    NotRecorded,
+    Unreadable,
+}
+
+impl GivenAccount {
+    fn covers(&self, provider: &str, wanted: Option<&str>) -> bool {
+        match (self, wanted) {
+            (Self::Unreadable, _) => false,
+            (Self::Explicit(saved), Some(wanted)) => saved == wanted,
+            (Self::NotRecorded, Some(_)) => false,
+            (Self::Explicit(_), None) => provider != CADET_SOURCE,
+            (Self::NotRecorded, None) => true,
+        }
+    }
+
+    fn explicit(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(account) => Some(account.as_str()),
+            Self::NotRecorded | Self::Unreadable => None,
+        }
     }
 }
 
@@ -84,6 +127,8 @@ impl fmt::Display for GivenFor {
 struct StoredToken {
     value: String,
     given_for: GivenFor,
+    given_provider: GivenProvider,
+    given_account: GivenAccount,
 }
 
 pub fn insecure_url_warning(url: &str) -> Option<String> {
@@ -265,6 +310,7 @@ fn resolve_stored_token(
         value: validate_token(&value)?,
         warnings: Vec::from_iter(warning),
         unbound,
+        bound_account: None,
     }))
 }
 
@@ -294,9 +340,29 @@ fn stored_token(
             .and_then(|url| normalize_base_url(url).ok())
             .map_or(GivenFor::Unreadable, GivenFor::Address),
     };
+    let given_provider = match entry.and_then(|entry| entry.get("provider")) {
+        None => GivenProvider::NotRecorded,
+        Some(provider) => provider
+            .as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+            .map_or(GivenProvider::Unreadable, |s| {
+                GivenProvider::Explicit(s.to_string())
+            }),
+    };
+    let given_account = match entry.and_then(|entry| entry.get("account")) {
+        None => GivenAccount::NotRecorded,
+        Some(account) => account
+            .as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+            .map_or(GivenAccount::Unreadable, |s| {
+                GivenAccount::Explicit(s.to_string())
+            }),
+    };
     Ok(Some(StoredToken {
         value: value.to_string(),
         given_for,
+        given_provider,
+        given_account,
     }))
 }
 
@@ -371,6 +437,17 @@ pub fn resolve_source_token(
     url: &str,
     token_env: Option<&str>,
 ) -> Result<Token, TokenError> {
+    resolve_source_token_for_binding(root, source, CADET_SOURCE, url, None, token_env)
+}
+
+pub fn resolve_source_token_for_binding(
+    root: &Path,
+    source: &str,
+    provider: &str,
+    url: &str,
+    account: Option<&str>,
+    token_env: Option<&str>,
+) -> Result<Token, TokenError> {
     if let Some(var) = token_env {
         return resolve_token_env(var).map(Token::plain);
     }
@@ -380,47 +457,156 @@ pub fn resolve_source_token(
         ))
     };
     let (doc, warning) = load_doc(root)?.ok_or_else(missing)?;
-    let value = match stored_token(root, &doc, "sources", source)? {
-        Some(stored) if stored.given_for.covers(url) => stored.value,
+    let (value, bound_account) = match stored_token(root, &doc, "sources", source)? {
         Some(stored) => {
-            return Err(TokenError::Missing(format!(
-                "the token stored for source `{source}` was given for {}, not {url} — run `cadet source token {source}` to give one for this address",
-                stored.given_for
-            )));
+            if !stored.given_for.covers(url) {
+                return Err(TokenError::Missing(format!(
+                    "the token stored for source `{source}` was given for {}, not {url} — run `cadet source token {source}` to give one for this address",
+                    stored.given_for
+                )));
+            }
+            if !stored.given_provider.covers(provider) {
+                let recorded = match &stored.given_provider {
+                    GivenProvider::Explicit(kind) => format!("provider `{kind}`"),
+                    GivenProvider::NotRecorded => "Cadet server".to_string(),
+                    GivenProvider::Unreadable => "an unreadable provider".to_string(),
+                };
+                return Err(TokenError::Missing(format!(
+                    "the token stored for source `{source}` was given for {recorded}, not provider `{provider}` — run `cadet source token {source}` to give one for this source"
+                )));
+            }
+            if !stored.given_account.covers(provider, account) {
+                let recorded = match &stored.given_account {
+                    GivenAccount::Explicit(acct) => format!("account `{acct}`"),
+                    GivenAccount::NotRecorded => "no recorded account".to_string(),
+                    GivenAccount::Unreadable => "an unreadable account".to_string(),
+                };
+                let wanted = match account {
+                    Some(acct) => format!("account `{acct}`"),
+                    None => "no account".to_string(),
+                };
+                return Err(TokenError::Missing(format!(
+                    "the token stored for source `{source}` was given for {recorded}, not {wanted} — run `cadet source token {source}` to give one for this account"
+                )));
+            }
+            let bound = stored.given_account.explicit().map(str::to_string);
+            (stored.value, bound)
         }
-        None => server_token(root, &doc, url)?.ok_or_else(missing)?,
+        None if provider == CADET_SOURCE && account.is_none() => {
+            (server_token(root, &doc, url)?.ok_or_else(missing)?, None)
+        }
+        None => return Err(missing()),
     };
     Ok(Token {
         value: validate_token(&value)?,
         warnings: Vec::from_iter(warning),
         unbound: false,
+        bound_account,
     })
+}
+
+fn validate_binding_field(label: &str, raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err(format!("invalid {label} for stored token"));
+    }
+    Ok(raw.to_string())
 }
 
 // Callers of these hold the registry lock (`Registry::update`), or two saves lose one token.
 pub fn save_source_token(root: &Path, source: &str, url: &str, token: &str) -> Result<(), String> {
+    save_source_token_for_binding(root, source, CADET_SOURCE, url, None, token)
+}
+
+pub fn save_source_token_for_binding(
+    root: &Path,
+    source: &str,
+    provider: &str,
+    url: &str,
+    account: Option<&str>,
+    token: &str,
+) -> Result<(), String> {
     let token = validate_token(token)?;
-    save_entry(root, "sources", source, &[("url", url), ("token", &token)])
+    let provider = validate_binding_field("provider", provider)?;
+    let account = account
+        .map(|acct| validate_binding_field("account", acct))
+        .transpose()?;
+    match account.as_deref() {
+        Some(acct) => save_entry_with_removals(
+            root,
+            "sources",
+            source,
+            &[
+                ("url", url),
+                ("provider", &provider),
+                ("account", acct),
+                ("token", &token),
+            ],
+            &[],
+        ),
+        None => save_entry_with_removals(
+            root,
+            "sources",
+            source,
+            &[("url", url), ("provider", &provider), ("token", &token)],
+            &["account"],
+        ),
+    }
 }
 
 pub fn remove_source_token(root: &Path, source: &str) -> Result<(), String> {
     remove_entry(root, "sources", source)
 }
 
-pub(crate) fn drop_unused_source_token(
+pub(crate) fn sync_source_token_binding(
     root: &Path,
     source: &str,
+    provider: &str,
     url: &str,
+    configured_account: Option<&str>,
+    verified_account: Option<&str>,
     token_env: Option<&str>,
 ) -> Result<(), String> {
     let Some((doc, _)) = load_doc(root)? else {
         return Ok(());
     };
     let stored = stored_token(root, &doc, "sources", source)?;
-    if token_env.is_none() && stored.is_some_and(|stored| stored.given_for.covers(url)) {
+    let Some(stored) = stored else {
         return Ok(());
+    };
+    if token_env.is_some()
+        || !stored.given_for.covers(url)
+        || !stored.given_provider.covers(provider)
+        || !stored.given_account.covers(provider, configured_account)
+    {
+        return remove_source_token(root, source);
     }
-    remove_source_token(root, source)
+    let needs_provider = matches!(stored.given_provider, GivenProvider::NotRecorded);
+    let needs_account = stored.given_account.explicit() != verified_account;
+    if needs_provider || needs_account {
+        let provider = validate_binding_field("provider", provider)?;
+        match verified_account {
+            Some(acct) => {
+                let acct = validate_binding_field("account", acct)?;
+                save_entry_with_removals(
+                    root,
+                    "sources",
+                    source,
+                    &[("provider", &provider), ("account", &acct)],
+                    &[],
+                )?;
+            }
+            None => {
+                save_entry_with_removals(
+                    root,
+                    "sources",
+                    source,
+                    &[("provider", &provider)],
+                    &["account"],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn save_project_token(
@@ -456,6 +642,16 @@ pub fn remove_project_token(root: &Path, project_id: &str) -> Result<(), String>
 }
 
 fn save_entry(root: &Path, group: &str, id: &str, values: &[(&str, &str)]) -> Result<(), String> {
+    save_entry_with_removals(root, group, id, values, &[])
+}
+
+fn save_entry_with_removals(
+    root: &Path,
+    group: &str,
+    id: &str,
+    values: &[(&str, &str)],
+    remove_keys: &[&str],
+) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let mut doc = load_doc(root)?.map(|(doc, _)| doc).unwrap_or_default();
     if !doc.get(group).is_some_and(|item| item.is_table_like()) {
@@ -473,6 +669,9 @@ fn save_entry(root: &Path, group: &str, id: &str, values: &[(&str, &str)]) -> Re
         .get_mut(id)
         .and_then(|entry| entry.as_table_like_mut())
         .expect("just ensured this is a table");
+    for key in remove_keys {
+        entry.remove(key);
+    }
     for (key, value) in values {
         entry.insert(key, toml_edit::value(*value));
     }
@@ -990,5 +1189,223 @@ token = 456
         let text = std::fs::read_to_string(path(dir.path())).unwrap();
         assert!(!text.contains("tok-a"), "{text}");
         assert!(text.contains("tok-b") && text.contains("tok-p"), "{text}");
+    }
+
+    #[test]
+    fn source_token_binding_isolates_provider_account_and_server_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(dir.path()),
+            "[sources.legacy]\nurl = \"https://h\"\ntoken = \"tok-legacy\"\n\
+             [servers.\"https://srv\"]\ntoken = \"tok-srv\"\n",
+        )
+        .unwrap();
+
+        let legacy = resolve_source_token_for_binding(
+            dir.path(),
+            "legacy",
+            CADET_SOURCE,
+            "https://h",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(legacy.value, "tok-legacy");
+        assert_eq!(legacy.bound_account, None);
+
+        let wrong_provider = resolve_source_token_for_binding(
+            dir.path(),
+            "legacy",
+            "fixture",
+            "https://h",
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            wrong_provider.contains("provider `fixture`"),
+            "{wrong_provider}"
+        );
+        assert!(!wrong_provider.contains("tok-legacy"), "{wrong_provider}");
+
+        assert_eq!(
+            resolve_source_token_for_binding(
+                dir.path(),
+                "srv-cadet",
+                CADET_SOURCE,
+                "https://srv",
+                None,
+                None,
+            )
+            .unwrap()
+            .value,
+            "tok-srv"
+        );
+        let no_server_fallback = resolve_source_token_for_binding(
+            dir.path(),
+            "srv-fixture",
+            "fixture",
+            "https://srv",
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            no_server_fallback.contains("no token found for source `srv-fixture`"),
+            "{no_server_fallback}"
+        );
+        assert!(
+            !no_server_fallback.contains("tok-srv"),
+            "{no_server_fallback}"
+        );
+
+        save_source_token_for_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            Some("acct-alice"),
+            "tok-alice",
+        )
+        .unwrap();
+        let matched = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            Some("acct-alice"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(matched.value, "tok-alice");
+        assert_eq!(matched.bound_account.as_deref(), Some("acct-alice"));
+
+        let unconfigured_acct = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            unconfigured_acct.bound_account.as_deref(),
+            Some("acct-alice")
+        );
+
+        let wrong_acct = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            Some("acct-bob"),
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            wrong_acct.contains("acct-alice") && wrong_acct.contains("acct-bob"),
+            "{wrong_acct}"
+        );
+        assert!(!wrong_acct.contains("tok-alice"), "{wrong_acct}");
+
+        let fixture_as_cadet = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            CADET_SOURCE,
+            "https://ext",
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            fixture_as_cadet.contains("provider `fixture`"),
+            "{fixture_as_cadet}"
+        );
+        assert!(
+            !fixture_as_cadet.contains("tok-alice"),
+            "{fixture_as_cadet}"
+        );
+
+        save_source_token_for_binding(
+            dir.path(),
+            "ext",
+            CADET_SOURCE,
+            "https://ext",
+            None,
+            "tok-c",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(path(dir.path())).unwrap();
+        assert!(!text.contains("acct-alice"), "{text}");
+        let cadet_rebound = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            CADET_SOURCE,
+            "https://ext",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cadet_rebound.value, "tok-c");
+        assert_eq!(cadet_rebound.bound_account, None);
+    }
+
+    #[test]
+    fn sync_source_token_binding_records_verified_account_and_drops_mismatched_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        save_source_token_for_binding(dir.path(), "ext", "fixture", "https://ext", None, "tok-1")
+            .unwrap();
+        sync_source_token_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            None,
+            Some("acct-alice"),
+            None,
+        )
+        .unwrap();
+        let resolved = resolve_source_token_for_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            Some("acct-alice"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.value, "tok-1");
+        assert_eq!(resolved.bound_account.as_deref(), Some("acct-alice"));
+
+        sync_source_token_binding(
+            dir.path(),
+            "ext",
+            "fixture",
+            "https://ext",
+            Some("acct-bob"),
+            Some("acct-bob"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            resolve_source_token_for_binding(
+                dir.path(),
+                "ext",
+                "fixture",
+                "https://ext",
+                Some("acct-alice"),
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -14,6 +14,19 @@ pub enum SourceError {
     #[error("{0}")]
     TokenRejected(String),
     #[error("{0}")]
+    AccessLost(String),
+    #[error("{0}")]
+    ProjectDeleted(String),
+    #[error("{message}")]
+    RateLimited {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    #[error("{0}")]
+    AccountMismatch(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
     Unreachable(String),
     #[error("{0}")]
     ProjectUnavailable(String),
@@ -58,9 +71,25 @@ impl SourceError {
             BackendError::TokenRejected => Self::TokenRejected(format!(
                 "source `{source}` rejected its token — run `cadet source token {source}`"
             )),
-            BackendError::NotFound => Self::Failed(format!(
-                "source `{source}`: no Cadet server answers at its `url`"
-            )),
+            BackendError::AccessLost(reason) => {
+                Self::AccessLost(format!("source `{source}` lost access: {reason}"))
+            }
+            BackendError::ProjectDeleted(reason) => {
+                Self::ProjectDeleted(format!("source `{source}` deleted this project: {reason}"))
+            }
+            BackendError::RateLimited {
+                reason,
+                retry_after_ms,
+            } => Self::RateLimited {
+                message: format!("source `{source}` is rate limited: {reason}"),
+                retry_after_ms: *retry_after_ms,
+            },
+            BackendError::Unsupported { capability } => {
+                Self::Unsupported(format!("source `{source}` does not support {capability}"))
+            }
+            BackendError::NotFound => {
+                Self::Failed(format!("source `{source}`: no server answers at its `url`"))
+            }
             other => Self::Failed(format!("source `{source}`: {other}")),
         }
     }
@@ -71,6 +100,15 @@ impl SourceError {
         Some(match err {
             BackendError::NotFound => Self::NotServed(format!(
                 "source `{source}` does not serve `{}` — cached tasks are kept until you run `cadet source ls` and then `cadet project rm {}`",
+                project.remote_id(),
+                project.id
+            )),
+            BackendError::AccessLost(reason) => Self::AccessLost(format!(
+                "access to `{}` on source `{source}` was lost ({reason}) — cached tasks are kept",
+                project.remote_id()
+            )),
+            BackendError::ProjectDeleted(reason) => Self::ProjectDeleted(format!(
+                "project `{}` was deleted on source `{source}` ({reason}) — cached tasks are kept until `cadet project rm {}`",
                 project.remote_id(),
                 project.id
             )),

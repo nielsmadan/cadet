@@ -45,7 +45,7 @@ fn a_source_is_added_repaired_and_removed_in_preferences(cx: &mut TestAppContext
         desk.read(|w| w.model().sources[0].source.config.clone())
             .unwrap()
             .url,
-        machines.url()
+        Some(machines.url())
     );
     let kept: Vec<String> = ["config.toml", "desktop.toml"]
         .iter()

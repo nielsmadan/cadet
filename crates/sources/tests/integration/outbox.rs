@@ -609,13 +609,7 @@ type = "list<string>"
 }
 
 fn source(url: &str) -> CadetSource {
-    CadetSource {
-        url: url.into(),
-        projects: None,
-        exclude: Vec::new(),
-        token_env: None,
-        renames: BTreeMap::new(),
-    }
+    CadetSource::cadet(url)
 }
 
 fn later(seconds: i64) -> Timestamp {
