@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cadet_app::{CompletionTarget, render_field_value, resolve_completion_target};
-use cadet_core::{Priorities, Priority, ProjectConfig};
+use cadet_core::{Capability, Priorities, Priority, ProjectConfig, SourceCapabilities};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
@@ -387,6 +387,7 @@ pub struct CommandFocusTask {
     pub allowed_transitions: Vec<String>,
     pub completion_target: FocusCompletionTarget,
     pub priorities: Priorities,
+    pub capabilities: SourceCapabilities,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -484,7 +485,9 @@ impl CommandContext {
                     detail.project.id == task_ref.project_id
                         && detail.task.uid.as_str() == task_ref.uid
                 })
-                .map(focus_task_from_detail)
+                .map(|detail| {
+                    focus_task_from_detail(detail, model.project_capabilities(&detail.project.id))
+                })
                 .or_else(|| {
                     model
                         .detail_row(task_ref)
@@ -541,10 +544,17 @@ fn task_info_from_row(row: &TaskRow) -> CommandTaskInfo {
 
 fn focus_task_from_row(model: &AppModel, row: &TaskRow) -> Option<CommandFocusTask> {
     let cfg = model.project_snapshot(&row.project_id)?.config.as_ref();
-    Some(focus_task(task_info_from_row(row), cfg))
+    Some(focus_task(
+        task_info_from_row(row),
+        cfg,
+        model.project_capabilities(&row.project_id),
+    ))
 }
 
-fn focus_task_from_detail(detail: &TaskDetailData) -> CommandFocusTask {
+fn focus_task_from_detail(
+    detail: &TaskDetailData,
+    capabilities: SourceCapabilities,
+) -> CommandFocusTask {
     let info = CommandTaskInfo {
         task_ref: TaskRef {
             project_id: detail.project.id.clone(),
@@ -567,10 +577,14 @@ fn focus_task_from_detail(detail: &TaskDetailData) -> CommandFocusTask {
         has_markdown_file: detail.project.backend == BackendKind::Markdown
             && detail.file_path.is_some(),
     };
-    focus_task(info, Some(&detail.config))
+    focus_task(info, Some(&detail.config), capabilities)
 }
 
-fn focus_task(info: CommandTaskInfo, cfg: Option<&ProjectConfig>) -> CommandFocusTask {
+fn focus_task(
+    info: CommandTaskInfo,
+    cfg: Option<&ProjectConfig>,
+    capabilities: SourceCapabilities,
+) -> CommandFocusTask {
     let (allowed, completion_target, priorities) = match cfg {
         Some(cfg) => (
             allowed_transitions(cfg, &info.state),
@@ -596,6 +610,7 @@ fn focus_task(info: CommandTaskInfo, cfg: Option<&ProjectConfig>) -> CommandFocu
         allowed_transitions: allowed,
         completion_target,
         priorities,
+        capabilities,
     }
 }
 
@@ -765,44 +780,48 @@ impl CommandProvider for CadetCommandProvider {
             };
             let base_id = format!("{}/{}", task.task_ref.project_id, task.task_ref.uid);
 
-            for state in &focused.allowed_transitions {
-                if state == &task.state {
-                    continue;
+            if focused.capabilities.supports(Capability::ChangeState) {
+                for state in &focused.allowed_transitions {
+                    if state == &task.state {
+                        continue;
+                    }
+                    commands.push(make_command(
+                        format!("move:{base_id}:{state}"),
+                        format!("Move {key} to {state}"),
+                        Some(task.title.clone()),
+                        vec!["move".into(), "state".into(), key.clone(), state.clone()],
+                        handler.clone(),
+                        WindowCommand::MoveTaskState {
+                            task: task.task_ref.clone(),
+                            state: state.clone(),
+                        },
+                    ));
                 }
-                commands.push(make_command(
-                    format!("move:{base_id}:{state}"),
-                    format!("Move {key} to {state}"),
-                    Some(task.title.clone()),
-                    vec!["move".into(), "state".into(), key.clone(), state.clone()],
-                    handler.clone(),
-                    WindowCommand::MoveTaskState {
-                        task: task.task_ref.clone(),
-                        state: state.clone(),
-                    },
-                ));
             }
 
-            for value in &focused.priorities.values {
-                let priority = Priority::from(value.clone());
-                if priority == task.priority {
-                    continue;
+            if focused.capabilities.supports(Capability::Edit) {
+                for value in &focused.priorities.values {
+                    let priority = Priority::from(value.clone());
+                    if priority == task.priority {
+                        continue;
+                    }
+                    let label = crate::views::glyphs::priority_label(&priority);
+                    let label_lower = label.to_lowercase();
+                    commands.push(make_command(
+                        format!("priority:{base_id}:{label_lower}"),
+                        format!("Set {key} Priority: {label}"),
+                        Some(task.title.clone()),
+                        vec!["priority".into(), key.clone(), label_lower],
+                        handler.clone(),
+                        WindowCommand::SetTaskPriority {
+                            task: task.task_ref.clone(),
+                            priority,
+                        },
+                    ));
                 }
-                let label = crate::views::glyphs::priority_label(&priority);
-                let label_lower = label.to_lowercase();
-                commands.push(make_command(
-                    format!("priority:{base_id}:{label_lower}"),
-                    format!("Set {key} Priority: {label}"),
-                    Some(task.title.clone()),
-                    vec!["priority".into(), key.clone(), label_lower],
-                    handler.clone(),
-                    WindowCommand::SetTaskPriority {
-                        task: task.task_ref.clone(),
-                        priority,
-                    },
-                ));
             }
 
-            if !task.is_terminal {
+            if focused.capabilities.supports(Capability::ChangeState) && !task.is_terminal {
                 let mark_done_label = match &focused.completion_target {
                     FocusCompletionTarget::Resolved(term)
                         if focused.allowed_transitions.iter().any(|s| s == term) =>
@@ -830,7 +849,7 @@ impl CommandProvider for CadetCommandProvider {
                 }
             }
 
-            if task.has_markdown_file {
+            if task.has_markdown_file && focused.capabilities.supports(Capability::EditRawText) {
                 commands.push(make_command(
                     format!("editor:{base_id}"),
                     format!("Open {key} in External Editor"),
@@ -846,14 +865,16 @@ impl CommandProvider for CadetCommandProvider {
                 ));
             }
 
-            commands.push(make_command(
-                format!("delete:{base_id}"),
-                format!("Delete {key}"),
-                Some(task.title.clone()),
-                vec!["delete".into(), "remove".into(), key],
-                handler.clone(),
-                WindowCommand::DeleteTask(task.task_ref.clone()),
-            ));
+            if focused.capabilities.supports(Capability::Delete) {
+                commands.push(make_command(
+                    format!("delete:{base_id}"),
+                    format!("Delete {key}"),
+                    Some(task.title.clone()),
+                    vec!["delete".into(), "remove".into(), key],
+                    handler.clone(),
+                    WindowCommand::DeleteTask(task.task_ref.clone()),
+                ));
+            }
         }
 
         for mode in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light] {

@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "cadet-desktop"
 path = "src/main.rs"
 
+[features]
+default = []
+fixture-adapter = ["cadet-sources/fixture-adapter"]
+
 [dependencies]
 cadet-app = { path = "../app" }
 cadet-core = { path = "../core" }
@@ -37,6 +41,7 @@ axum.workspace = true
 cadet-backend-local-db = { path = "../backend-local-db" }
 cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-server = { path = "../server" }
+cadet-sources = { path = "../sources", features = ["fixture-adapter"] }
 gpui = { version = "0.3.0", features = ["test-support"] }
 rusqlite.workspace = true
 serde_json.workspace = true

@@ -471,7 +471,10 @@ fn render_source_group(
         .map(|(index, project)| render_project(model, index, project, palette, shortcuts, weak, cx))
         .collect();
     let status = state.problem.as_ref().map(|problem| {
-        let color = if problem.kind == ProblemKind::Unreachable {
+        let color = if matches!(
+            problem.kind,
+            ProblemKind::Unreachable | ProblemKind::RateLimited
+        ) {
             palette.warning
         } else {
             palette.danger
@@ -504,6 +507,24 @@ fn render_source_group(
                 .child(problem.label()),
         )
     });
+    let partial_badge = (status.is_none() && state.source.completeness.is_partial()).then(|| {
+        accessible_label_node(format!("sidebar-source-partial-{name}"), "partial")
+            .flex_shrink_0()
+            .px(px(4.))
+            .rounded(px(4.))
+            .text_size(px(10.))
+            .text_color(palette.warning)
+    });
+    let read_only_badge = (state.source.config.is_ok() && state.source.capabilities.is_read_only())
+        .then(|| {
+            accessible_label_node(format!("sidebar-source-readonly-{name}"), "read-only")
+                .flex_shrink_0()
+                .px(px(4.))
+                .rounded(px(4.))
+                .bg(palette.surface_elevated)
+                .text_size(px(10.))
+                .text_color(palette.text_muted)
+        });
     let stale = state
         .problem
         .as_ref()
@@ -541,19 +562,27 @@ fn render_source_group(
                 .items_center()
                 .justify_between()
                 .child(
-                    div()
-                        .id(format!("sidebar-source-heading-{name}"))
-                        .role(Role::Heading)
-                        .aria_level(3)
-                        .aria_label(format!("Source {name}"))
+                    h_flex()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_muted)
-                        .child(name.to_uppercase()),
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            div()
+                                .id(format!("sidebar-source-heading-{name}"))
+                                .role(Role::Heading)
+                                .aria_level(3)
+                                .aria_label(format!("Source {name}"))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_muted)
+                                .child(name.to_uppercase()),
+                        )
+                        .when_some(read_only_badge, |el, badge| el.child(badge)),
                 )
-                .when_some(status, |el, status| el.child(status)),
+                .when_some(status, |el, status| el.child(status))
+                .when_some(partial_badge, |el, badge| el.child(badge)),
         )
         .when_some(stale, |el, stale| {
             el.child(line(format!("sidebar-source-stale-{name}"), stale))

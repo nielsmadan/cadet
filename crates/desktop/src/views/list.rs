@@ -20,7 +20,7 @@ use crate::views::a11y::{
 };
 use crate::views::glyphs::{
     due_color, format_due_label, kbd_hint, priority_label, priority_list_mark,
-    project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
+    project_backend_pill_for, project_monogram, state_status_category, status_glyph, svg_icon,
     task_status_category,
 };
 use crate::window::CadetWindow;
@@ -199,6 +199,7 @@ fn render_header(
                 (
                     p.project.backend,
                     p.remote.as_ref().and_then(|remote| remote.storage),
+                    model.project_is_cadet_remote(id),
                 )
             });
             let undo_proj = proj
@@ -216,6 +217,10 @@ fn render_header(
     let undo_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx);
     let refresh_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Refresh.id(), cx);
     let new_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::NewTask.id(), cx);
+    let is_read_only = match &model.nav {
+        NavTarget::Project(id) => model.is_read_only(id),
+        NavTarget::Smart(_) => false,
+    };
 
     let weak_new = weak.clone();
     let weak_refresh = weak.clone();
@@ -260,8 +265,29 @@ fn render_header(
                         .text_color(palette.text_muted)
                         .child(count.to_string()),
                 )
-                .when_some(project_backend, |el, (backend, remote_storage)| {
-                    el.child(project_backend_pill(backend, remote_storage, palette, true))
+                .when_some(
+                    project_backend,
+                    |el, (backend, remote_storage, show_unknown_storage)| {
+                        el.child(project_backend_pill_for(
+                            backend,
+                            remote_storage,
+                            show_unknown_storage,
+                            palette,
+                            true,
+                        ))
+                    },
+                )
+                .when(is_read_only, |el| {
+                    el.child(
+                        accessible_label_node("list-header-readonly-badge", "Read-only")
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(palette.surface_elevated)
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted),
+                    )
                 }),
         )
         .child(
@@ -662,6 +688,56 @@ fn render_banners(
             .map(|notice| render_remote_notice(notice, today, palette, weak)),
     );
 
+    if let NavTarget::Project(id) = &model.nav
+        && model.is_read_only(id)
+        && model.remote_problem(id).is_none()
+    {
+        banners.push(banner_box(
+            &format!("banner-readonly-{id}"),
+            "This source is read-only — editing is disabled.".into(),
+            false,
+            None,
+            palette,
+        ));
+    }
+
+    let partial_sources: Vec<(&str, Option<&str>)> = match &model.nav {
+        NavTarget::Project(id) => model
+            .project_snapshot(id)
+            .and_then(|proj| proj.project.source.as_deref())
+            .and_then(|name| model.source_state(name))
+            .filter(|state| state.source.completeness.is_partial())
+            .map(|state| {
+                (
+                    state.source.name.as_str(),
+                    state.source.completeness.reason(),
+                )
+            })
+            .into_iter()
+            .collect(),
+        NavTarget::Smart(_) => model
+            .sources
+            .iter()
+            .filter(|state| state.source.completeness.is_partial())
+            .map(|state| {
+                (
+                    state.source.name.as_str(),
+                    state.source.completeness.reason(),
+                )
+            })
+            .collect(),
+    };
+    for (name, reason) in partial_sources {
+        let detail = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+        banners.push(banner_box(
+            &format!("banner-partial-listing-{name}"),
+            format!("{name} returned a partial project listing{detail}. Cached projects and checkpoints are preserved."),
+            false,
+            None,
+            palette,
+        ));
+    }
+
     let projects: Vec<&ProjectSnapshot> = match &model.nav {
         NavTarget::Project(id) => model.project_snapshot(id).into_iter().collect(),
         NavTarget::Smart(_) => model
@@ -768,7 +844,11 @@ pub fn render_remote_notice(
         ),
         None => notice.message,
     };
-    let is_error = notice.problem.needs_settings() || notice.problem.kind == ProblemKind::Failed;
+    let is_error = notice.problem.needs_settings()
+        || matches!(
+            notice.problem.kind,
+            ProblemKind::Failed | ProblemKind::AccessLost | ProblemKind::ProjectDeleted
+        );
     let accent = if is_error {
         palette.danger
     } else {
@@ -1008,7 +1088,9 @@ fn render_task_row(
     let ref_a11y = task_ref.clone();
     let weak_status = weak.clone();
     let ref_status = task_ref;
-    let editable = model.edit_block(&row.project_id).is_none();
+    let can_change_state = model
+        .capability_block(&row.project_id, cadet_core::Capability::ChangeState)
+        .is_none();
     let status_id = format!("task-status-{}-{}", row.project_id, row.summary.uid);
     let is_terminal = row.is_terminal;
     let is_blocked = !row.waits.is_empty();
@@ -1074,7 +1156,7 @@ fn render_task_row(
             .id(status_id.clone())
             .debug_selector(move || status_id),
         status_aria_label,
-        editable,
+        can_change_state,
         palette,
         move |window, cx| {
             let _ = weak_status.update(cx, |this, cx| {
@@ -1093,8 +1175,10 @@ fn render_task_row(
     .flex()
     .items_center()
     .justify_center()
-    .when(editable, |el| el.hover(|s| s.bg(palette.surface_elevated)))
-    .when(!editable, |el| el.opacity(0.45))
+    .when(can_change_state, |el| {
+        el.hover(|s| s.bg(palette.surface_elevated))
+    })
+    .when(!can_change_state, |el| el.opacity(0.45))
     .child(status_glyph(category, palette, 14.));
 
     let incomplete_explanation = row

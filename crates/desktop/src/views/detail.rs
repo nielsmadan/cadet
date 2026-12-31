@@ -38,7 +38,7 @@ use crate::views::conflict::{
 };
 use crate::views::glyphs::{
     StatusCategory, format_due_label, kbd_hint, priority_icon, priority_label,
-    project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
+    project_backend_pill_for, project_monogram, state_status_category, status_glyph, svg_icon,
 };
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
 use crate::window::CadetWindow;
@@ -1779,6 +1779,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         .project_snapshot(&detail.project.id)
         .and_then(|project| project.remote.as_ref())
         .and_then(|remote| remote.storage);
+    let show_unknown_storage = model.project_is_cadet_remote(&detail.project.id);
 
     let breadcrumb = render_breadcrumb(
         task_ref,
@@ -1786,6 +1787,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         &project_name,
         detail.project.backend,
         remote_storage,
+        show_unknown_storage,
         can_undo,
         has_markdown_file,
         is_blocked,
@@ -1949,6 +1951,7 @@ fn render_breadcrumb(
     project_name: &str,
     backend: BackendKind,
     remote_storage: Option<cadet_sources::StorageKind>,
+    show_unknown_storage: bool,
     can_undo: bool,
     has_markdown_file: bool,
     blocked: bool,
@@ -2087,7 +2090,13 @@ fn render_breadcrumb(
                         )
                         .into_any_element()
                 })
-                .child(project_backend_pill(backend, remote_storage, palette, true))
+                .child(project_backend_pill_for(
+                    backend,
+                    remote_storage,
+                    show_unknown_storage,
+                    palette,
+                    true,
+                ))
                 .when_some(waiting, |el, mark| el.child(mark)),
         )
         .child(

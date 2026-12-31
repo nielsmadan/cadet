@@ -136,8 +136,9 @@ and JSON output, without an entry of its own in `config.toml`.
 
 | Key | Meaning |
 |---|---|
-| `[sources.<name>] type` | `cadet`. A source of another type is reported and left out |
-| `[sources.<name>] url` | Base URL of the server |
+| `[sources.<name>] type` | Required source adapter type (`cadet` for a Cadet server; `cadet source add --type` defaults to `cadet`). An unknown type fails closed and is left out |
+| `[sources.<name>] url` | Base URL of the source |
+| `[sources.<name>] account` | Optional account identifier required by multi-account adapters; mismatched accounts fail closed |
 | `[sources.<name>] projects` | Optional list of project ids or `*` patterns to show (`source add --only <pattern>`). Missing means all |
 | `[sources.<name>] exclude` | Optional list of project ids or `*` patterns to hide (`source add --exclude <pattern>`). Exclusions always win |
 | `[sources.<name>] token_env` | Optional environment variable name holding the token |
@@ -157,7 +158,7 @@ has a bad configuration. If that source has a `rename` table, name the project e
 
 | Command | Effect |
 |---|---|
-| `cadet source ls` | Asks every source for its projects; shows its server version, each project's storage type (`markdown`, `sqlite`, or `unknown`), errors, when it last answered, and when each project's tasks were last read |
+| `cadet source ls` | Asks every source for its projects; shows Cadet server version and each Cadet project's storage type (`markdown`, `sqlite`, or `unknown`), errors, when it last answered, and when each project's tasks were last read |
 | `cadet source token <name>` | Replaces the stored token after checking it |
 | `cadet source add <name> --force …` | Replaces the source's settings |
 | `cadet project add <source>/<id> …` | Creates a new project on the source's server (when the server allows remote project creation) |
@@ -267,9 +268,11 @@ Older versions of Cadet ignore the rename table and keep it when saving the sour
 
 Preferences (`Cmd+,`) > Sources adds, edits and removes the same `[sources.<name>]` entries and
 tokens as `cadet source`, including both `Only projects` and `Exclude projects` with `*` wildcards,
-and shows each source's server version and listed projects' storage types (`Markdown`, `SQLite`, or
-`unknown`). The project list and task detail headers show each remote project's storage type
-(`Remote · Markdown`, `Remote · SQLite`, or `Remote · unknown`). The app looks at both files every two seconds, so a change made by the
+and for Cadet server sources shows server version and listed projects' storage types (`Markdown`,
+`SQLite`, or `unknown`). Project list and task detail headers show Cadet remote projects' storage
+type (`Remote · Markdown`, `Remote · SQLite`, or `Remote · unknown`), while non-Cadet adapters
+omit Cadet-only version and storage metadata. The app looks at both files every two seconds, so a
+change made by the
 CLI or by hand appears without a restart. A name cannot be changed in the form.
 Use `cadet source rename` to change a project's display name or prefix. The app uses those names
 in the sidebar, task list, detail, search, prerequisite picker and copied keys.
@@ -290,6 +293,10 @@ listed project. A server that serves Markdown folders scans the whole folder for
 | no token | No token is stored for this address, or the `token_env` variable is not set in the app. An app opened from the Dock or Finder does not see variables set in your shell | Store a token, or start `cadet-desktop` from a terminal |
 | config error | The entry in `config.toml` cannot be used | Correct it there |
 | not available, not served | The source answers, but not for this one project | Look at the project on its server. The other projects are not affected |
+| access lost | The source no longer grants access to this project | Check permissions on the source; cached tasks remain readable |
+| deleted on source | The source reported that this project was deleted | Cached tasks remain readable until the project is forgotten |
+| rate limited | The source is throttling requests | Wait for it to recover; cached tasks remain readable |
+| account mismatch | The credentials resolved to a different account than configured | Check the source's settings or credentials |
 
 Once the desktop has read a project that supports background saving, you can keep editing it
 through connection and token errors. Saved changes wait on this Mac and appear in **Task sync**

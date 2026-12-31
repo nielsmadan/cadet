@@ -42,7 +42,7 @@ the same thing as the disposable index.
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
 | `app` | Reconciliation, the write path, cross-project transfers, deletion guards, cached reads, the durable task outbox, shorthand parsing and the git safety net | `core`, `store-sqlite`, `backend-markdown`, `remote-protocol`, `rusqlite` |
 | `registry` | `config.toml`, the project lock, and opening a local project as an `App`; shared by the CLI, server, and desktop app | `app`, `backend-markdown`, `backend-local-db`, `store-sqlite` |
-| `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
+| `sources` | External project sources: the shared adapter contract (`AdapterRegistry`, `SourceAdapter`, `SourceConnection`, `SourceBackend`), discovery, capability reporting, saved listings, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
 | `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
 | `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait, standalone WAL SQLite storage, and storage over the machine's configured projects | `core`, `remote-protocol`, `registry`, `app`, `rusqlite`, `axum`, `tokio` |
 | `desktop` | The `cadet-desktop` GPUI app: a bounded worker pool for local projects and per-source threads (`CadetWorker`), a debounced Markdown watcher and local-db stamp checks, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `sources`, `store-sqlite`, GPUI |
@@ -51,8 +51,9 @@ the same thing as the disposable index.
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
 (`crates/core/src/identity.rs`). `Registry::open_local_app`
 (`crates/registry/src/open.rs`) picks a local project's backend and builds its `App` for the
-CLI, server, and desktop app. `cadet_sources::open_project` (`crates/sources/src/open.rs`) adds
-the remote backend for clients, which keeps the HTTP client out of `cadet-server`. The CLI
+CLI, server, and desktop app. `cadet_sources::open_project` (`crates/sources/src/open.rs`) resolves the source through
+`AdapterRegistry` (`crates/sources/src/adapter.rs`) to open remote backends for clients, which
+keeps HTTP clients out of `cadet-server` ([source-adapters.md](source-adapters.md)). The CLI
 otherwise stays a thin caller of `App`. The server applies client writes through `App::apply_client_write`
 (`crates/app/src/serve.rs`).
 

@@ -309,16 +309,30 @@ pub fn project_backend_pill(
     palette: &CadetPalette,
     long: bool,
 ) -> AnyElement {
+    project_backend_pill_for(backend, remote_storage, true, palette, long)
+}
+
+pub fn project_backend_pill_for(
+    backend: BackendKind,
+    remote_storage: Option<StorageKind>,
+    show_unknown_storage: bool,
+    palette: &CadetPalette,
+    long: bool,
+) -> AnyElement {
     let (icon_path, label): (&'static str, SharedString) = match (backend, long) {
         (BackendKind::Markdown, false) => ("icons/file-text.svg", "MD".into()),
         (BackendKind::Markdown, true) => ("icons/file-text.svg", "Markdown".into()),
         (BackendKind::LocalDb, false) => ("icons/database.svg", "DB".into()),
         (BackendKind::LocalDb, true) => ("icons/database.svg", "Local DB".into()),
         (BackendKind::Remote, false) => ("icons/globe.svg", "REM".into()),
-        (BackendKind::Remote, true) => (
-            "icons/globe.svg",
-            format!("Remote · {}", remote_storage_label(remote_storage)).into(),
-        ),
+        (BackendKind::Remote, true) => {
+            let label: SharedString = if remote_storage.is_some() || show_unknown_storage {
+                format!("Remote · {}", remote_storage_label(remote_storage)).into()
+            } else {
+                "Remote".into()
+            };
+            ("icons/globe.svg", label)
+        }
     };
     h_flex()
         .flex_shrink_0()

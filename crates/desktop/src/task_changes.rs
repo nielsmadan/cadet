@@ -979,10 +979,14 @@ mod tests {
             md_stamp: None,
             remote: Some(RemoteState {
                 queue: TaskQueue::Unsupported,
+                outbox_target: None,
                 names,
                 synced_ms: Some(1_000),
                 listed: true,
                 storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
                 problem: None,
             }),
         };
@@ -1091,6 +1095,10 @@ mod tests {
         ws.sources = vec![SourceSnapshot {
             name: "studio".into(),
             config: Ok(studio_source),
+            provider_label: Some("Cadet server".into()),
+            account_id: None,
+            completeness: cadet_sources::ListingCompleteness::Complete,
+            capabilities: cadet_core::SourceCapabilities::full(),
             synced_ms: Some(1_000),
             server_version: None,
             hidden: Vec::new(),

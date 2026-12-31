@@ -6,9 +6,9 @@ use super::{
 use crate::worker::CommandReply;
 use cadet_app::App;
 use cadet_app::outbox::{Outbox, OutboxError, OutboxProject, ProjectedTask, TaskChange};
-use cadet_core::{ProjectConfig, Task, TaskUid, revision};
+use cadet_core::{Capability, ProjectConfig, Task, TaskUid, revision};
 use cadet_registry::{BackendKind, Project, Registry};
-use cadet_sources::{ProjectNames, outbox};
+use cadet_sources::{AdapterRegistry, ProjectNames, outbox, project_capabilities_with_adapters};
 use cadet_store_sqlite::TaskSummary;
 use jiff::civil::Date;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,20 +43,31 @@ pub(super) fn store(service: &CadetService, mutation: QueuedMutation) -> WorkerE
     let project_id = mutation.preview.project.id.clone();
     let saved = (|| {
         let (reg, project) = service.find_project(&project_id)?;
-        let target = outbox::target(&project).map_err(queue_error)?;
+        let target =
+            outbox::target_for_registry(&reg, &project, service.adapters()).map_err(queue_error)?;
         if target != mutation.target {
             return Err(ServiceError::TaskTargetChanged);
         }
         let queue = Outbox::open(&reg.root).map_err(queue_error)?;
-        queue
-            .enqueue(&target, mutation.change.clone())
-            .map_err(queue_error)?;
+        outbox::enqueue_with_adapters(
+            &queue,
+            &reg,
+            &project,
+            mutation.change.clone(),
+            service.adapters(),
+        )
+        .map_err(queue_error)?;
         super::mark_write_started();
+        let (listed, access, capabilities) = service.cached_remote_meta(&reg, &project);
         Ok(cached_snapshot(
             &reg,
             &project,
-            true,
+            listed,
             super::cached_project_storage(&reg, &project),
+            access,
+            capabilities,
+            Some(reg.project_location(&project)),
+            service.adapters(),
             mutation.today,
         ))
     })();
@@ -227,16 +238,28 @@ pub(super) fn observe(
     reg: &Registry,
     mut snapshot: ProjectSnapshot,
     supported: bool,
+    adapters: &AdapterRegistry,
     today: Date,
 ) -> ProjectSnapshot {
-    let result = outbox::target(&snapshot.project).and_then(|target| {
+    if !snapshot
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.capabilities.supports(Capability::Outbox))
+    {
+        if let Some(remote) = snapshot.remote.as_mut() {
+            remote.queue = TaskQueue::Unsupported;
+            remote.outbox_target = None;
+        }
+        return snapshot;
+    }
+    let result = outbox::target_for_registry(reg, &snapshot.project, adapters).and_then(|target| {
         Outbox::open(&reg.root)?.record_queued_write_support(&target, supported)
     });
     if let Err(error) = result {
         unavailable(&mut snapshot, error);
         return snapshot;
     }
-    decorate(reg, snapshot, today)
+    decorate(reg, snapshot, adapters, today)
 }
 
 fn unavailable(snapshot: &mut ProjectSnapshot, error: OutboxError) {
@@ -248,22 +271,39 @@ fn unavailable(snapshot: &mut ProjectSnapshot, error: OutboxError) {
 pub(super) fn decorate(
     reg: &Registry,
     mut snapshot: ProjectSnapshot,
+    adapters: &AdapterRegistry,
     today: Date,
 ) -> ProjectSnapshot {
     let project = &snapshot.project;
     if project.backend != BackendKind::Remote {
         return snapshot;
     }
-    let target = match outbox::target(project) {
+    if snapshot
+        .remote
+        .as_ref()
+        .is_some_and(|r| !r.capabilities.supports(Capability::Outbox))
+    {
+        if let Some(remote) = snapshot.remote.as_mut() {
+            remote.queue = TaskQueue::Unsupported;
+            remote.outbox_target = None;
+        }
+        return snapshot;
+    }
+    let target = match outbox::target_for_registry(reg, project, adapters) {
         Ok(target) => target,
         Err(error) => {
             unavailable(&mut snapshot, error);
             return snapshot;
         }
     };
+    if let Some(remote) = snapshot.remote.as_mut() {
+        remote.outbox_target = Some(target.clone());
+    }
     let result = Outbox::open(&reg.root).and_then(|queue| {
         Ok(match queue.queued_writes_supported(&target)? {
-            Some(true) => Some(Ok(outbox::read_project(&queue, project)?)),
+            Some(true) => Some(Ok(outbox::read_project_with_adapters(
+                &queue, project, adapters,
+            )?)),
             Some(false) => Some(Err(TaskQueue::Unsupported)),
             None => None,
         })
@@ -386,17 +426,24 @@ pub(super) fn detail(
     project: &Project,
     app: &App,
     uid: &TaskUid,
+    adapters: &AdapterRegistry,
 ) -> Option<Result<TaskDetailData, ServiceError>> {
     if project.backend != BackendKind::Remote {
         return None;
     }
+    let caps = project_capabilities_with_adapters(reg, project, adapters).ok()?;
+    if !caps.supports(Capability::Outbox) {
+        return None;
+    }
     let result = (|| -> Result<_, OutboxError> {
-        let target = outbox::target(project)?;
+        let target = outbox::target_for_registry(reg, project, adapters)?;
         let queue = Outbox::open(&reg.root)?;
         if queue.queued_writes_supported(&target)? != Some(true) {
             return Ok(None);
         }
-        Ok(Some(outbox::read_task(&queue, project, uid)?))
+        Ok(Some(outbox::read_task_with_adapters(
+            &queue, project, uid, adapters,
+        )?))
     })();
     match result {
         Ok(None) => None,

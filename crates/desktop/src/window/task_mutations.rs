@@ -174,7 +174,7 @@ impl CadetWindow {
         if let Some(target) = self
             .model
             .project_snapshot(project_id)
-            .and_then(|project| cadet_sources::outbox::target(&project.project).ok())
+            .and_then(|project| project.outbox_target())
         {
             self.task_sync.try_now(RetryTargets::Project(target));
         }
@@ -405,11 +405,12 @@ impl CadetWindow {
 
     pub(crate) fn try_sync_project(&mut self, project: OutboxProject, cx: &mut Context<Self>) {
         let id = cadet_sources::outbox::client_project_id(&project);
-        if self.model.project_snapshot(&id).is_some_and(|p| {
-            cadet_sources::outbox::target(&p.project)
-                .as_ref()
-                .is_ok_and(|target| *target == project)
-        }) {
+        if self
+            .model
+            .project_snapshot(&id)
+            .and_then(|p| p.outbox_target())
+            .is_some_and(|target| target == project)
+        {
             self.request_refresh_project(&id, cx);
         }
         self.task_sync.try_now(RetryTargets::Project(project));
@@ -435,11 +436,12 @@ impl CadetWindow {
     ) {
         let was_control = is_cadet_control_context(window);
         let id = cadet_sources::outbox::client_project_id(&project);
-        if self.model.project_snapshot(&id).is_some_and(|p| {
-            cadet_sources::outbox::target(&p.project)
-                .as_ref()
-                .is_ok_and(|target| *target == project)
-        }) {
+        if self
+            .model
+            .project_snapshot(&id)
+            .and_then(|p| p.outbox_target())
+            .is_some_and(|target| target == project)
+        {
             self.request_refresh_project(&id, cx);
         }
         self.task_sync.refresh_comparisons();
@@ -569,17 +571,18 @@ impl CadetWindow {
             Err(error) => return self.rejected_change(&command, error, cx),
         };
         let target = if queued {
-            let project = &self
+            let snapshot = self
                 .model
                 .project_snapshot(&project_id)
-                .expect("known project")
-                .project;
-            match cadet_sources::outbox::target(project) {
-                Ok(target) => Some(target),
-                Err(error) => {
+                .expect("known project");
+            match snapshot.outbox_target() {
+                Some(target) => Some(target),
+                None => {
                     return self.rejected_change(
                         &command,
-                        ServiceError::Message(error.to_string()),
+                        ServiceError::Message(format!(
+                            "project `{project_id}` does not support queued task changes"
+                        )),
                         cx,
                     );
                 }
@@ -660,7 +663,7 @@ impl CadetWindow {
                     .model
                     .projects()
                     .filter_map(|project| {
-                        let target = cadet_sources::outbox::target(&project.project).ok()?;
+                        let target = project.outbox_target()?;
                         projects
                             .contains(&target)
                             .then(|| project.project.id.clone())
@@ -683,7 +686,7 @@ impl CadetWindow {
         let Some(remote) = &snapshot.remote else {
             return;
         };
-        if !matches!(remote.queue, TaskQueue::Unsupported) {
+        if !matches!(remote.queue, TaskQueue::Unsupported) || remote.capabilities.is_read_only() {
             return;
         }
         let project = &snapshot.project;

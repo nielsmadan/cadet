@@ -7,7 +7,12 @@ use crate::service::{
 use crate::task_changes::PendingChanges;
 use crate::task_sync::SyncStatus;
 use cadet_app::render_field_value;
-use cadet_core::{Priorities, Priority, ProjectConfig, State, TaskKey, canonical_due_date};
+use cadet_core::{
+    Capability, Priorities, Priority, ProjectConfig, SourceCapabilities, State, TaskKey,
+    canonical_due_date,
+};
+use cadet_registry::BackendKind;
+use cadet_sources::ProjectAccess;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -313,6 +318,7 @@ impl AppModel {
                 .iter()
                 .map(|state| SourceSnapshot {
                     config: Err(err.clone()),
+                    capabilities: SourceCapabilities::read_only(),
                     ..state.source.clone()
                 })
                 .collect();
@@ -395,6 +401,7 @@ impl AppModel {
         }
         state.problem = None;
         let name = source.name.clone();
+        let authoritative_storage = !source.completeness.is_partial();
         state.source = source;
         let previous = std::mem::take(&mut self.snapshot.projects);
         // It answered, so what kept its projects from being read is over.
@@ -414,7 +421,7 @@ impl AppModel {
             .filter(|project| project.project.source.as_ref() != Some(&name))
             .cloned();
         let incoming = others.chain(projects).collect();
-        self.set_projects(previous, incoming, true);
+        self.set_projects(previous, incoming, authoritative_storage);
     }
 
     pub fn source_state(&self, name: &str) -> Option<&SourceState> {
@@ -431,6 +438,22 @@ impl AppModel {
         self.source_state(project.project.source.as_deref()?)
     }
 
+    pub fn project_is_cadet_remote(&self, project_id: &str) -> bool {
+        let Some(project) = self.project_snapshot(project_id) else {
+            return true;
+        };
+        let Some(source_name) = project.project.source.as_deref() else {
+            return true;
+        };
+        self.source_state(source_name).is_some_and(|state| {
+            state
+                .source
+                .config
+                .as_ref()
+                .is_ok_and(|config| config.kind == cadet_registry::CADET_SOURCE)
+        })
+    }
+
     // What is wrong with the source of a project, or with the project alone.
     pub fn remote_problem(&self, project_id: &str) -> Option<RemoteProblem> {
         let project = self.project_snapshot(project_id)?;
@@ -438,8 +461,19 @@ impl AppModel {
         self.project_source(project)
             .and_then(|state| state.problem.clone())
             .or_else(|| remote.problem.clone())
-            .or_else(|| {
-                (!remote.listed).then(|| RemoteProblem::new(ProblemKind::NotServed, "not listed"))
+            .or_else(|| match remote.access {
+                ProjectAccess::LostAccess => {
+                    Some(RemoteProblem::new(ProblemKind::AccessLost, "access lost"))
+                }
+                ProjectAccess::Deleted => Some(RemoteProblem::new(
+                    ProblemKind::ProjectDeleted,
+                    "deleted on source",
+                )),
+                ProjectAccess::Unlisted => {
+                    Some(RemoteProblem::new(ProblemKind::NotServed, "not listed"))
+                }
+                ProjectAccess::Listed => (!remote.listed)
+                    .then(|| RemoteProblem::new(ProblemKind::NotServed, "not listed")),
             })
     }
 
@@ -503,6 +537,31 @@ impl AppModel {
         sources.chain(projects).collect()
     }
 
+    pub fn project_capabilities(&self, project_id: &str) -> SourceCapabilities {
+        let Some(project) = self.project_snapshot(project_id) else {
+            return SourceCapabilities::read_only();
+        };
+        if project.project.backend != BackendKind::Remote {
+            return SourceCapabilities::full();
+        }
+        project
+            .remote
+            .as_ref()
+            .map(|remote| remote.capabilities)
+            .unwrap_or_else(SourceCapabilities::read_only)
+    }
+
+    pub fn is_read_only(&self, project_id: &str) -> bool {
+        self.project_capabilities(project_id).is_read_only()
+    }
+
+    pub fn capability_block(&self, project_id: &str, capability: Capability) -> Option<String> {
+        self.edit_block(project_id).or_else(|| {
+            (!self.project_capabilities(project_id).supports(capability))
+                .then(|| format!("This source does not support {}.", capability.label()))
+        })
+    }
+
     // Why this project cannot be changed right now.
     pub fn edit_block(&self, project_id: &str) -> Option<String> {
         if self.removed_project.as_deref() == Some(project_id) {
@@ -511,11 +570,27 @@ impl AppModel {
                     .into(),
             );
         }
+        if let Some(problem) = self.remote_problem(project_id)
+            && matches!(
+                problem.kind,
+                ProblemKind::AccessLost | ProblemKind::ProjectDeleted
+            )
+        {
+            return self.remote_advice(project_id);
+        }
+        if self.is_read_only(project_id) {
+            return Some("This source is read-only — editing is disabled.".into());
+        }
         if let Some(project) = self.project_snapshot(project_id)
             && let Some(remote) = &project.remote
         {
             match &remote.queue {
-                crate::service::TaskQueue::Ready(_) if project.config.is_some() => return None,
+                crate::service::TaskQueue::Ready(_)
+                    if project.config.is_some()
+                        && remote.capabilities.supports(Capability::Outbox) =>
+                {
+                    return None;
+                }
                 crate::service::TaskQueue::Unavailable(error) => return Some(error.clone()),
                 _ => {}
             }
@@ -655,6 +730,9 @@ impl AppModel {
         };
         if snap.error.is_some()
             || previous.project.location() != snap.project.location()
+            || (shown.binding.is_some()
+                && cached.binding.is_some()
+                && shown.binding != cached.binding)
             || shown.synced_ms > cached.synced_ms
             || (shown.synced_ms == cached.synced_ms
                 && shown.queue == cached.queue
@@ -688,10 +766,17 @@ impl AppModel {
         else {
             return false;
         };
-        if snap.remote.is_some()
-            && self.snapshot.projects[pos].project.location() != snap.project.location()
-        {
-            return false;
+        if let Some(incoming_remote) = &snap.remote {
+            let prev = &self.snapshot.projects[pos];
+            let prev_binding = prev.remote.as_ref().and_then(|r| r.binding.as_deref());
+            let next_binding = incoming_remote.binding.as_deref();
+            if prev.project.location() != snap.project.location()
+                || (prev_binding.is_some()
+                    && next_binding.is_some()
+                    && prev_binding != next_binding)
+            {
+                return false;
+            }
         }
         let current = self.project_gens.get(&id).copied().unwrap_or(0);
         let last_read = self.applied_project_gens.get(&id).copied().unwrap_or(0);
@@ -1248,7 +1333,9 @@ fn merge_cached(
     let (Some(shown), Some(cached)) = (&prev.remote, &incoming.remote) else {
         return incoming;
     };
-    if prev.project.location() != incoming.project.location() {
+    if prev.project.location() != incoming.project.location()
+        || (shown.binding.is_some() && cached.binding.is_some() && shown.binding != cached.binding)
+    {
         return incoming;
     }
     let storage = if authoritative_storage {
@@ -1257,12 +1344,28 @@ fn merge_cached(
         cached.storage.or(shown.storage)
     };
     let remote = |synced_ms| {
+        let outbox_target = if !cached.capabilities.supports(Capability::Outbox)
+            || matches!(
+                cached.queue,
+                crate::service::TaskQueue::Unsupported | crate::service::TaskQueue::Unavailable(_)
+            ) {
+            None
+        } else {
+            cached
+                .outbox_target
+                .clone()
+                .or_else(|| shown.outbox_target.clone())
+        };
         Some(crate::remote::RemoteState {
             queue: cached.queue.clone(),
+            outbox_target,
             names: cached.names.clone(),
             synced_ms,
             listed: cached.listed,
             storage,
+            access: cached.access,
+            capabilities: cached.capabilities,
+            binding: cached.binding.clone().or_else(|| shown.binding.clone()),
             problem: shown.problem.clone(),
         })
     };
@@ -2005,5 +2108,125 @@ mod tests {
         assert!(!model.apply_project_snapshot(99, late));
         assert!(model.project_snapshot("a").is_none());
         assert!(!model.project_gens.contains_key("a"));
+    }
+
+    #[test]
+    fn apply_queued_projection_rejects_stale_account_at_same_url_and_accepts_matching_fresh_result()
+    {
+        let remote_source_snap = |binding: &str,
+                                  synced_ms: i64,
+                                  storage: Option<cadet_sources::StorageKind>,
+                                  capabilities: SourceCapabilities,
+                                  title: &str| {
+            let mut snap = project_snap(
+                "ext/work",
+                vec![row("ext/work", "u1", 1, title, "todo")],
+                None,
+            );
+            snap.project = Project {
+                id: "ext/work".into(),
+                path: None,
+                place: None,
+                backend: BackendKind::Remote,
+                url: Some("https://shared.example".into()),
+                remote_project: Some("work".into()),
+                token_env: None,
+                source: Some("ext".into()),
+                dirs: Vec::new(),
+            };
+            snap.remote = Some(crate::remote::RemoteState {
+                queue: crate::service::TaskQueue::default(),
+                outbox_target: None,
+                names: cadet_sources::ProjectNames::default(),
+                synced_ms: Some(synced_ms),
+                listed: true,
+                storage,
+                access: ProjectAccess::Listed,
+                capabilities,
+                binding: Some(binding.into()),
+                problem: None,
+            });
+            snap
+        };
+
+        let binding_a = "v1:account:multi:https://shared.example:acct-a";
+        let binding_b = "v1:account:multi:https://shared.example:acct-b";
+        let acct_a = remote_source_snap(
+            binding_a,
+            100,
+            Some(cadet_sources::StorageKind::Markdown),
+            SourceCapabilities::full(),
+            "Alice task",
+        );
+        let acct_b = remote_source_snap(
+            binding_b,
+            150,
+            Some(cadet_sources::StorageKind::Sqlite),
+            SourceCapabilities::read_only(),
+            "Bob task",
+        );
+        assert_eq!(acct_a.project.location(), acct_b.project.location());
+
+        let mut model = AppModel::new(PathBuf::from("/tmp/cadet"), ThemeMode::Dark);
+        assert!(model.apply_workspace_snapshot(
+            1,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                projects: vec![acct_a],
+                ..Default::default()
+            },
+        ));
+        assert!(model.apply_workspace_snapshot(
+            2,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                projects: vec![acct_b],
+                ..Default::default()
+            },
+        ));
+
+        let stale_acct_a = remote_source_snap(
+            binding_a,
+            200,
+            Some(cadet_sources::StorageKind::Markdown),
+            SourceCapabilities::full(),
+            "Alice stale queued task",
+        );
+        assert!(!model.apply_queued_projection(stale_acct_a));
+        let after_reject = model.project_snapshot("ext/work").unwrap();
+        assert_eq!(after_reject.tasks[0].summary.title, "Bob task");
+        let after_reject_remote = after_reject.remote.as_ref().unwrap();
+        assert_eq!(after_reject_remote.binding.as_deref(), Some(binding_b));
+        assert_eq!(after_reject_remote.synced_ms, Some(150));
+        assert_eq!(
+            after_reject_remote.storage,
+            Some(cadet_sources::StorageKind::Sqlite)
+        );
+        assert_eq!(
+            after_reject_remote.capabilities,
+            SourceCapabilities::read_only()
+        );
+
+        let fresh_acct_b = remote_source_snap(
+            binding_b,
+            250,
+            None,
+            SourceCapabilities::read_only(),
+            "Bob fresh queued task",
+        );
+        assert!(model.apply_queued_projection(fresh_acct_b));
+        let after_accept = model.project_snapshot("ext/work").unwrap();
+        assert_eq!(after_accept.tasks[0].summary.title, "Bob fresh queued task");
+        let after_accept_remote = after_accept.remote.as_ref().unwrap();
+        assert_eq!(after_accept_remote.binding.as_deref(), Some(binding_b));
+        assert_eq!(after_accept_remote.synced_ms, Some(250));
+        assert_eq!(
+            after_accept_remote.storage,
+            Some(cadet_sources::StorageKind::Sqlite)
+        );
+        assert_eq!(
+            after_accept_remote.capabilities,
+            SourceCapabilities::read_only()
+        );
     }
 }
