@@ -3740,8 +3740,8 @@ terminal = ["shipped", "wontfix"]
 
 #[gpui::test]
 fn sync_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(cx: &mut TestAppContext) {
-    use crate::support::Machines;
     use crate::support::desk::{Desk, WORK};
+    use crate::support::{CachedTaskReadFault, Machines};
     use cadet_app::{
         TaskChanges,
         outbox::{Outbox, ProblemResolution},
@@ -3845,14 +3845,7 @@ fn sync_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(cx: &m
         find_node_by_element_id(tree, &other_cell_id).is_some()
     });
 
-    let index_files = ["index.db", "index.db-wal", "index.db-shm"];
-    for name in index_files {
-        let path = machines.mac().join(name);
-        if path.exists() {
-            std::fs::rename(&path, machines.mac().join(format!("{name}.backup"))).unwrap();
-        }
-    }
-    std::fs::write(machines.mac().join("index.db"), b"not a sqlite database").unwrap();
+    let read_fault = CachedTaskReadFault::inject(&machines.mac(), WORK, &task.uid);
     let err_tree = wait_a11y_pred(&mut desk.cx, "errored sync comparison", |tree| {
         find_node_by_element_id(tree, &other_status_id).is_some_and(|node| {
             node["aria"]["value"]
@@ -3946,16 +3939,7 @@ fn sync_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(cx: &m
     assert!(!desk.cx.update(|window, cx| window.has_active_dialog(cx)));
 
     let _ = tab_until(&mut desk.cx, &retry_load_id, false);
-    for name in index_files {
-        let path = machines.mac().join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).unwrap();
-        }
-        let backup = machines.mac().join(format!("{name}.backup"));
-        if backup.exists() {
-            std::fs::rename(&backup, &path).unwrap();
-        }
-    }
+    read_fault.restore();
     press_key(&mut desk.cx, "space");
     assert!(
         a11y_tree(&mut desk.cx)["gpui_focus"].as_str().is_some(),
