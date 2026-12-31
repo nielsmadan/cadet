@@ -2,6 +2,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::list_items::{ListItems, ListPart};
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 224;
@@ -59,6 +61,8 @@ pub struct DesktopPrefs {
     pub sidebar_width: u16,
     pub last_nav: Option<String>,
     pub hints_enabled: bool,
+    pub list: ListItems,
+    pub list_edited: bool,
     pub save_blocked: bool,
 }
 
@@ -70,6 +74,8 @@ impl Default for DesktopPrefs {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             last_nav: None,
             hints_enabled: true,
+            list: ListItems::default(),
+            list_edited: false,
             save_blocked: false,
         }
     }
@@ -150,6 +156,12 @@ impl DesktopPrefs {
             }
         }
         doc["hints_enabled"] = toml_edit::value(self.hints_enabled);
+        if self.list_edited {
+            let hidden = self.list.hidden.iter().map(|part| part.as_str());
+            set_string_list(&mut doc, "list_hidden", hidden.collect());
+            let fields = self.list.fields.iter().map(String::as_str);
+            set_string_list(&mut doc, "list_fields", fields.collect());
+        }
 
         std::fs::create_dir_all(cadet_home)?;
         let tmp = tmp_file(&path);
@@ -228,7 +240,57 @@ fn parse_document(doc: &toml_edit::DocumentMut, path: &Path) -> Result<DesktopPr
         })?;
     }
 
+    for raw in string_list(doc, "list_hidden", path)? {
+        let part = ListPart::parse(&raw).ok_or_else(|| {
+            let known = ListPart::ALL.map(ListPart::as_str).join("`, `");
+            format!(
+                "unknown `list_hidden` entry `{raw}` in {}: expected `{known}`",
+                path.display()
+            )
+        })?;
+        prefs.list.hidden.insert(part);
+    }
+
+    for name in string_list(doc, "list_fields", path)? {
+        if !prefs.list.shows_field(&name) {
+            prefs.list.fields.push(name);
+        }
+    }
+
     Ok(prefs)
+}
+
+fn string_list(
+    doc: &toml_edit::DocumentMut,
+    key: &str,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    let Some(item) = doc.get(key) else {
+        return Ok(Vec::new());
+    };
+    strings(item)
+        .map(|values| values.into_iter().map(str::to_string).collect())
+        .ok_or_else(|| {
+            format!(
+                "invalid `{key}` in {}: expected a list of strings",
+                path.display()
+            )
+        })
+}
+
+fn strings(item: &toml_edit::Item) -> Option<Vec<&str>> {
+    item.as_array()?
+        .iter()
+        .map(|value| value.as_str())
+        .collect()
+}
+
+fn set_string_list(doc: &mut toml_edit::DocumentMut, key: &str, values: Vec<&str>) {
+    if values.is_empty() {
+        doc.remove(key);
+    } else if doc.get(key).and_then(strings).as_ref() != Some(&values) {
+        doc[key] = toml_edit::value(values.into_iter().collect::<toml_edit::Array>());
+    }
 }
 
 fn tmp_file(path: &Path) -> PathBuf {
@@ -265,6 +327,11 @@ mod tests {
         prefs.sidebar_width = 310;
         prefs.last_nav = Some("project:work".to_string());
         prefs.hints_enabled = false;
+        prefs.list = ListItems {
+            hidden: [ListPart::Tags, ListPart::Priority].into(),
+            fields: vec!["review_ready".into(), "points".into()],
+        };
+        prefs.list_edited = true;
         prefs.save_to(dir.path()).unwrap();
 
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -272,6 +339,7 @@ mod tests {
 
         let (reloaded, err) = DesktopPrefs::load_from(dir.path());
         assert_eq!(err, None);
+        prefs.list_edited = false;
         assert_eq!(reloaded, prefs);
 
         let leftover: Vec<_> = std::fs::read_dir(dir.path())
@@ -350,5 +418,69 @@ mod tests {
         let (prefs, err) = DesktopPrefs::load_from(dir.path());
         assert!(prefs.save_blocked);
         assert!(err.unwrap().contains("sidebar_width"));
+    }
+    #[test]
+    fn default_list_items_leave_no_keys_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = DesktopPrefs::path(dir.path());
+        std::fs::write(
+            &path,
+            "list_hidden = [\"tags\"]\nlist_fields = [\"points\"]\n",
+        )
+        .unwrap();
+        let (mut prefs, err) = DesktopPrefs::load_from(dir.path());
+        assert_eq!(err, None);
+        prefs.list = ListItems::default();
+        prefs.list_edited = true;
+        prefs.save_to(dir.path()).unwrap();
+
+        let saved: toml_edit::DocumentMut =
+            std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!saved.contains_key("list_hidden"));
+        assert!(!saved.contains_key("list_fields"));
+    }
+
+    #[test]
+    fn a_save_without_a_list_change_keeps_the_text_of_the_list_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = DesktopPrefs::path(dir.path());
+        let (mut prefs, _) = DesktopPrefs::load_from(dir.path());
+        let by_hand = "list_fields = [\n  \"points\", # first\n]\n";
+        std::fs::write(&path, by_hand).unwrap();
+        prefs.sidebar_collapsed = true;
+        prefs.save_to(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(by_hand), "{saved}");
+        assert!(saved.contains("sidebar_collapsed = true"), "{saved}");
+    }
+
+    #[test]
+    fn a_list_change_keeps_the_text_of_the_key_it_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = DesktopPrefs::path(dir.path());
+        let by_hand = "list_fields = [\n  \"points\", # first\n]\n";
+        std::fs::write(&path, by_hand).unwrap();
+        let (mut prefs, _) = DesktopPrefs::load_from(dir.path());
+        prefs.list.hidden.insert(ListPart::Tags);
+        prefs.list_edited = true;
+        prefs.save_to(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(by_hand), "{saved}");
+        assert!(saved.contains("list_hidden = [\"tags\"]"), "{saved}");
+    }
+
+    #[test]
+    fn unusable_list_settings_block_overwrite_and_name_the_key() {
+        for (original, named) in [
+            ("list_hidden = [\"tagz\"]\n", "tagz"),
+            ("list_hidden = \"tags\"\n", "list_hidden"),
+            ("list_fields = [1]\n", "list_fields"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(DesktopPrefs::path(dir.path()), original).unwrap();
+            let (prefs, err) = DesktopPrefs::load_from(dir.path());
+            assert!(prefs.save_blocked, "{original}");
+            assert!(err.unwrap().contains(named), "{original}");
+        }
     }
 }

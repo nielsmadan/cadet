@@ -3261,6 +3261,7 @@ fn sources_view_row_labels_and_confirmation_accessibility(cx: &mut TestAppContex
         theme_mode: cadet_desktop::prefs::ThemeMode::System,
         persistence_notice: None,
         global_error: None,
+        list: None,
         sources: Some(cadet_desktop::views::sources::SourceList {
             states: vec![cadet_desktop::state::SourceState {
                 source: cadet_desktop::remote::SourceSnapshot {

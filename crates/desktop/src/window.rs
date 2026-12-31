@@ -28,6 +28,7 @@ use crate::DesktopConfig;
 use crate::assets::LOGO_PATH;
 use crate::db_stamp::DbStamp;
 use crate::draft_watcher::{DraftWatchEvent, DraftWatcher, MergeOutcome};
+use crate::list_items::{ListChange, field_choices};
 use crate::markdown_stamp::MarkdownStamp;
 use crate::prefs::{
     DEFAULT_SIDEBAR_WIDTH, DesktopPrefs, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ThemeMode,
@@ -65,6 +66,7 @@ use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave
 use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
+use crate::views::list_settings::ListSettings;
 use crate::views::sidebar::{SidebarProps, render_sidebar};
 use crate::views::sources::{SourceActions, SourceList, SourceProjectInfo, SourcesView};
 use crate::views::triage::{
@@ -2799,6 +2801,13 @@ impl CadetWindow {
         }
     }
 
+    pub fn change_list_items(&mut self, change: ListChange, cx: &mut Context<Self>) {
+        self.prefs.list = self.prefs.list.changed(change);
+        self.prefs.list_edited = true;
+        self.save_prefs(cx);
+        cx.notify();
+    }
+
     pub fn open_legend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_page_focus(window, cx);
         self.shortcuts.open_legend_sheet(window, cx);
@@ -2854,6 +2863,20 @@ impl CadetWindow {
             }
         }
         SettingsData {
+            list: Some(ListSettings {
+                items: self.prefs.list.clone(),
+                choices: field_choices(&self.model.snapshot.projects, &self.prefs.list.fields),
+                notice: self.prefs_notice.as_ref().map(|notice| {
+                    if self.prefs.save_blocked {
+                        format!(
+                            "{}. Choices made here are lost when Cadet quits.",
+                            notice.trim_end()
+                        )
+                    } else {
+                        notice.clone()
+                    }
+                }),
+            }),
             theme_mode: self.prefs.theme_mode,
             persistence_notice: self.shortcuts.persistence_notice(),
             global_error: self.shortcuts.global_activator_notice(),
@@ -2869,6 +2892,7 @@ impl CadetWindow {
     fn open_settings(&mut self, target: Option<SettingsTarget>, cx: &mut Context<Self>) {
         let weak_set = cx.weak_entity();
         let weak_hints = cx.weak_entity();
+        let weak_list = cx.weak_entity();
         let save = cx.weak_entity();
         let remove = cx.weak_entity();
         let refresh = cx.weak_entity();
@@ -2884,6 +2908,9 @@ impl CadetWindow {
                     this.prefs.hints_enabled = enabled;
                     this.save_prefs(cx);
                 });
+            }),
+            change_list: Rc::new(move |change, app| {
+                let _ = weak_list.update(app, |this, cx| this.change_list_items(change, cx));
             }),
             source_actions: SourceActions {
                 save: Rc::new(move |form, app| {
@@ -7066,25 +7093,31 @@ impl CadetWindow {
         }
         self.prefs_save_dirty = false;
         let prefs = self.prefs.clone();
+        self.prefs.list_edited = false;
         let home = self.config.cadet_home.clone();
         self.prefs_save_task = Some(cx.spawn(async move |weak, cx| {
             let mut next = Some((prefs, home));
             while let Some((prefs, home)) = next.take() {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { prefs.save_to(&home) })
+                    .spawn(
+                        async move { prefs.save_to(&home).map_err(|err| (err, prefs.list_edited)) },
+                    )
                     .await;
                 let more = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => this.prefs_notice = None,
-                        Err(err) => {
+                        Err((err, list_edited)) => {
+                            this.prefs.list_edited |= list_edited;
                             this.prefs_notice =
                                 Some(format!("failed to save desktop preferences: {err}"));
                         }
                     }
                     let follow_up = if this.prefs_save_dirty && !this.prefs.save_blocked {
                         this.prefs_save_dirty = false;
-                        Some((this.prefs.clone(), this.config.cadet_home.clone()))
+                        let prefs = this.prefs.clone();
+                        this.prefs.list_edited = false;
+                        Some((prefs, this.config.cadet_home.clone()))
                     } else {
                         this.prefs_save_task = None;
                         None
@@ -7303,6 +7336,8 @@ impl Render for CadetWindow {
             match self.model.route {
                 Route::List => render_list_view(ListViewProps {
                     model: &self.model,
+                    items: &self.prefs.list,
+                    width: f32::from(self.main_pane_size(window).width),
                     palette: &palette,
                     search_input: &self.search_input,
                     scroll_handle: &self.list_scroll_handle,

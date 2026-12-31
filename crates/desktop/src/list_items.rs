@@ -1,0 +1,267 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::service::{ProjectSnapshot, TaskRow};
+
+const MAX_VALUE_CHARS: usize = 80;
+pub const FIELD_CHIP_MAX_WIDTH: f32 = 220.;
+pub const ROW_GAP: f32 = 6.;
+// The key, tags, due date and priority next to a title that can still be read.
+const ONE_LINE_BASE_WIDTH: f32 = 560.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ListPart {
+    Key,
+    Progress,
+    Prerequisites,
+    Tags,
+    Due,
+    Priority,
+}
+
+impl ListPart {
+    pub const ALL: [ListPart; 6] = [
+        ListPart::Key,
+        ListPart::Progress,
+        ListPart::Prerequisites,
+        ListPart::Tags,
+        ListPart::Due,
+        ListPart::Priority,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListPart::Key => "key",
+            ListPart::Progress => "progress",
+            ListPart::Prerequisites => "prerequisites",
+            ListPart::Tags => "tags",
+            ListPart::Due => "due",
+            ListPart::Priority => "priority",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|part| part.as_str() == raw)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ListPart::Key => "Key",
+            ListPart::Progress => "Sub-task progress",
+            ListPart::Prerequisites => "Prerequisites",
+            ListPart::Tags => "Tags",
+            ListPart::Due => "Due date",
+            ListPart::Priority => "Priority",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListItems {
+    pub hidden: BTreeSet<ListPart>,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListChange {
+    Part { part: ListPart, shown: bool },
+    Field { name: String, shown: bool },
+    Reset,
+}
+
+impl ListItems {
+    pub fn shows(&self, part: ListPart) -> bool {
+        !self.hidden.contains(&part)
+    }
+
+    pub fn shows_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|field| field == name)
+    }
+
+    pub fn changed(&self, change: ListChange) -> Self {
+        let mut next = self.clone();
+        match change {
+            ListChange::Part { part, shown: true } => {
+                next.hidden.remove(&part);
+            }
+            ListChange::Part { part, shown: false } => {
+                next.hidden.insert(part);
+            }
+            ListChange::Field { name, shown } => {
+                next.fields.retain(|field| *field != name);
+                if shown {
+                    next.fields.push(name);
+                }
+            }
+            ListChange::Reset => next = Self::default(),
+        }
+        next
+    }
+
+    pub fn values(&self, row: &TaskRow) -> Vec<(String, String)> {
+        self.fields
+            .iter()
+            .filter_map(|name| {
+                let value = row.summary.fields.get(name)?;
+                let text = one_line(&cadet_app::render_field_value(value));
+                (!text.is_empty()).then(|| (name.clone(), text))
+            })
+            .collect()
+    }
+
+    pub fn fields_fit_beside_title(&self, list_width: f32) -> bool {
+        let fields_width = (FIELD_CHIP_MAX_WIDTH + ROW_GAP) * self.fields.len() as f32;
+        list_width >= ONE_LINE_BASE_WIDTH + fields_width
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= MAX_VALUE_CHARS {
+        return joined;
+    }
+    let kept: String = joined.chars().take(MAX_VALUE_CHARS - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldChoice {
+    pub name: String,
+    pub projects: Vec<String>,
+}
+
+pub fn field_choices(projects: &[ProjectSnapshot], chosen: &[String]) -> Vec<FieldChoice> {
+    let mut declared: BTreeMap<&str, Vec<String>> = chosen
+        .iter()
+        .map(|name| (name.as_str(), Vec::new()))
+        .collect();
+    for project in projects {
+        for field in project.config.iter().flat_map(|config| &config.fields) {
+            declared
+                .entry(&field.name)
+                .or_default()
+                .push(project.display_name());
+        }
+    }
+    declared
+        .into_iter()
+        .map(|(name, projects)| FieldChoice {
+            name: name.to_string(),
+            projects,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadet_core::{FieldValue, Priority, TaskKey};
+    use cadet_registry::BackendKind;
+    use cadet_store_sqlite::TaskSummary;
+
+    fn row(fields: &[(&str, FieldValue)]) -> TaskRow {
+        TaskRow {
+            progress: None,
+            project_id: "p".into(),
+            project_name: "Project".into(),
+            project_prefix: "PRJ".into(),
+            backend: BackendKind::Markdown,
+            summary: TaskSummary {
+                uid: "u-1".into(),
+                key: TaskKey::new("PRJ", 1),
+                title: "Task".into(),
+                state: "todo".into(),
+                updated: None,
+                due: None,
+                priority: Priority::Normal,
+                tags: Vec::new(),
+                depends_on: Vec::new(),
+                parent: None,
+                fields: fields
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect(),
+            },
+            waits: Vec::new(),
+            is_eligible: true,
+            eligibility_unknown: false,
+            is_terminal: false,
+            is_overdue: false,
+            is_due_today: false,
+        }
+    }
+
+    fn choosing(fields: &[&str]) -> ListItems {
+        ListItems {
+            fields: fields.iter().map(|name| name.to_string()).collect(),
+            ..ListItems::default()
+        }
+    }
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.into(), value.into())
+    }
+
+    #[test]
+    fn values_follow_the_chosen_order_and_skip_fields_the_task_lacks() {
+        let row = row(&[
+            ("ready", FieldValue::Str("yes".into())),
+            ("points", FieldValue::Int(3)),
+            ("other", FieldValue::Bool(true)),
+        ]);
+        assert_eq!(
+            choosing(&["points", "missing", "ready"]).values(&row),
+            [pair("points", "3"), pair("ready", "yes")]
+        );
+    }
+
+    #[test]
+    fn values_without_text_are_skipped() {
+        let row = row(&[
+            ("labels", FieldValue::List(Vec::new())),
+            ("note", FieldValue::Str(" \n".into())),
+        ]);
+        assert_eq!(choosing(&["labels", "note"]).values(&row), []);
+    }
+
+    #[test]
+    fn a_long_multiline_value_becomes_one_shortened_line() {
+        let row = row(&[(
+            "note",
+            FieldValue::Str(format!("first\nline {}", "x".repeat(200))),
+        )]);
+        let (_, text) = choosing(&["note"]).values(&row).remove(0);
+        assert!(text.starts_with("first line xxx"), "{text}");
+        assert!(text.ends_with('…'), "{text}");
+        assert_eq!(text.chars().count(), MAX_VALUE_CHARS);
+    }
+
+    #[test]
+    fn choosing_a_field_again_keeps_one_entry_at_the_end() {
+        let items = choosing(&["ready", "points"]).changed(ListChange::Field {
+            name: "ready".into(),
+            shown: true,
+        });
+        assert_eq!(items.fields, ["points", "ready"]);
+    }
+
+    #[test]
+    fn a_hidden_part_comes_back_when_it_is_shown() {
+        let hidden = ListItems::default().changed(ListChange::Part {
+            part: ListPart::Tags,
+            shown: false,
+        });
+        assert!(!hidden.shows(ListPart::Tags));
+        let shown = hidden.changed(ListChange::Part {
+            part: ListPart::Tags,
+            shown: true,
+        });
+        assert_eq!(shown, ListItems::default());
+    }
+
+    #[test]
+    fn each_chosen_field_needs_more_width_to_stay_beside_the_title() {
+        assert!(choosing(&["a"]).fields_fit_beside_title(800.));
+        assert!(!choosing(&["a", "b"]).fields_fit_beside_title(800.));
+        assert!(choosing(&["a", "b"]).fields_fit_beside_title(1020.));
+    }
+}

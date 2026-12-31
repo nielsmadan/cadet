@@ -120,6 +120,11 @@ descendants. Hover over an incomplete count to see what Cadet could not check. C
 task with open sub-tasks names them and asks whether to close anyway. Closing the last
 sub-task leaves its parent open.
 
+Choose what each task in a list shows under Preferences (`Cmd+,`) > List. You can hide built-in
+details and add custom fields, which appear with their name and value. The choice applies to every
+project on this computer. See
+[What a list item shows](docs/configuration.md#what-a-list-item-shows).
+
 | Shortcut | Action |
 |---|---|
 | `Cmd+K` | Command palette |
