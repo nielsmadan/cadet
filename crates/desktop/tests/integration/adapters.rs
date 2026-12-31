@@ -2,21 +2,17 @@ use crate::support::Machines;
 use crate::support::desk::{Desk, WORK, draft, form, today};
 use cadet_app::TaskChanges;
 use cadet_core::{Capability, DependencyLink, TaskUid};
-use cadet_desktop::DesktopConfig;
 use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
-use cadet_desktop::service::{CadetService, CadetWorker, CreateDraft, ServiceError, TagChange};
+use cadet_desktop::service::{CadetService, CreateDraft, ServiceError, TagChange};
 use cadet_desktop::shortcuts::CommandContext;
 use cadet_desktop::state::{NavTarget, Route};
-use cadet_desktop::window::CadetWindow;
 use cadet_sources::fixture_adapter::mock_server::{MockFixtureServer, MockResponse};
 use cadet_sources::fixture_adapter::{
     FixtureProjectConfigDto, FixtureProjectItem, FixtureProjectsPage, FixtureTaskDto,
     FixtureTasksPage, FixtureWhoami,
 };
 use cadet_sources::{AdapterRegistry, ListingCompleteness};
-use gpui::{AnyWindowHandle, AppContext as _, TestAppContext, VisualTestContext};
-use gpui_component::Root;
-use std::path::PathBuf;
+use gpui::TestAppContext;
 use std::sync::{Arc, Mutex};
 
 const FIXTURE_TOKEN: &str = "synthetic-desktop-fixture-token";
@@ -33,41 +29,6 @@ fn fixture_form(url: &str) -> SourceForm {
         exclude: Vec::new(),
         replace: false,
     }
-}
-
-fn open_desk_with_adapters(
-    cadet_home: PathBuf,
-    adapters: AdapterRegistry,
-    cx: &mut TestAppContext,
-) -> Desk {
-    cx.executor().allow_parking();
-    cx.update(gpui_component::init);
-    let config = DesktopConfig {
-        cadet_home: cadet_home.clone(),
-        enable_global_hotkeys: false,
-        enable_watcher: false,
-        watcher_poll_interval: None,
-    };
-    let worker = CadetWorker::with_adapters(cadet_home, adapters);
-    let mut slot = None;
-    let window = cx.add_window(|window, cx| {
-        let view = cx.new(|cx| {
-            let mut win = CadetWindow::new_with_worker(config, Some(worker), window, cx);
-            win.set_today_override(Some(today()));
-            win
-        });
-        slot = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let handle: AnyWindowHandle = window.into();
-    let mut desk = Desk {
-        view: slot.unwrap(),
-        cx: VisualTestContext::from_window(handle, cx),
-    };
-    desk.wait("local project loaded", |w| {
-        w.model().project_snapshot("own").is_some()
-    });
-    desk
 }
 
 #[cfg(not(feature = "fixture-adapter"))]
@@ -154,7 +115,7 @@ fn desktop_runs_cadet_and_fixture_side_by_side_and_gates_edits_with_zero_request
         .create_task(WORK, draft("Cadet writable task"), today())
         .unwrap();
 
-    let mut desk = open_desk_with_adapters(machines.mac(), adapters.clone(), cx);
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters.clone(), cx);
     desk.wait("both sources synced", |w| {
         w.model().project_snapshot(WORK).is_some_and(|p| {
             p.tasks
@@ -543,7 +504,7 @@ fn desktop_preserves_cache_on_partial_or_failed_refresh_and_shows_distinct_state
         .save_source(fixture_form(&fixture_srv.url), &|_| {})
         .unwrap();
 
-    let mut desk = open_desk_with_adapters(machines.mac(), adapters, cx);
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters, cx);
     desk.wait("fixture tasks cached", |w| {
         w.model()
             .project_snapshot("readonly/alpha")
@@ -851,7 +812,7 @@ fn desktop_fails_closed_on_account_switch_and_preserves_cached_tasks(cx: &mut Te
         .save_source(fixture_form(&fixture_srv.url), &|_| {})
         .unwrap();
 
-    let mut desk = open_desk_with_adapters(machines.mac(), adapters, cx);
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters, cx);
     desk.wait("fixture account task cached", |w| {
         w.model()
             .project_snapshot("readonly/alpha")

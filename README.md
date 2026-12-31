@@ -19,6 +19,9 @@ its tasks in a backend chosen when the project is created:
   in `index.db` for offline `ls` and `show`. Add the machine once as a source to work on all of
   its projects.
 
+A Todoist account can be added as a source too. Cadet only reads it; see
+[docs/todoist.md](docs/todoist.md).
+
 The backend holds the real data, so it stays recoverable and portable. A local SQLite index
 keeps commands fast and can be deleted at any time: the next command rebuilds it from the
 backends.

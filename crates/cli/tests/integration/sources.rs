@@ -447,7 +447,7 @@ fn a_rejected_token_and_an_unknown_type_leave_the_rest_working() {
     let m = Machines::new();
     ok(&m.mac(), &["--project", "studio/work", "add", "still here"]);
     m.append_config(&format!(
-        "[sources.locked]\ntype = \"cadet\"\nurl = \"{}\"\ntoken_env = \"LOCKED_TOKEN\"\n\n[sources.later]\ntype = \"todoist\"\n",
+        "[sources.locked]\ntype = \"cadet\"\nurl = \"{}\"\ntoken_env = \"LOCKED_TOKEN\"\n\n[sources.later]\ntype = \"unheard-of\"\n",
         m.url()
     ));
     let mac = |args: &[&str]| {
@@ -470,7 +470,7 @@ fn a_rejected_token_and_an_unknown_type_leave_the_rest_working() {
         "{}",
         all.err
     );
-    assert!(all.err.contains("unknown type `todoist`"), "{}", all.err);
+    assert!(all.err.contains("unknown type `unheard-of`"), "{}", all.err);
     assert!(!all.err.contains("not-the-token"), "{}", all.err);
     for args in [
         &["ls"][..],
@@ -484,7 +484,7 @@ fn a_rejected_token_and_an_unknown_type_leave_the_rest_working() {
     assert!(!mac(&["--project", "locked/work", "ls"]).ok);
     let later = mac(&["--project", "later/work", "ls"]);
     assert!(
-        !later.ok && later.err.contains("unknown type `todoist`"),
+        !later.ok && later.err.contains("unknown type `unheard-of`"),
         "{}",
         later.err
     );
@@ -728,7 +728,7 @@ fn listing_projects_shows_what_is_known_without_asking_a_source() {
     let mut m = Machines::new();
     let silent = m.stop_keeping_port();
     m.append_config(&format!(
-        "[sources.fresh]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.later]\ntype = \"todoist\"\n",
+        "[sources.fresh]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.later]\ntype = \"unheard-of\"\n",
         m.url()
     ));
     let ran = run(&m.mac(), &["project", "ls"]);
@@ -743,7 +743,7 @@ fn listing_projects_shows_what_is_known_without_asking_a_source() {
     ] {
         assert!(ran.out.contains(expected), "{expected}: {}", ran.out);
     }
-    assert!(ran.err.contains("unknown type `todoist`"), "{}", ran.err);
+    assert!(ran.err.contains("unknown type `unheard-of`"), "{}", ran.err);
     assert_eq!(
         silent.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

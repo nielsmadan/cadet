@@ -140,7 +140,7 @@ fn edits_keep_comments_and_keys_this_version_does_not_know() {
     let home = tempfile::tempdir().unwrap();
     let mut reg = load(
         home.path(),
-        "# mine\n[sources.studio]\ntype = \"cadet\" # kind\nurl = \"http://old\"\ncolour = \"red\"\nprojects = [\"a\"]\n\n[sources.todo]\ntype = \"todoist\"\n",
+        "# mine\n[sources.studio]\ntype = \"cadet\" # kind\nurl = \"http://old\"\ncolour = \"red\"\nprojects = [\"a\"]\n\n[sources.todo]\ntype = \"unheard-of\"\n",
     );
     reg.update(|reg| reg.put_source("studio", &source("http://new"), true))
         .unwrap();
@@ -150,7 +150,7 @@ fn edits_keep_comments_and_keys_this_version_does_not_know() {
         "# kind",
         "colour = \"red\"",
         "url = \"http://new\"",
-        "type = \"todoist\"",
+        "type = \"unheard-of\"",
     ] {
         assert!(text.contains(kept), "{kept}: {text}");
     }

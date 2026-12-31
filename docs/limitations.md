@@ -83,3 +83,17 @@ These items are current limitations, not implemented behavior.
 
 Identity resolution still spreads index mutations across several outcome handlers.
 A future declarative mutation set should make pending deletions, renumbers, cache rows, and high-water updates apply through one path so the two reconciliation modes cannot drift.
+
+## Todoist
+
+- Reads only. Comments, attachments, reminders, collaborators' names, labels' colours and tasks completed before the source was added are not shown.
+- Signing in with a browser is not implemented: the source needs a personal API token.
+- `cadet-desktop` shows and edits an existing Todoist source, but adding one takes `cadet source add`.
+- The Sync API documentation does not say how it answers an expired checkpoint. Cadet starts over only on a `400` that names the sync token; any other wording is shown as an error and the last good tasks stay. `just test-todoist-live` reports the real wording.
+- It also does not say how lost access to a shared project appears in an incremental answer. Cadet reads it from the account's own collaborator state or from the project's absence in a complete answer, so until then the project keeps looking current.
+- A task missing from a complete answer without a recorded completion is marked `unlisted`. It may have been deleted, or have moved to a project this account cannot see.
+- After an expired checkpoint, at most 40 requests look for completions. Tasks not found by then stay `unlisted`, as do all of them when Todoist refuses the lookup.
+- Deleting a task, or archiving or deleting a section, also affects its sub-tasks or tasks. Cadet acts only on what Todoist reports for each task, and the documentation does not say whether it reports all of them, so such tasks may stay `open` until the next complete answer.
+- While a source is being added, Cadet does not know the account yet, so another attempt sends one request even if Todoist just asked it to wait. While an account has to wait, its source cannot be switched to another account.
+- A task with a creation or change time Cadet cannot read stops the refresh of the whole account with an error that names the task; the last good state stays.
+- A project id is Todoist's own opaque id, so commands need that id; `cadet source ls` and `cadet project ls` show the name beside it.

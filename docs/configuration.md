@@ -122,12 +122,14 @@ remote server data.
 
 ## Sources
 
-A source is another machine's `cadet-server`. Add it once:
+A source is another machine's `cadet-server`, or a Todoist account that Cadet only reads
+([todoist.md](todoist.md)). Add it once:
 
 ```bash
 cadet source add studio --url https://studio.example.com     # asks for the token, not shown
 cadet source add studio --url https://studio.example.com --token-stdin < token-file
 cadet source add studio --url https://studio.example.com --token-env STUDIO_TOKEN
+cadet source add todo --type todoist
 ```
 
 `source add` asks the server for its projects first, and saves nothing if that fails. Each
@@ -136,8 +138,8 @@ and JSON output, without an entry of its own in `config.toml`.
 
 | Key | Meaning |
 |---|---|
-| `[sources.<name>] type` | Required source adapter type (`cadet` for a Cadet server; `cadet source add --type` defaults to `cadet`). An unknown type fails closed and is left out |
-| `[sources.<name>] url` | Base URL of the source |
+| `[sources.<name>] type` | Required source adapter type (`cadet` for a Cadet server, `todoist` for a Todoist account; `cadet source add --type` defaults to `cadet`). An unknown type fails closed and is left out |
+| `[sources.<name>] url` | Base URL of the source. `source add --url` may be left out for a type with one fixed address |
 | `[sources.<name>] account` | Optional account identifier required by multi-account adapters; mismatched accounts fail closed |
 | `[sources.<name>] projects` | Optional list of project ids or `*` patterns to show (`source add --only <pattern>`). Missing means all |
 | `[sources.<name>] exclude` | Optional list of project ids or `*` patterns to hide (`source add --exclude <pattern>`). Exclusions always win |
@@ -158,7 +160,7 @@ has a bad configuration. If that source has a `rename` table, name the project e
 
 | Command | Effect |
 |---|---|
-| `cadet source ls` | Asks every source for its projects; shows Cadet server version and each Cadet project's storage type (`markdown`, `sqlite`, or `unknown`), errors, when it last answered, and when each project's tasks were last read |
+| `cadet source ls` | Asks every source for its projects; shows Cadet server version and each Cadet project's storage type (`markdown`, `sqlite`, or `unknown`), the name the source gives a project when it differs from its id, errors, when it last answered, and when each project's tasks were last read |
 | `cadet source token <name>` | Replaces the stored token after checking it |
 | `cadet source add <name> --force …` | Replaces the source's settings |
 | `cadet project add <source>/<id> …` | Creates a new project on the source's server (when the server allows remote project creation) |

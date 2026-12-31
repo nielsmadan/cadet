@@ -15,10 +15,10 @@ Cadet discovers and opens external sources through a shared adapter contract in 
 
 All provider types live in `crates/sources/src/adapter.rs`:
 
-- **`SourceAdapter`**: declares an `AdapterDescriptor` (`kind`, `label`, `requires_url`, `requires_explicit_account`, `capabilities`) and implements `validate_config` and `connect(&self, ctx: ConnectContext<'_>, warn: &dyn Fn(&str)) -> Result<Arc<dyn SourceConnection>, SourceError>`.
+- **`SourceAdapter`**: declares an `AdapterDescriptor` (`kind`, `label`, `requires_url`, `default_url` for a provider with one fixed address, `requires_explicit_account`, `capabilities`) and implements `validate_config` and `connect(&self, ctx: ConnectContext<'_>, warn: &dyn Fn(&str)) -> Result<Arc<dyn SourceConnection>, SourceError>`.
 - **`SourceConnection`**: reports `account_id() -> Result<Option<String>, SourceError>`, runs `discover(&self, checkpoint: Option<&[u8]>) -> Result<SourceDiscovery, SourceError>`, and opens a project via `open_project(&self, project_id: &str, options: OpenProjectOptions) -> Result<Box<dyn SourceBackend>, SourceError>`.
 - **`SourceBackend`**: extends `cadet_core::Backend` with `source_capabilities`, `server_storage`, `server_version`, `server_identity`, `load_project_toml`, `save_project_toml`, `with_command`, `with_queued_errors`, `with_cached_read_timeout`, `clone_backend`, `connection`, and `into_backend`.
-- **`AdapterRegistry`**: the single registration point (`AdapterRegistry::default()` registers `CadetAdapter`). Unrecognized source `type` values fail closed during resolution and never inherit write capabilities.
+- **`AdapterRegistry`**: the single registration point (`AdapterRegistry::default()` registers `CadetAdapter` and `TodoistAdapter`). Unrecognized source `type` values fail closed during resolution and never inherit write capabilities.
 
 ## Capabilities and fail-closed rules
 
@@ -52,6 +52,20 @@ Discovery and task reconciliation represent degraded states distinctly:
 - **Failed refresh**: network, rate-limit, auth, or server errors leave cached tasks and stored checkpoints intact.
 - **Lost access vs explicit deletion vs unlisted**: `ProjectAccess::{Listed, Unlisted, LostAccess, Deleted}` and `BackendError::{AccessLost, ProjectDeleted, NotFound}` are stored and displayed distinctly on both clients while keeping cached tasks readable.
 
+## One change stream for a whole account
+
+A provider may report the changes of all projects in one answer with one checkpoint. Storing each project and the checkpoint separately could then show a task in two projects, or in none, after an interruption. Such an adapter keeps the provider's records in `source_streams` and `source_stream_records` and commits with `SqliteIndex::commit_source_stream`:
+
+- One transaction writes the changed records, the project list, the rows of every affected project and, last, the checkpoint.
+- The commit names the generation it started from. If another process has moved the stream on since, it changes nothing and reports `Superseded`, and the adapter starts again from the newer state. This also covers two first syncs at once and a provider that repeats a checkpoint.
+- `is_wanted` is asked while the index is locked. When the source was removed or given to another account meanwhile, the commit changes nothing and reports `Unwanted`, and the adapter stops.
+- The adapter returns `is_stored: true` from `discover`, so the listing is not saved a second time after a newer one.
+- The stream belongs to one `SourceBinding::key()`. Another account under the same source name starts from nothing.
+- `scan_for_reconcile` answers `None` for a project whose rows the commit already wrote, so a project view never moves the checkpoint by itself.
+- `source_waits` keeps the time until which the provider asked to be left alone, for every process and every source that uses the account.
+
+`crates/sources/src/todoist/` is the example: `api.rs` holds requests and error classes, `mirror.rs` applies answers to the records without I/O, `projection.rs` turns records into Cadet tasks, and `mod.rs` connects them.
+
 ## Minimal steps to add an adapter
 
 1. **Implement the adapter** in `crates/sources/src/<provider>_adapter.rs`:
@@ -65,4 +79,4 @@ Discovery and task reconciliation represent degraded states distinctly:
 
 ## Read-only test fixture adapter
 
-`crates/sources/src/fixture_adapter.rs` provides a deterministic read-only HTTP fixture adapter (`type = "fixture"`) used to test multi-adapter behavior on both the CLI and desktop clients. It is gated behind the opt-in Cargo feature `fixture-adapter` (off by default) so normal builds ship only the built-in `cadet` adapter.
+`crates/sources/src/fixture_adapter.rs` provides a deterministic read-only HTTP fixture adapter (`type = "fixture"`) used to test multi-adapter behavior on both the CLI and desktop clients. It is gated behind the opt-in Cargo feature `fixture-adapter` (off by default) so normal builds ship only the built-in `cadet` and `todoist` adapters. The same feature gives tests `FakeTodoist`, a local server with synthetic data, and `TodoistAdapter::for_test`, the only way to point that adapter at another address.

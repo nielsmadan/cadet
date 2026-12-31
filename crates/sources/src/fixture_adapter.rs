@@ -26,6 +26,7 @@ impl SourceAdapter for ReadOnlyFixtureAdapter {
             kind: FIXTURE_SOURCE.to_string(),
             label: "Read-only fixture".to_string(),
             requires_url: true,
+            default_url: None,
             requires_explicit_account: true,
             capabilities: SourceCapabilities::read_only(),
         }
@@ -351,6 +352,7 @@ impl SourceConnection for FixtureConnection {
             completeness,
             checkpoint: (!is_partial).then_some(final_checkpoint).flatten(),
             capabilities: SourceCapabilities::read_only(),
+            is_stored: false,
         })
     }
 
@@ -788,7 +790,7 @@ fn url_encode(raw: &str) -> String {
 
 pub mod mock_server {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -827,7 +829,14 @@ pub mod mock_server {
         }
     }
 
-    type Handler = Arc<dyn Fn(&str, &str, Option<&str>) -> MockResponse + Send + Sync>;
+    pub struct MockRequest {
+        pub method: String,
+        pub path: String,
+        pub token: Option<String>,
+        pub body: String,
+    }
+
+    type Handler = Arc<dyn Fn(&MockRequest) -> MockResponse + Send + Sync>;
 
     pub struct MockFixtureServer {
         pub url: String,
@@ -841,7 +850,22 @@ pub mod mock_server {
         pub fn start(
             handler: impl Fn(&str, &str, Option<&str>) -> MockResponse + Send + Sync + 'static,
         ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock fixture server");
+            Self::start_reading_bodies(move |request| {
+                handler(&request.method, &request.path, request.token.as_deref())
+            })
+        }
+
+        pub fn start_reading_bodies(
+            handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        ) -> Self {
+            Self::start_at("127.0.0.1:0", handler)
+        }
+
+        pub fn start_at(
+            address: &str,
+            handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind(address).expect("bind mock fixture server");
             listener
                 .set_nonblocking(true)
                 .expect("set nonblocking on fixture listener");
@@ -923,6 +947,7 @@ pub mod mock_server {
         let method = parts.next().unwrap_or("GET").to_string();
         let path = parts.next().unwrap_or("/").to_string();
         let mut auth: Option<String> = None;
+        let mut length = 0usize;
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).is_err() {
@@ -932,11 +957,17 @@ pub mod mock_server {
             if trimmed.is_empty() {
                 break;
             }
-            if let Some((k, v)) = trimmed.split_once(':')
-                && k.eq_ignore_ascii_case("authorization")
-            {
-                auth = v.trim().strip_prefix("Bearer ").map(str::to_string);
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.eq_ignore_ascii_case("authorization") {
+                    auth = v.trim().strip_prefix("Bearer ").map(str::to_string);
+                } else if k.eq_ignore_ascii_case("content-length") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
             }
+        }
+        let mut body = vec![0u8; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
         }
         requests
             .lock()
@@ -945,9 +976,15 @@ pub mod mock_server {
         if !matches!(method.as_str(), "GET" | "HEAD") {
             write_requests.fetch_add(1, Ordering::SeqCst);
         }
-        let resp = handler(&method, &path, auth.as_deref());
+        let resp = handler(&MockRequest {
+            method,
+            path,
+            token: auth,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
         let reason = match resp.status {
             200 => "OK",
+            400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",

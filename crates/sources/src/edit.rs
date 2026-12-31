@@ -341,16 +341,19 @@ pub fn remove_source(
         None => Vec::new(),
     };
     let _locks = lock_ids(reg, &ids, on_wait)?;
+    // A queue that cannot be opened has to fail before the task keys are deleted.
+    crate::outbox::clear_source_active_targets(&reg.root, name)
+        .map_err(|err| SourceError::Failed(err.to_string()))?;
     // The config entry goes last: while it is there, a removal that failed can be run again.
-    if let Some(index) = index {
+    if let Some(index) = &index {
         let binding_key = config
             .as_ref()
-            .and_then(|cfg| source_binding_key(&index, name, cfg));
+            .and_then(|cfg| source_binding_key(index, name, cfg));
         for id in &ids {
             index.purge_project(id)?;
         }
         if let Some(binding_key) = binding_key
-            && !binding_key_is_shared_with_other_source(reg, &index, name, &binding_key)
+            && !binding_key_is_shared_with_other_source(reg, index, name, &binding_key)
         {
             index.forget_source_task_keys(&binding_key)?;
         }
@@ -362,7 +365,27 @@ pub fn remove_source(
         reg.remove_source(name);
         credentials::remove_source_token(&reg.root, name)
     })
-    .map_err(SourceError::Config)
+    .map_err(SourceError::Config)?;
+    // A refresh could store something until config.toml changed; the source is gone even if this fails.
+    if let Some(index) = index {
+        let _ = reg.with_current(|current| {
+            if current.has_source(name) {
+                return Ok(());
+            }
+            purge_source_rows(current, &index, name).map_err(|err| err.to_string())
+        });
+    }
+    Ok(())
+}
+
+fn purge_source_rows(reg: &Registry, index: &SqliteIndex, name: &str) -> Result<(), SourceError> {
+    for id in index.source_project_ids(name)? {
+        if reg.find(&id).is_none() {
+            index.purge_project(&id)?;
+        }
+    }
+    index.forget_listing(name)?;
+    Ok(())
 }
 
 pub fn create_source_project(

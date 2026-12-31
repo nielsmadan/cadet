@@ -12,5 +12,6 @@ mod shared_edits;
 mod sources;
 mod subtasks;
 mod task_sync;
+mod todoist;
 mod typing;
 mod worker_resilience;

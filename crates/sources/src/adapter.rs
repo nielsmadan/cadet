@@ -1,4 +1,5 @@
 use crate::cadet_adapter::CadetAdapter;
+use crate::todoist::TodoistAdapter;
 use crate::{SourceError, credentials};
 use cadet_app::outbox::{OutboxError, OutboxProject};
 use cadet_backend_remote::StorageKind;
@@ -225,6 +226,8 @@ pub struct SourceDiscovery {
     pub completeness: ListingCompleteness,
     pub checkpoint: Option<Vec<u8>>,
     pub capabilities: SourceCapabilities,
+    // The adapter stored this listing itself, with the tasks it belongs to.
+    pub is_stored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +235,8 @@ pub struct AdapterDescriptor {
     pub kind: String,
     pub label: String,
     pub requires_url: bool,
+    // The address to save for a source that is added without one.
+    pub default_url: Option<String>,
     pub requires_explicit_account: bool,
     pub capabilities: SourceCapabilities,
 }
@@ -614,6 +619,7 @@ impl Default for AdapterRegistry {
     fn default() -> Self {
         let mut registry = Self::empty();
         registry.register(Arc::new(CadetAdapter));
+        registry.register(Arc::new(TodoistAdapter::default()));
         registry
     }
 }

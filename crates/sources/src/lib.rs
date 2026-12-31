@@ -10,6 +10,7 @@ pub mod identity;
 mod names;
 mod open;
 pub mod outbox;
+pub mod todoist;
 
 pub use adapter::{
     AccountBinding, AdapterDescriptor, AdapterRegistry, ConnectContext, DiscoveredProject,

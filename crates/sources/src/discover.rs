@@ -412,6 +412,9 @@ pub(crate) fn save_discovery(
     discovery: &SourceDiscovery,
     now_ms: i64,
 ) -> Result<(), SourceError> {
+    if discovery.is_stored {
+        return Ok(());
+    }
     let config = reg.source(name).map_err(SourceError::Config)?;
     let server_version = discovery
         .server_version
