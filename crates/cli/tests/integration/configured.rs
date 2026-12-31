@@ -2071,3 +2071,128 @@ fn configured_server_lists_healthy_projects_when_one_has_a_bad_due_default() {
     assert_eq!(list.len(), 1, "{body}");
     assert_eq!(list[0]["id"], "good");
 }
+
+const REQUIRED_SIZE: &str = "\n[[fields]]\nname = \"size\"\ntype = \"enum\"\nvalues = [\"s\", \"m\"]\nrequired = true\ndefault = \"m\"\n";
+
+#[test]
+fn a_new_task_stores_the_default_of_a_required_field_and_existing_tasks_keep_their_text() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "before"]);
+    f.edit_config(|toml| format!("{toml}{REQUIRED_SIZE}"));
+    let text = |slug: &str| std::fs::read_to_string(f.store().join(slug)).unwrap();
+
+    ok(&f.studio(), &["add", "here"]);
+    ok(&f.mac(), &["add", "there"]);
+    ok(&f.mac(), &["add", "chosen", "--set", "size=s"]);
+    ok(&f.mac(), &["set", "WOR-1", "priority=high"]);
+
+    assert!(
+        text("here.md").contains("size: \"m\"\n"),
+        "{}",
+        text("here.md")
+    );
+    assert!(
+        text("there.md").contains("size: \"m\"\n"),
+        "{}",
+        text("there.md")
+    );
+    assert!(
+        text("chosen.md").contains("size: \"s\"\n"),
+        "{}",
+        text("chosen.md")
+    );
+    assert!(!text("before.md").contains("size"), "{}", text("before.md"));
+}
+
+#[test]
+fn a_transfer_without_the_required_field_is_refused_although_it_has_a_default() {
+    let f = Fixture::new("markdown");
+    f.edit_config(|toml| format!("{toml}{REQUIRED_SIZE}"));
+    for home in [f.studio(), f.mac()] {
+        let store = home.join("notes-store");
+        add_local(&home, "notes", "markdown", &store);
+        ok(&home, &["--project", "notes", "add", "moving"]);
+        cadet(&home)
+            .args(["--project", "notes", "transfer", "NOT-1", "--to", "work"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("missing required field `size`"));
+        assert!(store.join("moving.md").exists());
+    }
+}
+
+#[test]
+fn the_server_fills_field_defaults_for_a_plain_create_but_not_for_a_transfer() {
+    let f = Fixture::new("markdown");
+    f.edit_config(|toml| format!("{toml}{REQUIRED_SIZE}"));
+
+    let (path, body) = create_without_fields(&f, "plain", None);
+    let first = f.request("PUT", &path, Some(&body));
+    assert_eq!(first.0, 200, "{}", first.1);
+    let stored = std::fs::read_to_string(f.store().join("plain.md")).unwrap();
+    assert!(stored.contains("size: \"m\"\n"), "{stored}");
+
+    let (path, body) = create_without_fields(&f, "moved", Some("laptop/LAP-1"));
+    let (status, answer) = f.request("PUT", &path, Some(&body));
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer.to_string().contains("size"), "{answer}");
+    assert!(!f.store().join("moved.md").exists());
+}
+
+#[test]
+fn a_repeated_create_is_recognised_after_the_server_filled_a_default() {
+    let f = Fixture::new("markdown");
+    f.edit_config(|toml| format!("{toml}{REQUIRED_SIZE}"));
+    let (path, body) = create_without_fields(&f, "plain", None);
+
+    let first = f.request("PUT", &path, Some(&body));
+    let second = f.request("PUT", &path, Some(&body));
+
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(second.0, 200, "{}", second.1);
+    assert_eq!(second.1["revision"], first.1["revision"]);
+}
+
+#[test]
+fn an_adopted_note_gets_no_field_default() {
+    let f = Fixture::new("markdown");
+    f.edit_config(|toml| format!("{toml}{REQUIRED_SIZE}"));
+    let note = f.store().join("note.md");
+    std::fs::write(&note, "---\nstate: todo\ntitle: By hand\n---\n").unwrap();
+
+    ok(&f.studio(), &["adopt"]);
+
+    let text = std::fs::read_to_string(&note).unwrap();
+    assert!(text.contains("uid:"), "{text}");
+    assert!(!text.contains("size"), "{text}");
+}
+
+fn create_without_fields(f: &Fixture, title: &str, transfer_from: Option<&str>) -> (String, Value) {
+    let (_, reserved) = f.request(
+        "POST",
+        "/projects/work/next-key",
+        Some(&serde_json::json!({ "prefix": "WOR" })),
+    );
+    let uid = TaskUid::generate();
+    let body = serde_json::json!({
+        "task": {
+            "uid": uid.as_str(),
+            "key": format!("WOR-{}", reserved["number"]),
+            "title": title,
+            "state": "todo",
+            "created": "2026-01-02T03:04:05Z",
+            "updated": "2026-01-02T03:04:05Z",
+            "due": null,
+            "priority": "normal",
+            "tags": [],
+            "renumbered_from": null,
+            "possible_duplicate_of": null,
+            "depends_on": [],
+            "fields": {},
+            "body": ""
+        },
+        "expected_revision": null,
+        "transfer_from": transfer_from
+    });
+    (format!("/projects/work/tasks/{}", uid.as_str()), body)
+}

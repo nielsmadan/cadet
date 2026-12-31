@@ -158,6 +158,7 @@ mod tests {
             name: name.into(),
             ty,
             required: false,
+            default: None,
         }
     }
 

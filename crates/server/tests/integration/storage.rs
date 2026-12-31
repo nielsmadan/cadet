@@ -1531,3 +1531,61 @@ async fn sqlite_rejects_malformed_due_defaults_and_coerces_bool_and_float_consis
         Some(&FieldValue::Str("NaN".into()))
     );
 }
+
+#[tokio::test]
+async fn sqlite_storage_fills_field_defaults_only_for_new_tasks() {
+    let s = SqliteStorage::open_in_memory(60).unwrap();
+    let config = |fields: &str| config_with_fields("work", "WRK", &["todo", "done"], fields);
+    s.create_project("work".into(), config("")).await.unwrap();
+    let existing = sample_task(1, "existing");
+    let (revision, _) = s
+        .put_task("work", existing.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    s.save_project_config(
+        "work",
+        config(
+            "[[fields]]\nname = \"size\"\ntype = \"enum\"\nvalues = [\"s\", \"m\"]\nrequired = true\ndefault = \"m\"\n",
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let fresh = sample_task(2, "fresh");
+    s.put_task("work", fresh.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    let mut edited = existing.clone();
+    edited.title = "edited".into();
+    s.put_task("work", edited, Some(revision), WriteIntent::default())
+        .await
+        .unwrap();
+    let transfer = WriteIntent {
+        transfer_from: Some("laptop/LAP-1".into()),
+        ..Default::default()
+    };
+    let refused = s
+        .put_task("work", sample_task(3, "moved"), None, transfer)
+        .await
+        .unwrap_err();
+
+    let ScanResult::Snapshot { tasks, .. } = s.scan("work", None).await.unwrap() else {
+        panic!("expected snapshot");
+    };
+    let sizes: BTreeMap<_, _> = tasks
+        .iter()
+        .map(|t| (t.title.as_str(), t.fields.get("size").cloned()))
+        .collect();
+    assert_eq!(
+        sizes,
+        BTreeMap::from([
+            ("edited", None),
+            ("fresh", Some(FieldValue::Str("m".into()))),
+        ])
+    );
+    assert!(
+        matches!(&refused, StorageError::BadRequest(reason) if reason.contains("size")),
+        "{refused:?}"
+    );
+}

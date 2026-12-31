@@ -4878,6 +4878,7 @@ mod tests {
             name: "f".into(),
             ty,
             required,
+            default: None,
         }
     }
 

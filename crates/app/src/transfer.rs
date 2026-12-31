@@ -5671,6 +5671,7 @@ mod tests {
             name: "score".into(),
             ty: FieldType::Float,
             required: false,
+            default: None,
         };
         assert!(validate_single_field(&def, &FieldValue::Float(1.5)).is_ok());
         assert!(validate_single_field(&def, &FieldValue::Int(2)).is_ok());

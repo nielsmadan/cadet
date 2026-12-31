@@ -1,4 +1,4 @@
-use crate::config::{FieldType, ProjectConfig, Workflow};
+use crate::config::{FieldDef, FieldType, ProjectConfig, Workflow};
 use crate::error::CoreError;
 use crate::fieldparse::reject_newlines;
 use crate::model::{FieldValue, Task};
@@ -34,6 +34,10 @@ pub fn validate_field(
         }
         return Ok(());
     };
+    validate_field_value(def, value)
+}
+
+pub(crate) fn validate_field_value(def: &FieldDef, value: &FieldValue) -> Result<(), CoreError> {
     match (&def.ty, value) {
         (FieldType::Str | FieldType::Text, FieldValue::Str(_)) => Ok(()),
         (FieldType::Int, FieldValue::Int(_)) => Ok(()),
@@ -44,7 +48,7 @@ pub fn validate_field(
             .parse::<jiff::civil::Date>()
             .map(|_| ())
             .map_err(|_| CoreError::InvalidDateValue {
-                field: name.to_string(),
+                field: def.name.clone(),
                 expected: "date".into(),
                 value: s.clone(),
             }),
@@ -52,14 +56,14 @@ pub fn validate_field(
             .parse::<jiff::Timestamp>()
             .map(|_| ())
             .map_err(|_| CoreError::InvalidDateValue {
-                field: name.to_string(),
+                field: def.name.clone(),
                 expected: "datetime".into(),
                 value: s.clone(),
             }),
         (FieldType::ListStr, FieldValue::List(_)) => Ok(()),
         (FieldType::Enum(allowed), FieldValue::Str(s)) if allowed.contains(s) => Ok(()),
         _ => Err(CoreError::FieldType {
-            field: name.to_string(),
+            field: def.name.clone(),
             expected: format!(
                 "{} (got {})",
                 expected_type(&def.ty),
@@ -113,7 +117,7 @@ fn validate_task_change(
     Ok(())
 }
 
-fn expected_type(ty: &FieldType) -> String {
+pub(crate) fn expected_type(ty: &FieldType) -> String {
     match ty {
         FieldType::Str | FieldType::Text => "text".into(),
         FieldType::Int => "a whole number".into(),

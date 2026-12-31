@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use cadet_app::{check_title, parse_message, parse_tag};
+use cadet_app::{check_title, parse_message, parse_tag, render_field_value};
 use cadet_core::{
     FieldDef, FieldType, FieldValue, Priority, ProjectConfig, resolve_due, select_due_for_new_task,
 };
@@ -157,7 +157,21 @@ impl RequiredFieldEditor {
         }
     }
 
+    fn default_text(&self) -> Option<String> {
+        let text = self.def().default.as_ref().map(render_field_value)?;
+        Some(match self {
+            // One-line inputs drop tabs.
+            Self::Input { .. } | Self::List { .. } => text.replace('\t', ""),
+            _ => text,
+        })
+    }
+
     fn parse_value(&self, cx: &App) -> Result<FieldValue, String> {
+        if let Some(default) = &self.def().default
+            && !self.differs_from_default(cx)
+        {
+            return Ok(default.clone());
+        }
         match self {
             Self::Input { def, input, .. } => {
                 let raw = input.read(cx).value().to_string();
@@ -182,15 +196,24 @@ impl RequiredFieldEditor {
         }
     }
 
-    fn has_text(&self, cx: &App) -> bool {
+    fn entered(&self, cx: &App) -> Option<String> {
         match self {
             Self::Input { input, .. } | Self::List { input, .. } => {
-                !input.read(cx).value().trim().is_empty()
+                Some(input.read(cx).value().to_string())
             }
-            Self::Text { textarea, .. } => !textarea.read(cx).value().trim().is_empty(),
-            Self::Bool { value, .. } => value.is_some(),
-            Self::Enum { value, .. } => value.is_some(),
+            Self::Text { textarea, .. } => Some(textarea.read(cx).value().to_string()),
+            Self::Bool { value, .. } => value.map(|b| b.to_string()),
+            Self::Enum { value, .. } => value.clone(),
         }
+        .filter(|raw| !raw.trim().is_empty())
+    }
+
+    fn differs_from_default(&self, cx: &App) -> bool {
+        self.entered(cx) != self.default_text()
+    }
+
+    fn has_text(&self, cx: &App) -> bool {
+        self.entered(cx).is_some() && self.differs_from_default(cx)
     }
 
     fn snapshot(&self, cx: &App) -> (String, SentRequiredFieldValue) {
@@ -247,20 +270,25 @@ impl RequiredFieldEditor {
         }
     }
 
-    fn clear(&mut self, window: &mut Window, cx: &mut App) {
+    fn reset(&mut self, window: &mut Window, cx: &mut App) {
+        let default = self.def().default.clone();
+        let text = self.default_text().unwrap_or_default();
         match self {
             Self::Input { input, error, .. } => {
-                input.update(cx, |s, cx| s.set_value("", window, cx));
+                input.update(cx, |s, cx| s.set_value(text, window, cx));
                 *error = None;
             }
             Self::Text {
                 textarea, error, ..
             } => {
-                textarea.update(cx, |s, cx| s.set_value("", window, cx));
+                textarea.update(cx, |s, cx| s.set_value(text, window, cx));
                 *error = None;
             }
             Self::Bool { value, error, .. } => {
-                *value = None;
+                *value = match default {
+                    Some(FieldValue::Bool(b)) => Some(b),
+                    _ => None,
+                };
                 *error = None;
             }
             Self::Enum {
@@ -269,12 +297,12 @@ impl RequiredFieldEditor {
                 error,
                 ..
             } => {
-                *value = None;
+                *value = default.is_some().then_some(text);
                 *expanded = false;
                 *error = None;
             }
             Self::List { input, error, .. } => {
-                input.update(cx, |s, cx| s.set_value("", window, cx));
+                input.update(cx, |s, cx| s.set_value(text, window, cx));
                 *error = None;
             }
         }
@@ -770,7 +798,7 @@ impl QuickCreateView {
         self.tag_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         for field in &mut self.required_fields {
-            field.clear(window, cx);
+            field.reset(window, cx);
         }
         self.shorthand_preview = Ok((String::new(), String::new(), Vec::new()));
         self.refresh_due_preview(cx);
@@ -835,7 +863,7 @@ impl QuickCreateView {
             if let Some(saved) = snapshot.required_fields.get(&name) {
                 field.restore(saved, window, cx);
             } else {
-                field.clear(window, cx);
+                field.reset(window, cx);
             }
         }
         self.refresh_shorthand_preview(cx);
@@ -1179,7 +1207,7 @@ impl QuickCreateView {
             .unwrap_or_default();
 
         for (idx, def) in defs.into_iter().enumerate() {
-            let editor = match &def.ty {
+            let mut editor = match &def.ty {
                 FieldType::Str
                 | FieldType::Int
                 | FieldType::Float
@@ -1316,6 +1344,9 @@ impl QuickCreateView {
                     }
                 }
             };
+            if editor.def().default.is_some() {
+                editor.reset(window, cx);
+            }
             self.required_fields.push(editor);
         }
     }
