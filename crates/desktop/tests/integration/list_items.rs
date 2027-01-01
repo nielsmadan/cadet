@@ -491,3 +491,204 @@ fn a_task_without_a_number_keeps_its_mark_when_keys_are_hidden(cx: &mut TestAppC
         "{label}"
     );
 }
+
+fn declare_named_field(config: &Path, name: &str) {
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        format!("{text}\n[[fields]]\nname = \"{name}\"\ntype = \"str\"\n"),
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+fn unavailable_saved_choice_keeps_declared_field_beside_title_in_mixed_list(
+    cx: &mut TestAppContext,
+) {
+    const LATER: &str = "later_field";
+    let machines = Machines::new();
+    declare_field(&machines.root().join("own/project.toml"));
+    let mac = CadetService::new(machines.mac());
+    let with_field = mac
+        .create_task("own", with_value("With field", "yes"), today())
+        .unwrap()
+        .created;
+    let without_field = mac
+        .create_task("own", draft("Without field"), today())
+        .unwrap()
+        .created;
+
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait("the project's config", |view| {
+        view.model()
+            .project_snapshot("own")
+            .is_some_and(|project| project.config.is_some() && project.tasks.len() == 2)
+    });
+    let sidebar = desk.read(|view| f32::from(view.sidebar_width()));
+    desk.cx.simulate_resize(size(px(sidebar + 786.), px(720.)));
+
+    let row_with: &'static str = format!("task-row-own-{}", with_field.uid).leak();
+    let row_without: &'static str = format!("task-row-own-{}", without_field.uid).leak();
+    let chip: &'static str = format!("task-field-{}-{FIELD}", with_field.uid).leak();
+
+    show_field(&mut desk);
+    draw(&mut desk.cx);
+    let baseline_row = desk.cx.debug_bounds(row_with).unwrap();
+    let baseline_other = desk.cx.debug_bounds(row_without).unwrap();
+    let baseline_chip = desk.cx.debug_bounds(chip).unwrap();
+    assert_eq!(baseline_row.size.height, baseline_other.size.height);
+    assert!(baseline_chip.top() < baseline_row.top() + px(28.));
+
+    desk.act(|view, _, cx| {
+        view.change_list_items(
+            ListChange::Field {
+                name: LATER.into(),
+                shown: true,
+            },
+            cx,
+        )
+    });
+    draw(&mut desk.cx);
+    assert_eq!(
+        desk.read(|view| view.prefs().list.fields.clone()),
+        [FIELD, LATER]
+    );
+    assert_eq!(desk.cx.debug_bounds(row_with).unwrap(), baseline_row);
+    assert_eq!(desk.cx.debug_bounds(row_without).unwrap(), baseline_other);
+    assert_eq!(desk.cx.debug_bounds(chip).unwrap(), baseline_chip);
+
+    desk.cx.simulate_resize(size(px(560.), px(480.)));
+    draw(&mut desk.cx);
+    let narrow_row = desk.cx.debug_bounds(row_with).unwrap();
+    let narrow_chip = desk.cx.debug_bounds(chip).unwrap();
+    assert!(narrow_chip.top() >= narrow_row.top() + px(28.));
+    assert!(narrow_chip.bottom() <= narrow_row.bottom());
+    assert!(narrow_chip.right() <= narrow_row.right());
+    assert!(narrow_row.right() <= px(560.));
+}
+
+#[gpui::test]
+fn server_reload_and_offline_cache_keep_saved_choices_and_update_layout(cx: &mut TestAppContext) {
+    const LATER: &str = "later_field";
+    let mut machines = Machines::new();
+    declare_field(&machines.root().join("own/project.toml"));
+    let mac = CadetService::new(machines.mac());
+    let local = mac
+        .create_task("own", with_value("Local item", "yes"), today())
+        .unwrap()
+        .created;
+    mac.save_source(form(&machines), &|_| {}).unwrap();
+    let studio = CadetService::new(machines.studio());
+    studio
+        .create_task("work", draft("Served task"), today())
+        .unwrap();
+
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait_synced();
+    desk.wait("both projects loaded", |view| {
+        view.model()
+            .project_snapshot("own")
+            .is_some_and(|p| p.config.is_some())
+            && view
+                .model()
+                .project_snapshot(WORK)
+                .is_some_and(|p| p.config.is_some() && !p.tasks.is_empty())
+    });
+    desk.act(|view, window, cx| {
+        view.select_nav(NavTarget::Smart(SmartView::All), window, cx);
+        view.change_list_items(
+            ListChange::Field {
+                name: FIELD.into(),
+                shown: true,
+            },
+            cx,
+        );
+        view.change_list_items(
+            ListChange::Field {
+                name: LATER.into(),
+                shown: true,
+            },
+            cx,
+        );
+    });
+    let sidebar = desk.read(|view| f32::from(view.sidebar_width()));
+    desk.cx.simulate_resize(size(px(sidebar + 786.), px(720.)));
+    draw(&mut desk.cx);
+    let local_row: &'static str = format!("task-row-own-{}", local.uid).leak();
+    let local_chip: &'static str = format!("task-field-{}-{FIELD}", local.uid).leak();
+    let before_row = desk.cx.debug_bounds(local_row).unwrap();
+    assert!(desk.cx.debug_bounds(local_chip).unwrap().top() < before_row.top() + px(28.));
+
+    declare_named_field(&machines.root().join("work/project.toml"), LATER);
+    let served = studio
+        .create_task(
+            "work",
+            CreateDraft {
+                title: "Served with field".into(),
+                fields: BTreeMap::from([(LATER.into(), FieldValue::Str("ready".into()))]),
+                ..CreateDraft::default()
+            },
+            today(),
+        )
+        .unwrap()
+        .created;
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait("served field declaration loaded", |view| {
+        view.model().project_snapshot(WORK).is_some_and(|p| {
+            p.config
+                .as_ref()
+                .is_some_and(|c| c.fields.iter().any(|f| f.name == LATER))
+                && p.tasks.len() == 2
+        })
+    });
+    draw(&mut desk.cx);
+    assert_eq!(
+        desk.read(|view| view.prefs().list.fields.clone()),
+        [FIELD, LATER]
+    );
+    let served_row: &'static str = format!("task-row-{WORK}-{}", served.uid).leak();
+    let served_chip: &'static str = format!("task-field-{}-{LATER}", served.uid).leak();
+    let after_local_row = desk.cx.debug_bounds(local_row).unwrap();
+    let after_served_row = desk.cx.debug_bounds(served_row).unwrap();
+    assert!(desk.cx.debug_bounds(local_chip).unwrap().top() >= after_local_row.top() + px(28.));
+    assert!(desk.cx.debug_bounds(served_chip).unwrap().top() >= after_served_row.top() + px(28.));
+
+    desk.act(|view, _, cx| {
+        view.change_list_items(
+            ListChange::Field {
+                name: "gone".into(),
+                shown: true,
+            },
+            cx,
+        );
+    });
+    desk.wait("saved choices written", |_| {
+        DesktopPrefs::load_from(&machines.mac()).0.list.fields == [FIELD, LATER, "gone"]
+    });
+    machines.stop();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    desk.wait("cached reload finished", |view| {
+        view.active_requests() == 0
+            && view.model().remote_problem(WORK).is_some()
+            && view
+                .model()
+                .project_snapshot(WORK)
+                .is_some_and(|p| p.config.is_some() && p.tasks.len() == 2)
+    });
+    assert_eq!(
+        desk.read(|view| view.prefs().list.fields.clone()),
+        [FIELD, LATER, "gone"]
+    );
+    desk.cx.simulate_resize(size(px(sidebar + 1012.), px(720.)));
+    draw(&mut desk.cx);
+    let wide_local_row = desk.cx.debug_bounds(local_row).unwrap();
+    let wide_served_row = desk.cx.debug_bounds(served_row).unwrap();
+    assert!(desk.cx.debug_bounds(local_chip).unwrap().top() < wide_local_row.top() + px(28.));
+    assert!(desk.cx.debug_bounds(served_chip).unwrap().top() < wide_served_row.top() + px(28.));
+    desk.cx.simulate_resize(size(px(sidebar + 786.), px(720.)));
+    draw(&mut desk.cx);
+    let mid_local_row = desk.cx.debug_bounds(local_row).unwrap();
+    let mid_served_row = desk.cx.debug_bounds(served_row).unwrap();
+    assert!(desk.cx.debug_bounds(local_chip).unwrap().top() >= mid_local_row.top() + px(28.));
+    assert!(desk.cx.debug_bounds(served_chip).unwrap().top() >= mid_served_row.top() + px(28.));
+}
