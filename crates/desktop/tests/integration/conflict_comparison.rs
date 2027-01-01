@@ -426,7 +426,11 @@ fn sync_page_conflict_copies_both_versions_handles_missing_server_and_resolves(
 
     desk.click(&format!("sync-retry-{}", issue.id.as_str()));
     desk.wait("Use mine settles the remote conflict", |_| {
-        queue.waiting_changes().unwrap().is_empty() && queue.problems().unwrap().is_empty()
+        let settled = server.load_task_detail("work", &task.uid).unwrap().task;
+        settled.title == "Release guide (mine)"
+            && settled.body == mine_body
+            && queue.problems().unwrap().is_empty()
+            && queue.waiting_changes().unwrap().is_empty()
     });
     let settled = server.load_task_detail("work", &task.uid).unwrap().task;
     assert_eq!(settled.title, "Release guide (mine)");
