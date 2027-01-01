@@ -7375,7 +7375,7 @@ fn partial_refresh_preserves_cached_tasks_and_checkpoint_and_gates_readonly_writ
             },
         )
         .map(|_| ()),
-        cadet_core::Capability::Edit,
+        cadet_core::Capability::EditTitle,
     );
     assert_unsupported(
         app.edit_body(&t1.key, cadet_app::BodyEdit::Append("new body".into()))
@@ -8061,7 +8061,7 @@ fn state_only_backend_refuses_title_edits() {
             },
         ),
         Err(cadet_app::AppError::Backend(BackendError::Unsupported { ref capability }))
-            if capability == Capability::Edit.label()
+            if capability == Capability::EditTitle.label()
     ));
     let mut client_rename = f.task.clone();
     client_rename.title = "Blocked client rename".into();

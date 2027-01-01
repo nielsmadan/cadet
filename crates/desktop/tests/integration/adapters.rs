@@ -272,7 +272,7 @@ fn desktop_runs_cadet_and_fixture_side_by_side_and_gates_edits_with_zero_request
             },
             today(),
         ),
-        Capability::Edit,
+        Capability::EditTitle,
     );
     assert_service_unsupported(
         service.change_task(

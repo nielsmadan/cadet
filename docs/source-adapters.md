@@ -22,7 +22,7 @@ All provider types live in `crates/sources/src/adapter.rs`:
 
 ## Capabilities and fail-closed rules
 
-- `SourceCapabilities` defaults to `SourceCapabilities::read_only()`. Every write capability (`Create`, `Edit`, `Delete`, `ChangeState`, `ChangeParent`, `ChangeDependencies`, `Claim`, `EditRawText`, `TransferOut`, `TransferIn`, `Outbox`) must be opted into explicitly.
+- `SourceCapabilities` defaults to `SourceCapabilities::read_only()`. Every write capability (`Create`, `Edit`, `EditTitle`, `Delete`, `ChangeState`, `ChangeParent`, `ChangeDependencies`, `Claim`, `EditRawText`, `TransferOut`, `TransferIn`, `Outbox`) must be opted into explicitly.
 - Offline capability checks (`project_capabilities_with_adapters`) start from the adapter descriptor's capabilities (so a legacy `cadet` source with no saved listing yet retains its descriptor capabilities, whereas a provider with `requires_explicit_account = true` fails closed to read-only whenever `config.account` is unset or a saved listing omits the project) and intersect with any saved source listing and saved project entry. Opening a remote project (`open_remote_with_adapters`) further intersects the descriptor with `SourceConnection::capabilities()`, `Backend::capabilities()`, and the matching saved listing/project capabilities via `ScopedCapabilitiesBackend`. Empty, unknown, or corrupted saved capability columns, `LostAccess`/`Deleted` project states, and unreadable `index.db` state all fail closed to read-only. For write-capable adapters, a legacy empty capability column (`capabilities = ''` written by an older client) stays read-only offline and recovers on online write or sync paths only after a verified fresh listing for the exact same source binding.
 - Write checks run before opening a backend or issuing write requests:
   - CLI commands check `require_project_capability_with_adapters` before opening a project; read-only adapters send zero HTTP requests on blocked writes.
@@ -64,7 +64,7 @@ A provider may report the changes of all projects in one answer with one checkpo
 - `scan_for_reconcile` answers `None` for a project whose rows the commit already wrote, so a project view never moves the checkpoint by itself.
 - `source_waits` keeps the time until which the provider asked to be left alone, for every process and every source that uses the account.
 
-`crates/sources/src/todoist/` is the example: `api.rs` holds requests and error classes, `mirror.rs` applies answers to the records without I/O, `projection.rs` turns records into Cadet tasks, and `mod.rs` connects them.
+`crates/sources/src/todoist/` is the example: `api.rs` holds requests and error classes, `mirror.rs` applies answers to the records without I/O, `projection.rs` turns records into Cadet tasks, `writes.rs` persists pre-send Sync command journals and retry decisions, and `mod.rs` connects them.
 
 ## Minimal steps to add an adapter
 
@@ -79,4 +79,4 @@ A provider may report the changes of all projects in one answer with one checkpo
 
 ## Read-only test fixture adapter
 
-`crates/sources/src/fixture_adapter.rs` provides a deterministic read-only HTTP fixture adapter (`type = "fixture"`) used to test multi-adapter behavior on both the CLI and desktop clients. It is gated behind the opt-in Cargo feature `fixture-adapter` (off by default) so normal builds ship only the built-in `cadet` and `todoist` adapters. The same feature gives tests `FakeTodoist`, a local server with synthetic data, and `TodoistAdapter::for_test`, the only way to point that adapter at another address.
+`crates/sources/src/fixture_adapter.rs` provides a deterministic read-only HTTP fixture adapter (`type = "fixture"`) used to test multi-adapter behavior on both the CLI and desktop clients. It is gated behind the opt-in Cargo feature `fixture-adapter` (off by default) so normal builds ship only the built-in `cadet` and `todoist` adapters. The same feature gives tests `FakeTodoist`, a local server with synthetic data, and `TodoistAdapter::for_test(TestOptions)`, the only way to point that adapter at another address or opt synthetic tests into title-only writes.

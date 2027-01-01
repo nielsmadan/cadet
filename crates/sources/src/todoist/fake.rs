@@ -1,3 +1,4 @@
+use super::writes::DEDUP_WINDOW_MS;
 use super::{TestOptions, TodoistAdapter};
 use crate::AdapterRegistry;
 use crate::fixture_adapter::mock_server::{MockFixtureServer, MockRequest, MockResponse};
@@ -6,23 +7,55 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const START_MS: i64 = 1_774_692_000_000; // 2026-03-28T10:00:00Z
+pub const START_MS: i64 = 1_774_692_000_000;
 
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedWrite {
+    pub user: String,
+    pub raw_body: String,
+    pub command_type: String,
+    pub uuid: String,
+    pub args: Value,
+}
+
+#[derive(Debug, Clone)]
+enum WriteAction {
+    StatusOverride(Value),
+    OmitSyncStatus,
+    LoseReply {
+        apply_before_drop: bool,
+        hide_from_next_pull: bool,
+    },
+}
+
+#[derive(Default, Clone)]
+struct UserStore {
+    full: Value,
+    current_token: String,
+    changes: BTreeMap<String, Value>,
+    known: Vec<String>,
+    write_deltas: Vec<(String, Value)>,
+    deferred_item: Option<Value>,
+}
+
 struct Account {
     token: String,
     user: String,
-    full: Value,
-    changes: BTreeMap<String, Value>,
-    known: Vec<String>,
+    clock: Arc<AtomicI64>,
+    default_store: UserStore,
+    per_user: BTreeMap<String, UserStore>,
     completed: Vec<Value>,
     failures: Vec<MockResponse>,
+    write_actions: Vec<WriteAction>,
     asked: Vec<String>,
+    recorded_writes: Vec<RecordedWrite>,
+    applied_uuids: BTreeMap<(String, String), i64>,
+    apply_counts: BTreeMap<(String, String), usize>,
+    write_seq: u64,
     refuses_lookups: bool,
     other: Option<(String, String)>,
 }
 
-// A Todoist account that answers from what a test put into it.
 pub struct FakeTodoist {
     account: Arc<Mutex<Account>>,
     server: Option<MockFixtureServer>,
@@ -114,16 +147,100 @@ fn parameter(form: &str, name: &str) -> Option<String> {
         .map(|(_, value)| decode(value))
 }
 
+fn format_timestamp(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_string()
+}
+
+impl UserStore {
+    fn reveal_deferred(&mut self, write_seq: &mut u64) {
+        let Some(updated_item) = self.deferred_item.take() else {
+            return;
+        };
+        self.apply_updated_item(updated_item, write_seq);
+    }
+
+    fn apply_updated_item(&mut self, updated_item: Value, write_seq: &mut u64) {
+        let Some(id) = updated_item.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        if let Some(items) = self.full.get_mut("items").and_then(Value::as_array_mut)
+            && let Some(existing) = items
+                .iter_mut()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        {
+            *existing = updated_item.clone();
+        }
+        let prev = self.current_token.clone();
+        *write_seq += 1;
+        let next = format!("w{}", *write_seq);
+        if let Some(obj) = self.full.as_object_mut() {
+            obj.insert("sync_token".into(), Value::String(next.clone()));
+        }
+        if !prev.is_empty() {
+            self.write_deltas.push((prev, updated_item));
+        }
+        self.known.push(next.clone());
+        self.current_token = next;
+    }
+
+    fn write_delta_since(&self, user: &str, checkpoint: &str) -> Option<Value> {
+        let start = self
+            .write_deltas
+            .iter()
+            .position(|(from, _)| from == checkpoint)?;
+        let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+        for (_, item) in &self.write_deltas[start..] {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                by_id.insert(id.to_string(), item.clone());
+            }
+        }
+        let items: Vec<Value> = by_id.into_values().collect();
+        Some(page(
+            user,
+            false,
+            &self.current_token,
+            json!({"items": items}),
+        ))
+    }
+
+    fn find_item(&self, item_id: &str) -> Option<&Value> {
+        self.full
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(item_id))
+            })
+    }
+}
+
 impl Account {
+    fn store_for(&self, user: &str) -> &UserStore {
+        self.per_user.get(user).unwrap_or(&self.default_store)
+    }
+
+    fn store_for_mut(&mut self, user: &str) -> &mut UserStore {
+        if self.per_user.contains_key(user) {
+            self.per_user.get_mut(user).unwrap()
+        } else {
+            &mut self.default_store
+        }
+    }
+
     fn answer(&mut self, request: &MockRequest) -> MockResponse {
         let (path, query) = request
             .path
             .split_once('?')
             .unwrap_or((request.path.as_str(), ""));
         let checkpoint = parameter(&request.body, "sync_token");
-        self.asked.push(match &checkpoint {
-            Some(checkpoint) => format!("sync {checkpoint}"),
-            None => format!("{} {path}", request.method),
+        let commands = parameter(&request.body, "commands");
+        self.asked.push(match (&checkpoint, &commands) {
+            (_, Some(_)) => "sync commands".to_string(),
+            (Some(checkpoint), None) => format!("sync {checkpoint}"),
+            (None, None) => format!("{} {path}", request.method),
         });
         let Some(user) = self.user_of(request.token.as_deref()) else {
             return MockResponse::status(401, r#"{"error":"Unauthorized","http_code":401}"#);
@@ -131,15 +248,18 @@ impl Account {
         if !self.failures.is_empty() {
             return self.failures.remove(0);
         }
-        match (request.method.as_str(), path, checkpoint) {
-            ("GET", "/api/v1/user", _) => MockResponse::json(&json!({"id": user})),
-            ("POST", "/api/v1/sync", Some(checkpoint)) if !request.body.contains("commands=") => {
-                self.sync(&user, &checkpoint)
+        match (request.method.as_str(), path, checkpoint, commands) {
+            ("GET", "/api/v1/user", _, _) => MockResponse::json(&json!({"id": user})),
+            ("POST", "/api/v1/sync", _, Some(commands_json)) => {
+                self.handle_commands(&user, &request.body, &commands_json)
             }
-            ("GET", "/api/v1/tasks/completed/by_completion_date", _) if self.refuses_lookups => {
+            ("POST", "/api/v1/sync", Some(checkpoint), None) => self.sync(&user, &checkpoint),
+            ("GET", "/api/v1/tasks/completed/by_completion_date", _, _) if self.refuses_lookups => {
                 MockResponse::status(403, r#"{"error":"Forbidden","http_code":403}"#)
             }
-            ("GET", "/api/v1/tasks/completed/by_completion_date", _) => self.completed_page(query),
+            ("GET", "/api/v1/tasks/completed/by_completion_date", _, _) => {
+                self.completed_page(query)
+            }
             _ => MockResponse::status(404, r#"{"error":"Not found","http_code":404}"#),
         }
     }
@@ -155,18 +275,180 @@ impl Account {
     }
 
     fn sync(&self, user: &str, checkpoint: &str) -> MockResponse {
+        let store = self.store_for(user);
         if checkpoint == "*" {
-            let full = with(self.full.clone(), json!({"user": {"id": user}}));
+            let full = with(store.full.clone(), json!({"user": {"id": user}}));
             return MockResponse::json(&full);
         }
-        if let Some(changes) = self.changes.get(checkpoint) {
+        if let Some(changes) = store.write_delta_since(user, checkpoint) {
+            return MockResponse::json(&changes);
+        }
+        if let Some(changes) = store.changes.get(checkpoint) {
             return MockResponse::json(changes);
         }
-        if self.known.iter().any(|known| known == checkpoint) {
-            return MockResponse::json(&page(&self.user, false, checkpoint, json!({})));
+        if store.known.iter().any(|known| known == checkpoint) {
+            return MockResponse::json(&page(user, false, checkpoint, json!({})));
         }
         let body = r#"{"error":"Invalid sync token","error_tag":"INVALID_ARGUMENT_VALUE","http_code":400}"#;
         MockResponse::status(400, body)
+    }
+
+    fn handle_commands(&mut self, user: &str, raw_body: &str, commands_json: &str) -> MockResponse {
+        let Ok(Value::Array(commands)) = serde_json::from_str::<Value>(commands_json) else {
+            return MockResponse::status(
+                400,
+                r#"{"error":"Invalid commands JSON","error_tag":"INVALID_ARGUMENT_VALUE","http_code":400}"#,
+            );
+        };
+        let action = if self.write_actions.is_empty() {
+            None
+        } else {
+            Some(self.write_actions.remove(0))
+        };
+        let now_ms = self.clock.load(Ordering::SeqCst);
+        let mut sync_status = serde_json::Map::new();
+
+        for cmd in &commands {
+            let cmd_type = cmd
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let uuid = cmd
+                .get("uuid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = cmd.get("args").cloned().unwrap_or(Value::Null);
+            self.recorded_writes.push(RecordedWrite {
+                user: user.to_string(),
+                raw_body: raw_body.to_string(),
+                command_type: cmd_type.clone(),
+                uuid: uuid.clone(),
+                args: args.clone(),
+            });
+
+            if let Some(WriteAction::StatusOverride(status)) = &action {
+                sync_status.insert(uuid, status.clone());
+                continue;
+            }
+            if matches!(action, Some(WriteAction::OmitSyncStatus)) {
+                continue;
+            }
+            if matches!(
+                action,
+                Some(WriteAction::LoseReply {
+                    apply_before_drop: false,
+                    ..
+                })
+            ) {
+                continue;
+            }
+
+            let dedup_key = (user.to_string(), uuid.clone());
+            let already_succeeded = self
+                .applied_uuids
+                .get(&dedup_key)
+                .is_some_and(|applied_at| now_ms.saturating_sub(*applied_at) < DEDUP_WINDOW_MS);
+            if already_succeeded {
+                let mut seq = self.write_seq;
+                self.store_for_mut(user).reveal_deferred(&mut seq);
+                self.write_seq = seq;
+                sync_status.insert(uuid, Value::String("ok".into()));
+                continue;
+            }
+
+            if cmd_type != "item_update" {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_COMMAND",
+                        "error_code": 20,
+                        "error": format!("Unsupported command `{cmd_type}`"),
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            }
+
+            let Some(item_id) = args.get("id").and_then(Value::as_str) else {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_ARGUMENT_VALUE",
+                        "error_code": 21,
+                        "error": "Missing item id",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            };
+            let Some(new_content) = args.get("content").and_then(Value::as_str) else {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_ARGUMENT_VALUE",
+                        "error_code": 21,
+                        "error": "Missing content",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            };
+
+            let Some(mut updated_item) = self.store_for(user).find_item(item_id).cloned() else {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "ITEM_NOT_FOUND",
+                        "error_code": 22,
+                        "error": "Item not found",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            };
+            if let Some(obj) = updated_item.as_object_mut() {
+                obj.insert("content".into(), Value::String(new_content.to_string()));
+                obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
+            }
+
+            let hide_from_next_pull = matches!(
+                action,
+                Some(WriteAction::LoseReply {
+                    apply_before_drop: true,
+                    hide_from_next_pull: true
+                })
+            );
+            if hide_from_next_pull {
+                self.store_for_mut(user).deferred_item = Some(updated_item);
+            } else {
+                let mut seq = self.write_seq;
+                self.store_for_mut(user)
+                    .apply_updated_item(updated_item, &mut seq);
+                self.write_seq = seq;
+            }
+            self.applied_uuids.insert(dedup_key, now_ms);
+            *self
+                .apply_counts
+                .entry((user.to_string(), item_id.to_string()))
+                .or_insert(0) += 1;
+            sync_status.insert(uuid, Value::String("ok".into()));
+        }
+
+        if matches!(action, Some(WriteAction::LoseReply { .. })) {
+            return MockResponse::status(
+                503,
+                r#"{"error":"Service temporarily unavailable","http_code":503}"#,
+            );
+        }
+
+        let current_token = self.store_for(user).current_token.clone();
+        MockResponse::json(&json!({
+            "sync_token": current_token,
+            "full_sync": false,
+            "sync_status": sync_status,
+        }))
     }
 
     fn completed_page(&self, query: &str) -> MockResponse {
@@ -193,17 +475,30 @@ fn serve(address: &str, account: &Arc<Mutex<Account>>) -> MockFixtureServer {
 
 impl FakeTodoist {
     pub fn start(token: &str, user: &str) -> Self {
+        let clock = Arc::new(AtomicI64::new(START_MS));
         let account = Arc::new(Mutex::new(Account {
             token: token.to_string(),
             user: user.to_string(),
-            ..Default::default()
+            clock: Arc::clone(&clock),
+            default_store: UserStore::default(),
+            per_user: BTreeMap::new(),
+            completed: Vec::new(),
+            failures: Vec::new(),
+            write_actions: Vec::new(),
+            asked: Vec::new(),
+            recorded_writes: Vec::new(),
+            applied_uuids: BTreeMap::new(),
+            apply_counts: BTreeMap::new(),
+            write_seq: 0,
+            refuses_lookups: false,
+            other: None,
         }));
         let server = serve("127.0.0.1:0", &account);
         Self {
             account,
             url: server.url.clone(),
             server: Some(server),
-            clock: Arc::new(AtomicI64::new(START_MS)),
+            clock,
         }
     }
 
@@ -236,6 +531,30 @@ impl FakeTodoist {
             fresh_ms,
             now: Arc::new(move || clock.load(Ordering::SeqCst)),
             before_commit,
+            allow_title_write: false,
+            before_write_send: None,
+        })));
+        adapters
+    }
+
+    pub fn adapters_writable(&self) -> AdapterRegistry {
+        self.adapters_writable_with(0, None)
+    }
+
+    pub fn adapters_writable_with(
+        &self,
+        fresh_ms: i64,
+        before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> AdapterRegistry {
+        let clock = Arc::clone(&self.clock);
+        let mut adapters = AdapterRegistry::default();
+        adapters.register(Arc::new(TodoistAdapter::for_test(TestOptions {
+            url: self.url().to_string(),
+            fresh_ms,
+            now: Arc::new(move || clock.load(Ordering::SeqCst)),
+            before_commit: None,
+            allow_title_write: true,
+            before_write_send,
         })));
         adapters
     }
@@ -244,17 +563,123 @@ impl FakeTodoist {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
 
+    pub fn set_clock(&self, ms: i64) {
+        self.clock.store(ms, Ordering::SeqCst);
+    }
+
     pub fn set_full(&self, next: &str, content: Value) {
         let mut account = self.account.lock().unwrap();
-        account.full = page(&account.user, true, next, content);
-        account.known.push(next.to_string());
+        let user = account.user.clone();
+        account.default_store.full = page(&user, true, next, content);
+        account.default_store.current_token = next.to_string();
+        account.default_store.known.push(next.to_string());
+    }
+
+    pub fn set_user_full(&self, user: &str, next: &str, content: Value) {
+        let mut account = self.account.lock().unwrap();
+        let store = account.per_user.entry(user.to_string()).or_default();
+        store.full = page(user, true, next, content);
+        store.current_token = next.to_string();
+        store.known.push(next.to_string());
     }
 
     pub fn set_changes(&self, from: &str, next: &str, content: Value) {
         let mut account = self.account.lock().unwrap();
-        let changes = page(&account.user, false, next, content);
-        account.changes.insert(from.to_string(), changes);
-        account.known.push(next.to_string());
+        let user = account.user.clone();
+        let changes = page(&user, false, next, content);
+        account
+            .default_store
+            .changes
+            .insert(from.to_string(), changes);
+        account.default_store.current_token = next.to_string();
+        account.default_store.known.push(next.to_string());
+    }
+
+    pub fn set_item_content(&self, user: &str, item_id: &str, new_content: &str) {
+        self.set_item_field(
+            user,
+            item_id,
+            "content",
+            Value::String(new_content.to_string()),
+        );
+    }
+
+    pub fn set_item_description(&self, user: &str, item_id: &str, new_description: &str) {
+        self.set_item_field(
+            user,
+            item_id,
+            "description",
+            Value::String(new_description.to_string()),
+        );
+    }
+
+    fn set_item_field(&self, user: &str, item_id: &str, field: &str, value: Value) {
+        let mut account = self.account.lock().unwrap();
+        let now_ms = account.clock.load(Ordering::SeqCst);
+        let mut item = account
+            .store_for(user)
+            .find_item(item_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing item `{item_id}` for user `{user}`"));
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert(field.into(), value);
+            obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
+        }
+        let mut seq = account.write_seq;
+        account
+            .store_for_mut(user)
+            .apply_updated_item(item, &mut seq);
+        account.write_seq = seq;
+    }
+
+    pub fn raw_item(&self, user: &str, item_id: &str) -> Option<Value> {
+        self.account
+            .lock()
+            .unwrap()
+            .store_for(user)
+            .find_item(item_id)
+            .cloned()
+    }
+
+    pub fn take_write_commands(&self) -> Vec<RecordedWrite> {
+        std::mem::take(&mut self.account.lock().unwrap().recorded_writes)
+    }
+
+    pub fn apply_count(&self, user: &str, item_id: &str) -> usize {
+        self.account
+            .lock()
+            .unwrap()
+            .apply_counts
+            .get(&(user.to_string(), item_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn fail_next_write_status(&self, status: Value) {
+        self.account
+            .lock()
+            .unwrap()
+            .write_actions
+            .push(WriteAction::StatusOverride(status));
+    }
+
+    pub fn omit_next_sync_status(&self) {
+        self.account
+            .lock()
+            .unwrap()
+            .write_actions
+            .push(WriteAction::OmitSyncStatus);
+    }
+
+    pub fn lose_next_write_reply(&self, apply_before_drop: bool, hide_from_next_pull: bool) {
+        self.account
+            .lock()
+            .unwrap()
+            .write_actions
+            .push(WriteAction::LoseReply {
+                apply_before_drop,
+                hide_from_next_pull,
+            });
     }
 
     pub fn set_completed(&self, items: Vec<Value>) {
@@ -263,8 +688,14 @@ impl FakeTodoist {
 
     pub fn expire_checkpoints(&self) {
         let mut account = self.account.lock().unwrap();
-        account.changes.clear();
-        account.known.clear();
+        account.default_store.changes.clear();
+        account.default_store.write_deltas.clear();
+        account.default_store.known.clear();
+        for store in account.per_user.values_mut() {
+            store.changes.clear();
+            store.write_deltas.clear();
+            store.known.clear();
+        }
     }
 
     pub fn fail_next(&self, response: MockResponse) {
@@ -275,7 +706,6 @@ impl FakeTodoist {
         self.account.lock().unwrap().refuses_lookups = true;
     }
 
-    // One server for two accounts with the same content.
     pub fn also_answer_for(&self, token: &str, user: &str) {
         self.account.lock().unwrap().other = Some((token.to_string(), user.to_string()));
     }
@@ -284,7 +714,6 @@ impl FakeTodoist {
         self.account.lock().unwrap().user = user.to_string();
     }
 
-    // What was asked since the last call, such as `sync c1` or `GET /api/v1/user`.
     pub fn take_asked(&self) -> Vec<String> {
         std::mem::take(&mut self.account.lock().unwrap().asked)
     }
@@ -341,7 +770,6 @@ impl FakeTodoist {
         );
     }
 
-    // Everything still active after the steps above, for an account that lost its checkpoint.
     pub fn fresh_snapshot(&self) {
         self.set_full(
             "c9",

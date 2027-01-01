@@ -1730,7 +1730,9 @@ impl CadetService {
             || changes.tags.is_some()
             || changes.body.is_some()
             || !changes.fields.is_empty();
-        if has_non_state || changes.state.is_none() {
+        if changes.is_title_only() {
+            self.require_capability(&reg, &project, Capability::EditTitle)?;
+        } else if has_non_state || changes.state.is_none() {
             self.require_capability(&reg, &project, Capability::Edit)?;
         }
         let opened = self.open_in(&reg, &project, on_lock_wait)?;
@@ -1782,7 +1784,9 @@ impl CadetService {
             || !changes.fields.is_empty()
             || !tags.add.is_empty()
             || !tags.remove.is_empty();
-        if has_non_state || changes.state.is_none() {
+        if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
+            self.require_capability(&reg, &project, Capability::EditTitle)?;
+        } else if has_non_state || changes.state.is_none() {
             self.require_capability(&reg, &project, Capability::Edit)?;
         }
         let opened = self.open_in(&reg, &project, on_lock_wait)?;

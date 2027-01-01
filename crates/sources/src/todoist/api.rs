@@ -1,11 +1,13 @@
 use cadet_core::BackendError;
 use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 const RESOURCE_TYPES: &str = r#"["user","projects","sections","items","collaborators"]"#;
 const PROJECTS_ONLY: &str = r#"["user","projects"]"#;
 const FULL_SYNC: &str = "*";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT_MS: i64 = 30_000;
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(REQUEST_TIMEOUT_MS as u64);
 const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_WAIT_MS: u64 = 60_000;
 const COMPLETED_PAGE: &str = "200";
@@ -123,6 +125,33 @@ struct ErrorBody {
 #[derive(Debug, Default, Deserialize)]
 struct ErrorExtra {
     retry_after: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CommandError {
+    pub error: Option<String>,
+    pub error_tag: Option<String>,
+    pub error_code: Option<i64>,
+    pub http_code: Option<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum CommandStatus {
+    Ok(String),
+    Err(CommandError),
+}
+
+impl CommandStatus {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok(value) if value == "ok")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct WriteAnswer {
+    #[serde(default)]
+    pub sync_status: BTreeMap<String, CommandStatus>,
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -245,6 +274,18 @@ impl Client {
 
     pub fn list_projects(&self) -> Result<SyncAnswer, ApiError> {
         self.post_sync(FULL_SYNC, PROJECTS_ONLY)
+    }
+
+    pub fn send_commands(&self, commands_json: &str) -> Result<WriteAnswer, ApiError> {
+        let sent = self
+            .agent
+            .post(format!("{}/api/v1/sync", self.endpoint))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .config()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build()
+            .send_form([("commands", commands_json)]);
+        self.read(sent)
     }
 
     pub fn completed(

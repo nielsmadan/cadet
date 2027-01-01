@@ -602,6 +602,7 @@ impl Backend for ScopedCapabilitiesBackend {
                 cadet_core::WriteOperation::Edit => {
                     let caps = self.capabilities();
                     if !(caps.edit
+                        || caps.edit_title
                         || caps.change_state
                         || caps.change_parent
                         || caps.change_dependencies
