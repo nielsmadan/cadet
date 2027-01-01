@@ -145,29 +145,52 @@ fn one_line(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldChoice {
     pub name: String,
+    pub label: String,
     pub projects: Vec<String>,
 }
 
 pub fn field_choices(projects: &[ProjectSnapshot], chosen: &[String]) -> Vec<FieldChoice> {
-    let mut declared: BTreeMap<&str, Vec<String>> = chosen
+    let mut declared: BTreeMap<&str, (Vec<Option<&str>>, Vec<String>)> = chosen
         .iter()
-        .map(|name| (name.as_str(), Vec::new()))
+        .map(|name| (name.as_str(), (Vec::new(), Vec::new())))
         .collect();
     for project in projects {
         for field in project.config.iter().flat_map(|config| &config.fields) {
-            declared
-                .entry(&field.name)
-                .or_default()
-                .push(project.display_name());
+            let entry = declared.entry(&field.name).or_default();
+            entry.0.push(field.label.as_deref());
+            entry.1.push(project.display_name());
         }
     }
-    declared
+    let choices: Vec<FieldChoice> = declared
         .into_iter()
-        .map(|(name, projects)| FieldChoice {
+        .map(|(name, (labels, projects))| FieldChoice {
             name: name.to_string(),
+            label: common_label(name, &labels).to_string(),
             projects,
         })
+        .collect();
+    let qualified = crate::views::disambiguated_display_names(
+        choices
+            .iter()
+            .map(|choice| (choice.name.as_str(), choice.label.as_str())),
+    );
+    choices
+        .into_iter()
+        .map(|mut choice| {
+            if let Some(label) = qualified.get(&choice.name) {
+                choice.label = label.clone();
+            }
+            choice
+        })
         .collect()
+}
+
+fn common_label<'a>(name: &'a str, labels: &[Option<&'a str>]) -> &'a str {
+    match labels {
+        [Some(only)] => only,
+        [first, rest @ ..] if rest.iter().all(|l| *l == *first) => first.unwrap_or(name),
+        _ => name,
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +300,44 @@ mod tests {
         assert_eq!(shown, ListItems::default());
     }
 
+    fn project_declaring_labelled(id: &str, name: &str, label: Option<&str>) -> ProjectSnapshot {
+        let mut toml = format!(
+            "[project]\nid = \"{id}\"\nprefix = \"PRJ\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n"
+        );
+        toml.push_str(&format!(
+            "\n[[fields]]\nname = \"{name}\"\ntype = \"str\"\n"
+        ));
+        if let Some(label) = label {
+            toml.push_str(&format!("label = \"{label}\"\n"));
+        }
+        ProjectSnapshot {
+            project: cadet_registry::Project {
+                id: id.into(),
+                path: None,
+                place: None,
+                backend: BackendKind::Markdown,
+                url: None,
+                remote_project: None,
+                token_env: None,
+                source: None,
+                dirs: Vec::new(),
+            },
+            config: Some(cadet_core::ProjectConfig::parse(&toml).unwrap()),
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: None,
+        }
+    }
+
     fn project_declaring(id: &str, fields: &[&str]) -> ProjectSnapshot {
         let mut toml = format!(
             "[project]\nid = \"{id}\"\nprefix = \"PRJ\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n"
@@ -348,5 +409,71 @@ mod tests {
         ];
         assert!(!choosing(&["a", "b", "gone"]).fields_fit_beside_title(800., &projects));
         assert!(choosing(&["a", "b", "gone"]).fields_fit_beside_title(1020., &projects));
+    }
+    #[test]
+    fn a_shared_label_becomes_the_choice_label_and_collisions_fall_back_to_the_name() {
+        let agreeing = [
+            project_declaring_labelled("p1", "review_status", Some("Review status")),
+            project_declaring_labelled("p2", "review_status", Some("Review status")),
+        ];
+        assert_eq!(
+            field_choices(&agreeing, &[]),
+            [FieldChoice {
+                name: "review_status".into(),
+                label: "Review status".into(),
+                projects: vec!["p1".into(), "p2".into()],
+            }]
+        );
+
+        let disagreeing = [
+            project_declaring_labelled("p1", "review_status", Some("Review status")),
+            project_declaring_labelled("p2", "review_status", Some("Approval")),
+        ];
+        assert_eq!(
+            field_choices(&disagreeing, &[])[0].label,
+            "review_status",
+            "two labels for one key are not one label"
+        );
+
+        let partly_unlabelled = [
+            project_declaring_labelled("p1", "review_status", Some("Review status")),
+            project_declaring_labelled("p2", "review_status", None),
+        ];
+        assert_eq!(
+            field_choices(&partly_unlabelled, &[])[0].label,
+            "review_status"
+        );
+
+        let chosen_only = field_choices(&[], &["gone".to_string()]);
+        assert_eq!(
+            chosen_only,
+            [FieldChoice {
+                name: "gone".into(),
+                label: "gone".into(),
+                projects: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn colliding_labels_gain_their_keys_in_preferences() {
+        let projects = [
+            project_declaring_labelled("p", "risk_high", Some("Risk")),
+            project_declaring_labelled("p", "risk_low", Some("Risk")),
+            project_declaring_labelled("p", "hazard", Some("risk")),
+            project_declaring("p", &["risk"]),
+        ];
+        let choices = field_choices(&projects, &[]);
+        let by_name = |name: &str| {
+            choices
+                .iter()
+                .find(|choice| choice.name == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by_name("risk_high").label, "Risk (risk_high)");
+        assert_eq!(by_name("risk_low").label, "Risk (risk_low)");
+        assert_eq!(by_name("hazard").label, "risk (hazard)");
+        assert_eq!(by_name("risk").label, "risk");
     }
 }

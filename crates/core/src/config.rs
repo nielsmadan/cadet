@@ -41,9 +41,17 @@ pub struct FieldDef {
     pub ty: FieldType,
     pub required: bool,
     pub default: Option<FieldValue>,
+    pub label: Option<String>,
 }
 
 impl FieldDef {
+    pub fn display_name(&self) -> &str {
+        self.label
+            .as_deref()
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     fn with_default(self, item: Option<&toml_edit::Item>) -> Result<Self, CoreError> {
         let Some(item) = item else {
             return Ok(self);
@@ -55,6 +63,35 @@ impl FieldDef {
             default: Some(default),
             ..self
         })
+    }
+
+    fn with_label(self, item: Option<&toml_edit::Item>) -> Result<Self, CoreError> {
+        let Some(item) = item else {
+            return Ok(self);
+        };
+        let label = self
+            .parse_label(item)
+            .map_err(|e| CoreError::ConfigParse(format!("invalid `label`: {e}")))?;
+        Ok(Self { label, ..self })
+    }
+
+    fn parse_label(&self, item: &toml_edit::Item) -> Result<Option<String>, CoreError> {
+        let raw = item.as_str().ok_or_else(|| CoreError::FieldType {
+            field: self.name.clone(),
+            expected: format!("a string (got `{}`)", item.type_name()),
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        reject_newlines(&self.name, trimmed)?;
+        if trimmed.chars().any(char::is_control) {
+            return Err(CoreError::FieldType {
+                field: self.name.clone(),
+                expected: "text without control characters".into(),
+            });
+        }
+        Ok(Some(trimmed.to_string()))
     }
 
     fn parse_default(&self, item: &toml_edit::Item) -> Result<FieldValue, CoreError> {
@@ -663,8 +700,10 @@ impl ProjectConfig {
                     ty,
                     required: t.get("required").and_then(|v| v.as_bool()).unwrap_or(false),
                     default: None,
+                    label: None,
                 };
-                fields.push(def.with_default(t.get("default"))?);
+                let def = def.with_default(t.get("default"))?;
+                fields.push(def.with_label(t.get("label"))?);
             }
         }
 
@@ -798,6 +837,9 @@ impl ProjectConfig {
             for def in &self.fields {
                 let mut t = toml_edit::Table::new();
                 t["name"] = toml_edit::value(def.name.as_str());
+                if let Some(label) = &def.label {
+                    t["label"] = toml_edit::value(label.as_str());
+                }
                 match &def.ty {
                     FieldType::Str => t["type"] = toml_edit::value("str"),
                     FieldType::Text => t["type"] = toml_edit::value("text"),
@@ -982,6 +1024,74 @@ values = ["shopping", "admin"]
         assert!(matches!(err, CoreError::DuplicateFieldName(ref n) if n == "category"));
     }
 
+    #[test]
+    fn a_field_label_parses_is_trimmed_and_display_name_prefers_it() {
+        let src = SAMPLE.replace(
+            "values = [\"shopping\", \"admin\"]",
+            "values = [\"shopping\", \"admin\"]\nlabel = \"  Shopping category  \"",
+        );
+        let cfg = ProjectConfig::parse(&src).unwrap();
+        assert_eq!(cfg.fields[0].label.as_deref(), Some("Shopping category"));
+        assert_eq!(cfg.fields[0].display_name(), "Shopping category");
+        let rendered = cfg.render_toml();
+        assert!(
+            rendered.contains("label = \"Shopping category\""),
+            "{rendered}"
+        );
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
+    }
+
+    #[test]
+    fn without_a_label_the_display_name_is_the_technical_name() {
+        let cfg = ProjectConfig::parse(SAMPLE).unwrap();
+        assert_eq!(cfg.fields[0].label, None);
+        assert_eq!(cfg.fields[0].display_name(), "category");
+        let rendered = cfg.render_toml();
+        assert!(!rendered.contains("label"), "{rendered}");
+    }
+
+    #[test]
+    fn a_blank_label_is_treated_as_absent() {
+        for raw in ["label = \"\"", "label = \" \""] {
+            let src = SAMPLE.replace(
+                "values = [\"shopping\", \"admin\"]",
+                format!("values = [\"shopping\", \"admin\"]\n{raw}").as_str(),
+            );
+            let cfg = ProjectConfig::parse(&src).unwrap();
+            assert_eq!(cfg.fields[0].label, None, "{raw}");
+            assert_eq!(cfg.fields[0].display_name(), "category", "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_is_not_a_string_names_the_field() {
+        let src = SAMPLE.replace(
+            "values = [\"shopping\", \"admin\"]",
+            "values = [\"shopping\", \"admin\"]\nlabel = 7",
+        );
+        let err = ProjectConfig::parse(&src).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("category"), "{msg}");
+        assert!(msg.contains("string"), "{msg}");
+    }
+
+    #[test]
+    fn a_label_refuses_line_breaks_and_control_characters() {
+        for raw in [
+            "label = \"two\\nlines\"",
+            "label = \"two\\rlines\"",
+            "label = \"beep\\u0007boop\"",
+        ] {
+            let src = SAMPLE.replace(
+                "values = [\"shopping\", \"admin\"]",
+                format!("values = [\"shopping\", \"admin\"]\n{raw}").as_str(),
+            );
+            let err = ProjectConfig::parse(&src).expect_err("a label must stay on one line");
+            let msg = err.to_string();
+            assert!(msg.contains("category"), "{raw}: {msg}");
+        }
+    }
+
     /// `choices` is the spelling a user reaches for unprompted. Reading only
     /// `values` turned it into an enum with no options — one that rejects
     /// every value with `expects one of:` and an empty list.
@@ -1127,60 +1237,70 @@ doing = ["done"]
                     ty: FieldType::Str,
                     required: true,
                     default: None,
+                    label: Some("Short note".into()),
                 },
                 FieldDef {
                     name: "t".into(),
                     ty: FieldType::Text,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "i".into(),
                     ty: FieldType::Int,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "f".into(),
                     ty: FieldType::Float,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "b".into(),
                     ty: FieldType::Bool,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "d".into(),
                     ty: FieldType::Date,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "dt".into(),
                     ty: FieldType::DateTime,
                     required: false,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "e".into(),
                     ty: FieldType::Enum(vec!["alpha".into(), "beta".into()]),
                     required: true,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "l".into(),
                     ty: FieldType::ListStr,
                     required: true,
                     default: None,
+                    label: None,
                 },
                 FieldDef {
                     name: "hold_reason".into(),
                     ty: FieldType::Text,
                     required: false,
                     default: None,
+                    label: None,
                 },
             ],
             require_hold_reason: true,

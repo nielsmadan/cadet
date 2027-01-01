@@ -606,6 +606,19 @@ default = "m"
     ([server.md](server.md#client-versions)). Earlier versions of Cadet ignore `default` and leave
     it in the file.
 
+  `label` *(optional)* is the name the desktop app shows people: task rows, task details,
+  New Task / Quick Create, Preferences and accessible names use it, while keys, commands
+  (`cadet show`, `--field`, `--set`), JSON output and task files keep the `name`. It is trimmed
+  and must be one line without control characters; a blank `label` counts as absent, and so
+  does no `label` at all, in which case the app shows the `name`. Each task uses its own
+  project's label, also in combined lists. When several loaded projects declare the same field,
+  Preferences shows the label only while they agree on it, otherwise the stable `name`. A label
+  never has to be unique: when two offered fields would show the same text — in Preferences or
+  in one project's own editors — Cadet appends the key in parentheses (`Risk (risk_high)`), and
+  a label that collides with another field's bare `name` is qualified the same way. Projects
+  served from another machine carry their label with the rest of the config, and older versions
+  of Cadet that do not know `label` keep reading and editing a project that has one.
+
 `cadet done` (and marking a task done in `cadet-desktop`) uses `done` when `done` is in
 `workflow.terminal`, otherwise the sole terminal state. When several terminal states remain,
 interactive CLI and desktop sessions ask which one to use, while non-interactive scripts get an

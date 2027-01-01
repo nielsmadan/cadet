@@ -7,6 +7,7 @@ mod completion;
 mod conflict_comparison;
 mod e2e;
 mod field_defaults;
+mod field_labels;
 mod leave;
 mod list_items;
 mod shared_edits;

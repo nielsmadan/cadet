@@ -159,6 +159,7 @@ mod tests {
             ty,
             required: false,
             default: None,
+            label: None,
         }
     }
 

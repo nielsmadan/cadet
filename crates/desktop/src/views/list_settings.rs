@@ -116,9 +116,20 @@ impl Render for ListSettingsView {
                     place,
                     FieldChoice {
                         name: name.clone(),
+                        label: name.clone(),
                         projects: Vec::new(),
                     },
                 );
+            }
+        }
+        let qualified = crate::views::disambiguated_display_names(
+            choices
+                .iter()
+                .map(|choice| (choice.name.as_str(), choice.label.as_str())),
+        );
+        for choice in &mut choices {
+            if let Some(label) = qualified.get(&choice.name) {
+                choice.label = label.clone();
             }
         }
         let has_choices = !choices.is_empty();
@@ -126,6 +137,7 @@ impl Render for ListSettingsView {
             let projects = projects_text(&choice.projects);
             let name = choice.name.clone();
             let selector = format!("list-choice-{name}");
+            let label = choice.label.clone();
             h_flex()
                 .debug_selector(move || selector)
                 .w_full()
@@ -134,14 +146,14 @@ impl Render for ListSettingsView {
                 .child(
                     self.checkbox(
                         format!("list-field-{name}"),
-                        name.clone(),
+                        label.clone(),
                         items.shows_field(&name),
                         move |shown| ListChange::Field {
                             name: name.clone(),
                             shown,
                         },
                     )
-                    .accessibility_label(format!("{}, {projects}", choice.name)),
+                    .accessibility_label(format!("{}, {projects}", label)),
                 )
                 .child(
                     div()

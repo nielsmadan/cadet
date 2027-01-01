@@ -10,6 +10,7 @@ use crate::views::conflict::{
     ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
     ordered_task_fields, render_comparison, task_field_content, task_field_label,
 };
+use crate::views::field_display_name;
 use crate::views::glyphs::svg_icon;
 use crate::window::CadetWindow;
 use cadet_app::outbox::{
@@ -498,6 +499,13 @@ fn target_project<'a>(model: &'a AppModel, project: &OutboxProject) -> Option<&'
         .filter(|snapshot| snapshot.outbox_target().as_ref() == Some(project))
 }
 
+fn project_config<'a>(
+    model: &'a AppModel,
+    project: &OutboxProject,
+) -> Option<&'a cadet_core::ProjectConfig> {
+    target_project(model, project).and_then(|snapshot| snapshot.config.as_ref())
+}
+
 fn blocked_reason(model: &AppModel, project: &OutboxProject) -> Option<String> {
     model
         .sync_status
@@ -515,7 +523,7 @@ fn waiting_label(count: usize) -> String {
     }
 }
 
-fn change_label(change: &TaskChange) -> String {
+fn change_label(change: &TaskChange, config: Option<&cadet_core::ProjectConfig>) -> String {
     match (change.before(), change.after()) {
         (None, _) => "Create task".into(),
         (_, None) => "Delete task".into(),
@@ -525,9 +533,10 @@ fn change_label(change: &TaskChange) -> String {
                 .fields()
                 .iter()
                 .map(|field| match field {
-                    TaskField::Due => "due date",
-                    TaskField::Prerequisites => "prerequisites",
-                    _ => field.name(),
+                    TaskField::Due => "due date".to_string(),
+                    TaskField::Prerequisites => "prerequisites".to_string(),
+                    TaskField::Custom(name) => field_display_name(config, name).to_string(),
+                    _ => field.name().to_string(),
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -613,7 +622,7 @@ fn waiting_card(
         palette,
         title,
         &aria_title,
-        change_label(&change.change),
+        change_label(&change.change, project_config(model, &change.project)),
     )
     .child(if change.can_take_back {
         h_flex()
@@ -706,7 +715,7 @@ fn problem_card(
         );
     let available_width = (f32::from(pane_size.width) - 68.0).max(0.0);
     let max_body_height = (f32::from(pane_size.height) - 360.0).clamp(96.0, 320.0);
-    let fields = sync_comparison_fields(problem, server);
+    let fields = sync_comparison_fields(problem, server, project_config(model, &problem.project));
     let scope = format!("sync-conflict-{}", problem.id.as_str());
     let card_id = format!("problem-{}", problem.id.as_str());
     let title = task_label(model, &problem.project, &problem.change);
@@ -720,7 +729,7 @@ fn problem_card(
         palette,
         title,
         &aria_title,
-        change_label(&problem.change),
+        change_label(&problem.change, project_config(model, &problem.project)),
     )
     .child(
         live_alert(
@@ -824,7 +833,11 @@ fn problem_card(
     .into_any_element()
 }
 
-fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<ComparisonField> {
+fn sync_comparison_fields(
+    issue: &OutboxProblem,
+    server: Option<&Task>,
+    config: Option<&cadet_core::ProjectConfig>,
+) -> Vec<ComparisonField> {
     match (issue.change.before(), issue.change.after()) {
         (Some(_), Some(mine)) => {
             let changed = issue.change.fields();
@@ -838,7 +851,7 @@ fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<C
             ordered
                 .into_iter()
                 .map(|field| ComparisonField {
-                    label: task_field_label(&field),
+                    label: task_field_label(&field, config),
                     mine: task_field_content(mine, &field),
                     other: server.map(|task| task_field_content(task, &field)),
                 })
@@ -857,7 +870,7 @@ fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<C
                 ordered
                     .into_iter()
                     .map(|field| ComparisonField {
-                        label: task_field_label(&field),
+                        label: task_field_label(&field, config),
                         mine: FieldContent::Deleted,
                         other: Some(task_field_content(current, &field)),
                     })
@@ -883,7 +896,7 @@ fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<C
                 let content = task_field_content(mine, &field);
                 if content != FieldContent::Empty {
                     fields.push(ComparisonField {
-                        label: task_field_label(&field),
+                        label: task_field_label(&field, config),
                         mine: content,
                         other: None,
                     });
@@ -894,7 +907,7 @@ fn sync_comparison_fields(issue: &OutboxProblem, server: Option<&Task>) -> Vec<C
                 let content = task_field_content(mine, &field);
                 if content != FieldContent::Empty {
                     fields.push(ComparisonField {
-                        label: name.clone(),
+                        label: field_display_name(config, name).to_string(),
                         mine: content,
                         other: None,
                     });
@@ -1049,7 +1062,7 @@ mod tests {
             TaskChange::edit(base.clone(), mine.clone(), EditOptions::default()),
             Some(ProblemResolution::UseMine),
         );
-        let fields = sync_comparison_fields(&edit_issue, Some(&server));
+        let fields = sync_comparison_fields(&edit_issue, Some(&server), None);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].label, "Description");
         assert_eq!(
@@ -1065,7 +1078,7 @@ mod tests {
             TaskChange::delete(base.clone()),
             Some(ProblemResolution::UseMine),
         );
-        let delete_fields = sync_comparison_fields(&delete_issue, Some(&server));
+        let delete_fields = sync_comparison_fields(&delete_issue, Some(&server), None);
         assert_eq!(delete_fields.len(), 1);
         assert_eq!(delete_fields[0].mine, FieldContent::Deleted);
         assert_eq!(
@@ -1078,7 +1091,7 @@ mod tests {
         );
 
         let create_issue = problem_for(TaskChange::create(mine), None);
-        let create_fields = sync_comparison_fields(&create_issue, None);
+        let create_fields = sync_comparison_fields(&create_issue, None, None);
         assert_eq!(create_fields.len(), 2);
         assert_eq!(
             version_copy_text(&create_fields, ComparisonSide::Mine).as_deref(),

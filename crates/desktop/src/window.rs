@@ -1929,8 +1929,11 @@ impl CadetWindow {
         else {
             return;
         };
-        let field_name = name.to_string();
-        let field_for_cb = field_name.clone();
+        let field_name = crate::views::qualified_display_name_map(&editor.detail.config)
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string());
+        let field_for_cb = name.to_string();
         let current = value.clone();
         let options = options.clone();
         let weak = cx.weak_entity();
@@ -11398,6 +11401,7 @@ type = "list<string>"
     fn detail_save_error_rolls_back_optimistic_fields_and_ignores_triage_conflict(
         cx: &mut TestAppContext,
     ) {
+        use std::collections::BTreeMap;
         let (_dir, home, md_dir, _) = seed_md_and_db();
         std::fs::write(
             md_dir.join("project.toml"),
@@ -11593,6 +11597,7 @@ type = "list<string>"
                                 newer_version: 0,
                             },
                             not_refreshed: None,
+                            field_labels: BTreeMap::new(),
                             snapshot: stale_snap.clone(),
                             changed: Vec::new(),
                             confirmed_after_lost_reply: false,
@@ -13024,12 +13029,14 @@ type = "list<string>"
             ty: cadet_core::FieldType::Str,
             required: false,
             default: None,
+            label: None,
         };
         let new_def = cadet_core::FieldDef {
             name: "owner".into(),
             ty: cadet_core::FieldType::Enum(vec!["alice".into(), "bob".into()]),
             required: false,
             default: None,
+            label: None,
         };
         let mut with_old_schema = read_v7.clone();
         with_old_schema.config.fields.push(old_def);

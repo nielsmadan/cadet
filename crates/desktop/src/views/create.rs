@@ -1516,10 +1516,20 @@ impl QuickCreateView {
                     fields.insert(name, val);
                 }
                 Err(err) => {
-                    let name = self.required_fields[idx].def().name.clone();
+                    let def_name = self.required_fields[idx].def().name.clone();
+                    let label = self
+                        .selected_project()
+                        .config
+                        .as_ref()
+                        .and_then(|cfg| {
+                            crate::views::qualified_display_name_map(cfg)
+                                .get(&def_name)
+                                .cloned()
+                        })
+                        .unwrap_or(def_name.clone());
                     self.required_fields[idx].set_error(Some(err.clone()));
                     if first_field_err.is_none() {
-                        first_field_err = Some(format!("{name}: {err}"));
+                        first_field_err = Some(format!("{label}: {err}"));
                     }
                 }
             }
@@ -2247,6 +2257,11 @@ impl QuickCreateView {
         if self.required_fields.is_empty() {
             return None;
         }
+        let labels = self
+            .selected_project()
+            .config
+            .as_ref()
+            .map(crate::views::qualified_display_name_map);
         Some(
             v_flex()
                 .w_full()
@@ -2266,12 +2281,19 @@ impl QuickCreateView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_muted),
                 )
-                .children(
-                    self.required_fields
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, field)| render_required_field(idx, field, palette, cx)),
-                )
+                .children(self.required_fields.iter().enumerate().map(|(idx, field)| {
+                    let def_name = field.def().name.clone();
+                    render_required_field(
+                        idx,
+                        field,
+                        labels
+                            .as_ref()
+                            .and_then(|map| map.get(&def_name))
+                            .map_or(def_name.as_str(), |label| label.as_str()),
+                        palette,
+                        cx,
+                    )
+                }))
                 .into_any_element(),
         )
     }
@@ -2323,12 +2345,14 @@ fn pill_button(
 fn render_required_field(
     idx: usize,
     field: &RequiredFieldEditor,
+    display_label: &str,
     palette: &CadetPalette,
     cx: &Context<QuickCreateView>,
 ) -> AnyElement {
     let def = field.def();
     let name = def.name.clone();
-    let field_aria_label = format!("{name}, required");
+    let label = display_label.to_string();
+    let field_aria_label = format!("{label}, required");
     let type_label = match &def.ty {
         FieldType::Str => "str",
         FieldType::Text => "text",
@@ -2366,7 +2390,7 @@ fn render_required_field(
                 .gap(px(6.))
                 .child(bool_choice_pill(
                     format!("create-req-bool-{idx}-{name}-true"),
-                    format!("{name}: True"),
+                    format!("{label}: True"),
                     "True",
                     *value == Some(true),
                     palette,
@@ -2378,7 +2402,7 @@ fn render_required_field(
                 ))
                 .child(bool_choice_pill(
                     format!("create-req-bool-{idx}-{name}-false"),
-                    format!("{name}: False"),
+                    format!("{label}: False"),
                     "False",
                     *value == Some(false),
                     palette,
@@ -2451,7 +2475,7 @@ fn render_required_field(
                         h_flex()
                             .id(format!("create-req-enum-opts-{idx}-{name}"))
                             .role(Role::ListBox)
-                            .aria_label(format!("{name} options"))
+                            .aria_label(format!("{label} options"))
                             .aria_size_of_set(options.len())
                             .flex_wrap()
                             .gap(px(4.))
@@ -2526,7 +2550,7 @@ fn render_required_field(
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
-                                .child(name.clone()),
+                                .child(label.clone()),
                         )
                         .child(
                             div()

@@ -586,6 +586,7 @@ pub struct UndoOutcome {
     // The tasks from before the undo that it changed or removed, by UID.
     pub changed: Vec<String>,
     pub confirmed_after_lost_reply: bool,
+    pub field_labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,6 +636,14 @@ pub struct UndoQuestion {
     pub made_here: bool,
     pub refusal: Option<String>,
     pub remote: Option<RemoteUndoBinding>,
+    pub field_labels: BTreeMap<String, String>,
+}
+
+fn field_label_map(cfg: &ProjectConfig) -> BTreeMap<String, String> {
+    cfg.fields
+        .iter()
+        .map(|def| (def.name.clone(), def.display_name().to_string()))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -2426,6 +2435,7 @@ impl CadetService {
         let reconciled = opened.app().reconcile_after_undo(now_ms());
         opened.keep_warnings();
         let cfg = opened.config().unwrap_or(cfg);
+        let field_labels = field_label_map(&cfg);
         let (snapshot, not_refreshed) = match reconciled {
             Ok(report) => (opened.snapshot(cfg, &report, today), None),
             Err(err) => {
@@ -2461,6 +2471,7 @@ impl CadetService {
             snapshot,
             changed,
             confirmed_after_lost_reply: false,
+            field_labels,
         })))
     }
 
@@ -2497,17 +2508,16 @@ impl CadetService {
                 ));
             }
         }
-        let project_name = {
-            let cached_cfg = open_cached_with_adapters(reg, project, &self.adapters)
-                .ok()
-                .flatten()
-                .and_then(|app| app.cached_list().ok())
-                .map(|mut list| {
-                    names.display_config(&mut list.config);
-                    list.config
-                });
-            project_display_name(project, cached_cfg.as_ref())
-        };
+        let cached_cfg = open_cached_with_adapters(reg, project, &self.adapters)
+            .ok()
+            .flatten()
+            .and_then(|app| app.cached_list().ok())
+            .map(|mut list| {
+                names.display_config(&mut list.config);
+                list.config
+            });
+        let project_name = project_display_name(project, cached_cfg.as_ref());
+        let field_labels = cached_cfg.as_ref().map(field_label_map).unwrap_or_default();
         require_remote_undo_capabilities_with_adapters(reg, project, &self.adapters)
             .map_err(|err| ServiceError::remote(RemoteProblem::from(err)))?;
         let opened_remote = open_remote_with_adapters(reg, project, &self.adapters)
@@ -2554,6 +2564,7 @@ impl CadetService {
                 made_here: false,
                 refusal: None,
                 remote: Some(binding),
+                field_labels: field_labels.clone(),
             })));
         };
 
@@ -2698,6 +2709,7 @@ impl CadetService {
             snapshot,
             changed,
             confirmed_after_lost_reply: outcome.confirmed_after_lost_reply,
+            field_labels,
         })))
     }
 
@@ -2724,6 +2736,7 @@ impl CadetService {
             change,
             refusal,
             remote: None,
+            field_labels: field_label_map(cfg),
         })
     }
 
