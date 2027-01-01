@@ -506,3 +506,277 @@ fn desktop_todoist_lost_reply_restart_retries_once_and_refuses_competing_edit(
         assert!(ob.waiting_changes().unwrap().is_empty());
     }
 }
+
+#[gpui::test]
+fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+    use cadet_desktop::state::DetailRights;
+    use cadet_sources::todoist::fake::with;
+    use gpui_component::WindowExt as _;
+
+    let machines = Machines::new();
+    let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+    let rich = with(
+        item("t-01", "p-A", "Shared desktop task"),
+        json!({
+            "description": "Untouched body",
+            "priority": 4,
+            "labels": ["desk", "keep"],
+            "due": {
+                "date": "2026-03-28T07:00:00Z",
+                "timezone": "Europe/Berlin",
+                "string": "every day at 08:00",
+                "lang": "en",
+                "is_recurring": true,
+            },
+            "deadline": {"date": "2026-04-25"},
+            "duration": {"amount": 25, "unit": "minute"},
+            "section_id": "s-1",
+            "responsible_uid": "u-collab",
+        }),
+    );
+    fake.set_user_full(
+        "u-alpha",
+        "a1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "sections": [{"id": "s-1", "name": "Desk", "project_id": "p-A", "is_deleted": false}],
+            "items": [rich],
+        }),
+    );
+
+    let writable = fake.adapters_writable();
+    save(
+        &machines,
+        todoist_form("todo", &fake, "u-alpha", ALPHA_TOKEN),
+        &writable,
+    );
+    let mut desk = start(&machines, &writable, cx);
+
+    let task_a = desk.task(HOME, "Shared desktop task");
+    desk.open_task(&task_a);
+    settle(&mut desk);
+    fake.take_write_commands();
+
+    let title_only = DetailRights {
+        title: true,
+        ..DetailRights::NONE
+    };
+    assert_eq!(desk.read(|w| w.model().detail_rights(HOME)), title_only);
+
+    desk.cx.simulate_accessibility_activation();
+    let tree = a11y::wait_for_tree(&mut desk.cx, "the title-only detail", |tree| {
+        a11y::find_node(tree, "detail-delete-btn").is_some()
+    });
+    for id in [
+        "detail-body-edit-btn",
+        "detail-prop-state",
+        "detail-prop-priority",
+        "detail-prop-due",
+        "detail-edit-tags-btn",
+        "detail-add-prereq-btn",
+        "detail-delete-btn",
+        "detail-field-clear-deadline",
+        "detail-field-clear-duration",
+        "detail-field-clear-section",
+        "detail-field-clear-assignee",
+    ] {
+        let node = a11y::find_node(&tree, id)
+            .unwrap_or_else(|| panic!("{id} should be rendered in the detail view"));
+        assert!(
+            !a11y::node_is_actionable(node),
+            "{id} must not be actionable on a title-only source"
+        );
+    }
+
+    let toast_before = desk.toast();
+    desk.click("detail-delete-btn");
+    desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
+    assert!(
+        !desk.cx.update(|window, cx| window.has_active_dialog(cx)),
+        "clicking the disabled delete must not open the confirm dialog"
+    );
+    assert_eq!(
+        desk.toast(),
+        toast_before,
+        "clicking a disabled control fires nothing"
+    );
+    assert!(fake.take_write_commands().is_empty());
+
+    desk.click("detail-copy-key-btn");
+    desk.wait("the copy notice", |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Copied HOME-1"))
+    });
+    desk.pass(std::time::Duration::from_secs(5));
+
+    desk.keys("e");
+    settle(&mut desk);
+    assert!(
+        !desk.read(|w| w.detail_editor().unwrap().body_editing),
+        "the E shortcut must not enter body edit mode"
+    );
+    assert!(
+        desk.toast().contains("does not support editing tasks"),
+        "{}",
+        desk.toast()
+    );
+    desk.pass(std::time::Duration::from_secs(5));
+
+    desk.keys("s");
+    desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
+    assert!(
+        !desk.cx.update(|window, cx| window.has_active_dialog(cx)),
+        "the S shortcut must not open the state picker"
+    );
+    assert!(
+        desk.toast()
+            .contains("does not support changing task state"),
+        "{}",
+        desk.toast()
+    );
+    desk.pass(std::time::Duration::from_secs(5));
+    assert!(fake.take_write_commands().is_empty());
+
+    let stops = a11y::tab_collect_stops(&mut desk.cx, false, 90);
+    assert!(
+        stops.iter().any(|id| id == "detail-copy-key-btn"),
+        "an enabled control must stay reachable by Tab, visited: {stops:?}"
+    );
+    for id in [
+        "detail-body-edit-btn",
+        "detail-prop-state",
+        "detail-prop-priority",
+        "detail-prop-due",
+        "detail-edit-tags-btn",
+        "detail-add-prereq-btn",
+        "detail-delete-btn",
+    ] {
+        assert!(
+            !stops.iter().any(|stop| stop == id),
+            "Tab must skip disabled {id}, visited: {stops:?}"
+        );
+    }
+
+    desk.act(|w, window, cx| w.set_detail_body_editing(true, window, cx));
+    settle(&mut desk);
+    assert!(
+        desk.read(|w| !w.detail_editor().unwrap().body_editing),
+        "the body must not enter edit mode on a title-only source"
+    );
+    assert!(
+        desk.toast().contains("does not support editing tasks"),
+        "{}",
+        desk.toast()
+    );
+    desk.pass(std::time::Duration::from_secs(5));
+
+    for (action, expected) in [
+        (0, "changing task state"),
+        (1, "editing tasks"),
+        (2, "editing tasks"),
+        (3, "editing tasks"),
+        (4, "changing task prerequisites"),
+        (5, "changing task parent"),
+        (6, "deleting tasks"),
+    ] {
+        desk.act(|w, window, cx| match action {
+            0 => w.open_state_picker(window, cx),
+            1 => w.open_priority_picker(window, cx),
+            2 => w.open_due_picker(window, cx),
+            3 => w.open_tag_picker(window, cx),
+            4 => w.open_add_prerequisite_picker(window, cx),
+            5 => w.open_parent_picker(window, cx),
+            _ => w.open_delete_confirm(None, window, cx),
+        });
+        settle(&mut desk);
+        assert!(
+            desk.toast()
+                .contains(&format!("does not support {expected}")),
+            "route {action} said: {}",
+            desk.toast()
+        );
+        desk.pass(std::time::Duration::from_secs(5));
+    }
+
+    assert!(fake.take_write_commands().is_empty());
+    let outbox = cadet_app::outbox::Outbox::open(&machines.mac()).unwrap();
+    assert!(outbox.waiting_changes().unwrap().is_empty());
+    assert!(outbox.problems().unwrap().is_empty());
+    drop(outbox);
+
+    let raw_before = fake.raw_item("u-alpha", "t-01").unwrap();
+    desk.type_title("Title-only desktop rename");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("title-only desktop edit saved", |w| {
+        w.active_requests() == 0
+            && w.detail_editor().is_some_and(|e| {
+                e.detail.task.title == "Title-only desktop rename" && !e.title_dirty
+            })
+    });
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    let mut keys: Vec<&str> = cmds[0]
+        .args
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["content", "id"]);
+    let raw_after = fake.raw_item("u-alpha", "t-01").unwrap();
+    assert_eq!(raw_after["content"], "Title-only desktop rename");
+    for untouched in [
+        "description",
+        "priority",
+        "labels",
+        "due",
+        "deadline",
+        "duration",
+        "section_id",
+        "responsible_uid",
+    ] {
+        assert_eq!(raw_after[untouched], raw_before[untouched], "{untouched}");
+    }
+    assert!(
+        cadet_sources::todoist::writes::pending_writes(&machines.mac())
+            .unwrap()
+            .is_empty()
+    );
+
+    let read_only = fake.adapters();
+    let mut ro_desk = Desk::open_with_adapters(machines.mac(), read_only, cx);
+    settle(&mut ro_desk);
+    ro_desk.open_task(&ro_desk.task(HOME, "Title-only desktop rename"));
+    settle(&mut ro_desk);
+    assert_eq!(
+        ro_desk.read(|w| w.model().detail_rights(HOME)),
+        DetailRights::NONE
+    );
+    assert!(
+        ro_desk
+            .read(|w| w.model().edit_block(HOME))
+            .is_some_and(|reason| reason.contains("read-only")),
+        "a fully read-only source keeps its banner"
+    );
+    ro_desk.cx.simulate_accessibility_activation();
+    let ro_tree = a11y::wait_for_tree(&mut ro_desk.cx, "the read-only detail", |tree| {
+        a11y::find_node(tree, "detail-delete-btn").is_some()
+    });
+    for id in [
+        "detail-prop-state",
+        "detail-delete-btn",
+        "detail-add-prereq-btn",
+    ] {
+        let node = a11y::find_node(&ro_tree, id)
+            .unwrap_or_else(|| panic!("{id} should be rendered in the read-only detail view"));
+        assert!(
+            !a11y::node_is_actionable(node),
+            "{id} must not be actionable on a read-only source"
+        );
+    }
+    assert!(fake.take_write_commands().is_empty());
+}

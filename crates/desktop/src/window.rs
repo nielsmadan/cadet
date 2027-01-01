@@ -1584,8 +1584,18 @@ impl CadetWindow {
         cx: &mut Context<Self>,
     ) {
         let has_text = self.detail_editor.as_ref().is_some_and(|e| e.body_dirty);
-        if editing && !has_text && self.refuse_detail_change(cx) {
-            return;
+        if editing && !has_text {
+            let project_id = match &self.model.route {
+                Route::Detail(task) => Some(task.project_id.clone()),
+                Route::List => None,
+            };
+            let refused = self.refuse_detail_change(cx)
+                || project_id
+                    .as_deref()
+                    .is_some_and(|id| self.refuse_capability(id, Capability::Edit, cx));
+            if refused {
+                return;
+            }
         }
         let registry = self.shortcuts.registry.clone();
         let Some(editor) = self.detail_editor.as_mut() else {
@@ -2075,10 +2085,24 @@ impl CadetWindow {
             return;
         }
         self.snapshot_page_focus(window, cx);
+        let Some(project_id) = self
+            .detail_editor
+            .as_ref()
+            .map(|editor| editor.detail.project.id.clone())
+        else {
+            return;
+        };
+        let needed = if parent {
+            Capability::ChangeParent
+        } else {
+            Capability::ChangeDependencies
+        };
+        if self.refuse_capability(&project_id, needed, cx) {
+            return;
+        }
         let Some(editor) = self.detail_editor.as_ref() else {
             return;
         };
-        let project_id = editor.detail.project.id.clone();
         let project_tasks = self
             .model
             .project_snapshot(&project_id)

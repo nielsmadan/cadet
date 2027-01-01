@@ -161,6 +161,29 @@ impl SourceState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailRights {
+    pub title: bool,
+    pub edit: bool,
+    pub state: bool,
+    pub delete: bool,
+    pub parent: bool,
+    pub dependencies: bool,
+    pub create: bool,
+}
+
+impl DetailRights {
+    pub const NONE: DetailRights = DetailRights {
+        title: false,
+        edit: false,
+        state: false,
+        delete: false,
+        parent: false,
+        dependencies: false,
+        create: false,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct AppModel {
     pub snapshot: WorkspaceSnapshot,
@@ -560,6 +583,22 @@ impl AppModel {
             (!self.project_capabilities(project_id).supports(capability))
                 .then(|| format!("This source does not support {}.", capability.label()))
         })
+    }
+
+    pub fn detail_rights(&self, project_id: &str) -> DetailRights {
+        let caps = self.project_capabilities(project_id);
+        if self.edit_block(project_id).is_some() {
+            return DetailRights::NONE;
+        }
+        DetailRights {
+            title: caps.supports(Capability::EditTitle),
+            edit: caps.supports(Capability::Edit),
+            state: caps.supports(Capability::ChangeState),
+            delete: caps.supports(Capability::Delete),
+            parent: caps.supports(Capability::ChangeParent),
+            dependencies: caps.supports(Capability::ChangeDependencies),
+            create: caps.supports(Capability::Create),
+        }
     }
 
     // Why this project cannot be changed right now.
@@ -2682,5 +2721,124 @@ mod tests {
         assert_eq!(preserved_remote.queue.target(), Some(&bob));
         assert_eq!(preserved_remote.outbox_target.as_ref(), Some(&bob));
         assert_eq!(preserved.outbox_target().as_ref(), Some(&bob));
+    }
+
+    fn remote_snap(id: &str, capabilities: SourceCapabilities) -> ProjectSnapshot {
+        ProjectSnapshot {
+            project: Project {
+                id: id.into(),
+                path: None,
+                place: None,
+                backend: BackendKind::Remote,
+                url: Some("http://127.0.0.1:18080".into()),
+                remote_project: Some("work".into()),
+                token_env: None,
+                source: Some("team".into()),
+                dirs: vec![],
+            },
+            config: Some(cfg("")),
+            tasks: vec![row(id, "u1", 1, "Remote task", "todo")],
+            warnings: vec![],
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(crate::remote::RemoteState {
+                queue: crate::service::TaskQueue::Unsupported,
+                outbox_target: None,
+                names: cadet_sources::ProjectNames::default(),
+                synced_ms: Some(100),
+                listed: true,
+                storage: None,
+                access: ProjectAccess::Listed,
+                capabilities,
+                binding: None,
+                token_fingerprint: None,
+                problem: None,
+            }),
+        }
+    }
+
+    fn rights_model(projects: Vec<ProjectSnapshot>) -> AppModel {
+        let mut model = AppModel::new(PathBuf::from("/tmp/cadet"), ThemeMode::Dark);
+        model.apply_workspace_snapshot(
+            1,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                projects,
+                ..Default::default()
+            },
+        );
+        model
+    }
+
+    #[test]
+    fn detail_rights_follow_each_capability_and_the_edit_block() {
+        let title_only = SourceCapabilities {
+            edit_title: true,
+            ..SourceCapabilities::read_only()
+        };
+        let create_only = SourceCapabilities {
+            create: true,
+            ..SourceCapabilities::read_only()
+        };
+        let parent_only = SourceCapabilities {
+            change_parent: true,
+            ..SourceCapabilities::read_only()
+        };
+
+        let mut model = rights_model(vec![
+            project_snap("own", vec![], None),
+            remote_snap("title/work", title_only),
+            remote_snap("ro/work", SourceCapabilities::read_only()),
+            remote_snap("create/work", create_only),
+            remote_snap("parent/work", parent_only),
+        ]);
+
+        assert_eq!(
+            model.detail_rights("own"),
+            DetailRights {
+                title: true,
+                edit: true,
+                state: true,
+                delete: true,
+                parent: true,
+                dependencies: true,
+                create: true,
+            }
+        );
+        assert_eq!(
+            model.detail_rights("title/work"),
+            DetailRights {
+                title: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(model.detail_rights("ro/work"), DetailRights::NONE);
+        assert_eq!(
+            model.detail_rights("create/work"),
+            DetailRights {
+                create: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(
+            model.detail_rights("parent/work"),
+            DetailRights {
+                parent: true,
+                ..DetailRights::NONE
+            }
+        );
+
+        let queue_down = crate::service::TaskQueue::Unavailable("queue is down".into());
+        let mut unavailable = remote_snap("down/work", SourceCapabilities::full());
+        unavailable.remote.as_mut().unwrap().queue = queue_down;
+        model.snapshot.projects.push(unavailable);
+        assert_eq!(model.detail_rights("down/work"), DetailRights::NONE);
     }
 }

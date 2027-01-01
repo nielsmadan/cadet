@@ -14,17 +14,7 @@ pub fn draw(cx: &mut VisualTestContext) {
 
 pub fn node(cx: &mut VisualTestContext, id: &str) -> Option<Value> {
     cx.simulate_accessibility_activation();
-    draw(cx);
-    let raw = cx
-        .update(|window, _| window.debug_a11y_tree_json())
-        .unwrap();
-    let tree: Value = serde_json::from_str(&raw).unwrap();
-    let wanted = format!("Name(\"{id}\")");
-    tree["nodes"]
-        .as_object()?
-        .values()
-        .find(|node| node["element_id"] == wanted.as_str())
-        .cloned()
+    find_node(&tree(cx), id).cloned()
 }
 
 pub fn row_label(desk: &mut Desk, task: &TaskRef) -> String {
@@ -36,11 +26,7 @@ pub fn row_label(desk: &mut Desk, task: &TaskRef) -> String {
 }
 
 pub fn focused(cx: &mut VisualTestContext, id: &str) -> bool {
-    draw(cx);
-    let raw = cx
-        .update(|window, _| window.debug_a11y_tree_json())
-        .unwrap();
-    let tree: Value = serde_json::from_str(&raw).unwrap();
+    let tree = tree(cx);
     let wanted = format!("Name(\"{id}\")");
     tree["gpui_focus"]
         .as_str()
@@ -78,4 +64,79 @@ pub fn open_list_settings(desk: &mut Desk, cx: &mut TestAppContext) -> VisualTes
     tab_to(&mut settings, "List");
     press(&mut settings, "space");
     settings
+}
+
+pub fn tree(vcx: &mut VisualTestContext) -> Value {
+    vcx.run_until_parked();
+    draw(vcx);
+    let raw = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("accessibility tree should be active");
+    serde_json::from_str(&raw).expect("valid a11y tree json")
+}
+
+pub fn wait_for_tree(
+    vcx: &mut VisualTestContext,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let value = tree(vcx);
+        if pred(&value) {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub fn element_name(node: &Value) -> Option<&str> {
+    let raw = node.get("element_id")?.as_str()?;
+    Some(
+        raw.strip_prefix("Name(\"")
+            .and_then(|rest| rest.strip_suffix("\")"))
+            .unwrap_or(raw),
+    )
+}
+
+pub fn find_node<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
+    tree.get("nodes")?
+        .as_object()?
+        .values()
+        .find(|node| element_name(node) == Some(id))
+}
+
+pub fn node_is_actionable(node: &Value) -> bool {
+    node["aria"]
+        .get("on_action")
+        .and_then(|v| v.as_array())
+        .is_some_and(|actions| {
+            actions.iter().any(|a| a == "Focus") && actions.iter().any(|a| a == "Click")
+        })
+}
+
+pub fn tab_collect_stops(
+    vcx: &mut VisualTestContext,
+    backwards: bool,
+    limit: usize,
+) -> Vec<String> {
+    let key = if backwards { "shift-tab" } else { "tab" };
+    let mut visited = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        press(vcx, key);
+        let value = tree(vcx);
+        if let Some(id) = value
+            .get("gpui_focus")
+            .and_then(Value::as_str)
+            .and_then(|key| value.get("nodes").and_then(|nodes| nodes.get(key)))
+            .and_then(|node| element_name(node))
+        {
+            visited.push(id.to_owned());
+        }
+    }
+    visited
 }
