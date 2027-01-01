@@ -1035,27 +1035,36 @@ fn local_task_depends_on_server_task_with_aliases_offline_blocking_move_and_uid_
     machines.restart();
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
     desk.wait("local task follows server move by stable uid", |w| {
-        w.detail_editor().is_some_and(|e| {
-            e.detail.dependencies.first().is_some_and(|dep| {
-                dep.uid == server_task.uid
-                    && dep.project.as_deref() == Some("studio/moved")
-                    && dep.key.as_deref() == Some("MOV-1")
-                    && dep.reason.is_none()
+        w.model().sources.iter().all(|s| !s.asking)
+            && w.active_requests() == 0
+            && w.detail_editor().is_some_and(|e| {
+                e.detail.dependencies.first().is_some_and(|dep| {
+                    dep.uid == server_task.uid
+                        && dep.project.as_deref() == Some("studio/moved")
+                        && dep.key.as_deref() == Some("MOV-1")
+                        && dep.reason.is_none()
+                })
             })
-        })
     });
 
+    let requests_before_delete = machines.requests.load(Ordering::SeqCst);
     server_service
         .delete_task("moved", &server_task.uid, today())
         .unwrap();
+    assert_eq!(
+        machines.requests.load(Ordering::SeqCst),
+        requests_before_delete
+    );
     desk.act(|w, _, cx| w.request_refresh_project("studio/moved", cx));
     desk.wait("deleted prerequisite shows broken", |w| {
-        w.detail_editor().is_some_and(|e| {
-            e.detail
-                .dependencies
-                .first()
-                .is_some_and(|dep| dep.reason == Some("not_found_in_source"))
-        })
+        w.model().sources.iter().all(|s| !s.asking)
+            && w.active_requests() == 0
+            && w.detail_editor().is_some_and(|e| {
+                e.detail
+                    .dependencies
+                    .first()
+                    .is_some_and(|dep| dep.reason == Some("not_found_in_source"))
+            })
     });
 
     machines.stop();
