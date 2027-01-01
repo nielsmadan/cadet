@@ -2,7 +2,7 @@ use crate::support::desk::{BASE, Desk, WORK, draft, form, today};
 use crate::support::{Machines, Mode, write_project};
 use cadet_app::outbox::Outbox;
 use cadet_core::TaskUid;
-use cadet_desktop::service::{CadetService, TaskRef};
+use cadet_desktop::service::{CadetService, TaskQueue, TaskRef};
 use cadet_desktop::state::{NavTarget, Route};
 use cadet_registry::BackendKind;
 use gpui::TestAppContext;
@@ -826,13 +826,21 @@ fn remote_reparent_during_detach_refreshes_the_open_page(cx: &mut TestAppContext
 fn cross_project_sub_task_removal_follows_the_child_project_rights(cx: &mut TestAppContext) {
     use crate::support::a11y;
 
-    let machines = Machines::new();
+    let machines = Machines::legacy();
     let service = CadetService::new(machines.mac());
     service.save_source(form(&machines), &|_| {}).unwrap();
     let parent = create(&service, BASE, "Prepare a guide", None);
     let child = create(&service, WORK, "Draw a map", Some(&parent));
     let mut desk = Desk::open(&machines, cx);
     desk.wait_synced();
+    desk.wait("the servers without queued changes", |w| {
+        [WORK, BASE].iter().all(|id| {
+            w.model()
+                .project_snapshot(id)
+                .and_then(|p| p.remote.as_ref())
+                .is_some_and(|remote| matches!(remote.queue, TaskQueue::Unsupported))
+        })
+    });
 
     desk.open_task(&parent);
     desk.wait("the cross-project sub-task", |w| {
@@ -895,6 +903,7 @@ fn cross_project_sub_task_removal_follows_the_child_project_rights(cx: &mut Test
 
     let child_ref = child.clone();
     let expected_parent = TaskUid::parse(&parent.uid).unwrap();
+    desk.act(|w, _, cx| w.dismiss_toast(cx));
     desk.act(|w, _, cx| {
         w.request_parent_change(child_ref.clone(), Some(expected_parent), None, cx)
     });
@@ -904,6 +913,10 @@ fn cross_project_sub_task_removal_follows_the_child_project_rights(cx: &mut Test
             .as_ref()
             .is_some_and(|toast| !toast.is_empty())
     });
+    assert_eq!(
+        desk.toast(),
+        desk.read(|w| w.model().remote_advice(WORK).unwrap())
+    );
     desk.wait("the worker to stay idle", |w| w.active_requests() == 0);
     desk.wait("the sub-task to remain linked", |w| {
         w.detail_editor()
