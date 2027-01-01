@@ -4472,18 +4472,22 @@ fn required_write_capabilities(command: &Cmd) -> Vec<Capability> {
         Cmd::Set { assignments, .. } => {
             let mut caps = Vec::new();
             let mut has_state = false;
+            let mut has_title = false;
             let mut has_other = false;
             for item in assignments {
                 match item.split_once('=').map(|(k, _)| k.trim()) {
                     Some("state") => has_state = true,
+                    Some("title") => has_title = true,
                     _ => has_other = true,
                 }
             }
             if has_state {
                 caps.push(Capability::ChangeState);
             }
-            if has_other || caps.is_empty() {
+            if has_other || (has_state && has_title) || (caps.is_empty() && !has_title) {
                 caps.push(Capability::Edit);
+            } else if has_title {
+                caps.push(Capability::EditTitle);
             }
             caps
         }

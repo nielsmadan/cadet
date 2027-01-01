@@ -2481,7 +2481,11 @@ impl CadetWindow {
             || changes.tags.is_some()
             || changes.body.is_some()
             || !changes.fields.is_empty();
-        if (has_non_state || changes.state.is_none())
+        if changes.is_title_only() {
+            if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
+                return;
+            }
+        } else if (has_non_state || changes.state.is_none())
             && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
         {
             return;
@@ -3836,9 +3840,17 @@ impl CadetWindow {
         let Some(editor) = self.detail_editor.as_mut().filter(|e| e.is_dirty()) else {
             return Ok(());
         };
+        let required = if editor.title_dirty
+            && !editor.body_dirty
+            && editor.custom_fields.values().all(|f| !f.is_dirty())
+        {
+            Capability::EditTitle
+        } else {
+            Capability::Edit
+        };
         if let Some(reason) = self
             .model
-            .capability_block(&editor.detail.project.id, Capability::Edit)
+            .capability_block(&editor.detail.project.id, required)
         {
             return Err(reason);
         }
@@ -3984,7 +3996,11 @@ impl CadetWindow {
             || !changes.fields.is_empty()
             || !tags.add.is_empty()
             || !tags.remove.is_empty();
-        if (has_non_state || changes.state.is_none())
+        if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
+            if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
+                return;
+            }
+        } else if (has_non_state || changes.state.is_none())
             && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
         {
             return;

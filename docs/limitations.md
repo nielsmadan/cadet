@@ -86,7 +86,8 @@ A future declarative mutation set should make pending deletions, renumbers, cach
 
 ## Todoist
 
-- Reads only. Comments, attachments, reminders, collaborators' names, labels' colours and tasks completed before the source was added are not shown.
+- Reads only for real Todoist sources. Comments, attachments, reminders, collaborators' names, labels' colours and tasks completed before the source was added are not shown.
+- Todoist does not offer conditional writes (last-write-wins): a preflight refresh can detect earlier changes, but a same-field edit arriving after preflight can still be overwritten. Title-only writes remain disabled on real Todoist sources until an explicit write opt-in exists; Cadet never queues ordinary conditional outbox writes for Todoist, persists each Sync command UUID with its account binding and earliest send time before sending, inspects individual `sync_status` entries, and requires reconciliation instead of automatic replay whenever the outcome is uncertain outside a safe margin of Todoist's 14-day command UUID deduplication window or the remote title, intent, account binding, or clock no longer matches.
 - Signing in with a browser is not implemented: the source needs a personal API token.
 - `cadet-desktop` shows and edits an existing Todoist source, but adding one takes `cadet source add`.
 - The Sync API documentation does not say how it answers an expired checkpoint. Cadet starts over only on a `400` that names the sync token; any other wording is shown as an error and the last good tasks stay. `just test-todoist-live` reports the real wording.

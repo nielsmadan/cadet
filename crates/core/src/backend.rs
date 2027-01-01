@@ -52,6 +52,7 @@ pub enum ChangeSet {
 pub enum Capability {
     Create,
     Edit,
+    EditTitle,
     Delete,
     ChangeState,
     ChangeParent,
@@ -68,6 +69,7 @@ impl Capability {
         match self {
             Self::Create => "creating tasks",
             Self::Edit => "editing tasks",
+            Self::EditTitle => "editing task titles",
             Self::Delete => "deleting tasks",
             Self::ChangeState => "changing task state",
             Self::ChangeParent => "changing task parent",
@@ -84,6 +86,7 @@ impl Capability {
         match self {
             Self::Create => "create",
             Self::Edit => "edit",
+            Self::EditTitle => "edit_title",
             Self::Delete => "delete",
             Self::ChangeState => "change_state",
             Self::ChangeParent => "change_parent",
@@ -100,6 +103,7 @@ impl Capability {
         match raw {
             "create" => Some(Self::Create),
             "edit" => Some(Self::Edit),
+            "edit_title" => Some(Self::EditTitle),
             "delete" => Some(Self::Delete),
             "change_state" => Some(Self::ChangeState),
             "change_parent" => Some(Self::ChangeParent),
@@ -118,6 +122,7 @@ impl Capability {
 pub struct SourceCapabilities {
     pub create: bool,
     pub edit: bool,
+    pub edit_title: bool,
     pub delete: bool,
     pub change_state: bool,
     pub change_parent: bool,
@@ -134,6 +139,7 @@ impl SourceCapabilities {
         Self {
             create: false,
             edit: false,
+            edit_title: false,
             delete: false,
             change_state: false,
             change_parent: false,
@@ -150,6 +156,7 @@ impl SourceCapabilities {
         Self {
             create: true,
             edit: true,
+            edit_title: false,
             delete: true,
             change_state: true,
             change_parent: true,
@@ -166,6 +173,7 @@ impl SourceCapabilities {
         match cap {
             Capability::Create => self.create,
             Capability::Edit => self.edit,
+            Capability::EditTitle => self.edit || self.edit_title,
             Capability::Delete => self.delete,
             Capability::ChangeState => self.change_state,
             Capability::ChangeParent => self.change_parent,
@@ -181,6 +189,7 @@ impl SourceCapabilities {
     pub const fn any_write(&self) -> bool {
         self.create
             || self.edit
+            || self.edit_title
             || self.delete
             || self.change_state
             || self.change_parent
@@ -196,9 +205,13 @@ impl SourceCapabilities {
     }
 
     pub const fn intersect(&self, other: &Self) -> Self {
+        let edit = self.edit && other.edit;
+        let edit_title =
+            !edit && (self.edit || self.edit_title) && (other.edit || other.edit_title);
         Self {
             create: self.create && other.create,
-            edit: self.edit && other.edit,
+            edit,
+            edit_title,
             delete: self.delete && other.delete,
             change_state: self.change_state && other.change_state,
             change_parent: self.change_parent && other.change_parent,
@@ -215,6 +228,7 @@ impl SourceCapabilities {
         const ALL: &[Capability] = &[
             Capability::Create,
             Capability::Edit,
+            Capability::EditTitle,
             Capability::Delete,
             Capability::ChangeState,
             Capability::ChangeParent,
@@ -227,7 +241,10 @@ impl SourceCapabilities {
         ];
         let enabled: Vec<&str> = ALL
             .iter()
-            .filter(|cap| self.supports(**cap))
+            .filter(|cap| match **cap {
+                Capability::EditTitle => self.edit_title && !self.edit,
+                other => self.supports(other),
+            })
             .map(Capability::token)
             .collect();
         if enabled.is_empty() {
@@ -255,6 +272,7 @@ impl SourceCapabilities {
             match cap {
                 Capability::Create => caps.create = true,
                 Capability::Edit => caps.edit = true,
+                Capability::EditTitle => caps.edit_title = true,
                 Capability::Delete => caps.delete = true,
                 Capability::ChangeState => caps.change_state = true,
                 Capability::ChangeParent => caps.change_parent = true,
@@ -265,6 +283,9 @@ impl SourceCapabilities {
                 Capability::TransferIn => caps.transfer_in = true,
                 Capability::Outbox => caps.outbox = true,
             }
+        }
+        if caps.edit {
+            caps.edit_title = false;
         }
         Some(caps)
     }
@@ -713,6 +734,50 @@ mod tests {
             SourceCapabilities::decode_token(&SourceCapabilities::full().encode_token()),
             Some(SourceCapabilities::full())
         );
+
+        let legacy_full = "v1:create,edit,delete,change_state,change_parent,change_dependencies,claim,edit_raw_text,transfer_out,transfer_in,outbox";
+        assert_eq!(SourceCapabilities::full().encode_token(), legacy_full);
+        assert_eq!(
+            SourceCapabilities::decode_token(legacy_full),
+            Some(SourceCapabilities::full())
+        );
+        assert!(SourceCapabilities::full().supports(Capability::EditTitle));
+
+        let edit_only = SourceCapabilities {
+            edit: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(edit_only.encode_token(), "v1:edit");
+        assert_eq!(SourceCapabilities::decode_token("v1:edit"), Some(edit_only));
+        assert!(edit_only.supports(Capability::EditTitle));
+
+        let title_only = SourceCapabilities {
+            edit_title: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(title_only.encode_token(), "v1:edit_title");
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit_title"),
+            Some(title_only)
+        );
+        assert!(title_only.supports(Capability::EditTitle));
+        assert!(!title_only.supports(Capability::Edit));
+        assert!(title_only.any_write());
+        assert!(!title_only.is_read_only());
+        assert_eq!(
+            SourceCapabilities::full().intersect(&title_only),
+            title_only
+        );
+        assert_eq!(
+            title_only.intersect(&SourceCapabilities::full()),
+            title_only
+        );
+        assert_eq!(edit_only.intersect(&title_only), title_only);
+        assert_eq!(
+            SourceCapabilities::full().intersect(&SourceCapabilities::full()),
+            SourceCapabilities::full()
+        );
+        assert_eq!(SourceCapabilities::full().intersect(&edit_only), edit_only);
 
         let partial = SourceCapabilities {
             create: true,

@@ -111,6 +111,16 @@ impl TaskChanges {
         .collect()
     }
 
+    pub fn is_title_only(&self) -> bool {
+        self.title.is_some()
+            && self.state.is_none()
+            && self.due.is_none()
+            && self.priority.is_none()
+            && self.tags.is_none()
+            && self.body.is_none()
+            && self.fields.is_empty()
+    }
+
     fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.state.is_none()
@@ -1171,7 +1181,9 @@ impl App {
         if changes.state.is_some() {
             self.require_capability(Capability::ChangeState)?;
         }
-        if changes.has_non_state_edits() {
+        if changes.is_title_only() {
+            self.require_capability(Capability::EditTitle)?;
+        } else if changes.has_non_state_edits() {
             self.require_capability(Capability::Edit)?;
         }
         let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
@@ -1232,7 +1244,9 @@ impl App {
         } else {
             changes.has_non_state_edits()
         };
-        if needs_edit {
+        if !ownership && changes.is_title_only() {
+            self.require_capability(Capability::EditTitle)?;
+        } else if needs_edit {
             self.require_capability(Capability::Edit)?;
         }
 

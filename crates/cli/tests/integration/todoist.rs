@@ -117,6 +117,8 @@ fn dies_before_the_commit() {
             eprintln!("about to commit");
             std::process::abort();
         })),
+        allow_title_write: false,
+        before_write_send: None,
     })));
     run(Path::new(&home), &["source", "ls"], &adapters);
 }
@@ -356,4 +358,198 @@ fn todoist_is_built_in_with_its_official_address() {
         descriptor.default_url.as_deref(),
         Some("https://api.todoist.com")
     );
+    assert!(descriptor.capabilities.is_read_only());
+}
+
+#[test]
+fn cli_todoist_title_edit_preserves_rich_fields_gates_non_title_and_handles_restart_recovery() {
+    use cadet_sources::todoist::fake::with;
+    use cadet_sources::todoist::writes::{WriteState, pending_writes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+    let rich = with(
+        item("t-rich", "p-A", "Rich CLI task"),
+        json!({
+            "description": "Body untouched by CLI",
+            "priority": 4,
+            "labels": ["cli", "keep"],
+            "due": {
+                "date": "2026-03-28T07:00:00Z",
+                "timezone": "Europe/Berlin",
+                "string": "every day at 08:00",
+                "lang": "en",
+                "is_recurring": true,
+            },
+            "deadline": {"date": "2026-04-20"},
+            "duration": {"amount": 30, "unit": "minute"},
+            "parent_id": "t-01",
+            "section_id": "s-1",
+            "responsible_uid": "u-collab",
+            "comments": [{"id": "c-1", "content": "CLI comment"}],
+            "x_unknown_cli": {"keep": true},
+        }),
+    );
+    fake.set_full(
+        "c1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "sections": [{"id": "s-1", "name": "Focus", "project_id": "p-A", "is_deleted": false}],
+            "items": [item("t-01", "p-A", "Parent"), item("t-ord", "p-A", "Plain CLI task"), rich],
+        }),
+    );
+
+    save_token(home, "todo", &fake, None, ALPHA_TOKEN);
+    let writable = fake.adapters_writable_with(60_000, None);
+    ok(
+        home,
+        &["source", "add", "todo", "--type", "todoist"],
+        &writable,
+    );
+
+    let tasks = list(home, "todo/p-A", &writable);
+    let ord_key = named(&tasks, "Plain CLI task").unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rich_key = named(&tasks, "Rich CLI task").unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ord_target = format!("todo/p-A/{ord_key}");
+    let rich_target = format!("todo/p-A/{rich_key}");
+
+    fake.take_asked();
+    fake.take_write_commands();
+    let ro_refused = run(
+        home,
+        &["set", &ord_target, "title=Blocked on read-only"],
+        &fake.adapters(),
+    );
+    assert!(!ro_refused.ok);
+    assert!(fake.take_asked().is_empty());
+    assert!(fake.take_write_commands().is_empty());
+
+    let updated = ok(
+        home,
+        &["set", &ord_target, "title=Plain CLI renamed"],
+        &writable,
+    );
+    assert!(
+        updated.stdout.contains("Plain CLI renamed"),
+        "{}",
+        updated.stdout
+    );
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].command_type, "item_update");
+    let mut keys: Vec<&str> = cmds[0]
+        .args
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["content", "id"]);
+
+    let rich_before = fake.raw_item("u-alpha", "t-rich").unwrap();
+    ok(
+        home,
+        &["set", &rich_target, "title=Rich CLI renamed"],
+        &writable,
+    );
+    let rich_after = fake.raw_item("u-alpha", "t-rich").unwrap();
+    assert_eq!(rich_after["content"], "Rich CLI renamed");
+    for untouched in [
+        "description",
+        "priority",
+        "labels",
+        "due",
+        "deadline",
+        "duration",
+        "parent_id",
+        "section_id",
+        "responsible_uid",
+        "comments",
+        "x_unknown_cli",
+    ] {
+        assert_eq!(rich_after[untouched], rich_before[untouched], "{untouched}");
+    }
+    fake.take_write_commands();
+
+    for args in [
+        vec!["set", rich_target.as_str(), "priority=p2"],
+        vec!["done", rich_target.as_str()],
+        vec!["rm", rich_target.as_str()],
+        vec!["add", "Blocked", "--project", "todo/p-A"],
+    ] {
+        let refused = run(home, &args, &writable);
+        assert!(!refused.ok, "{args:?}");
+        assert!(
+            refused.stderr.contains("does not support"),
+            "{}",
+            refused.stderr
+        );
+    }
+    assert!(fake.take_write_commands().is_empty());
+
+    fake.advance_clock(1_000);
+    fake.set_item_content("u-alpha", "t-ord", "Changed remotely before CLI set");
+    let stale = run(
+        home,
+        &["set", &ord_target, "title=Stale CLI edit"],
+        &writable,
+    );
+    assert!(!stale.ok);
+    assert!(fake.take_write_commands().is_empty());
+
+    ok(home, &["source", "ls"], &fake.adapters_writable());
+    fake.lose_next_write_reply(false, false);
+    let uncertain = run(
+        home,
+        &["set", &ord_target, "title=Retried after CLI restart"],
+        &fake.adapters_writable(),
+    );
+    assert!(!uncertain.ok);
+    let lost_cmds = fake.take_write_commands();
+    assert_eq!(lost_cmds.len(), 1);
+    assert_eq!(pending_writes(home).unwrap().len(), 1);
+
+    ok(
+        home,
+        &["set", &ord_target, "title=Retried after CLI restart"],
+        &fake.adapters_writable(),
+    );
+    let retry_cmds = fake.take_write_commands();
+    assert_eq!(retry_cmds.len(), 1);
+    assert_eq!(retry_cmds[0].uuid, lost_cmds[0].uuid);
+    assert_eq!(retry_cmds[0].raw_body, lost_cmds[0].raw_body);
+    assert!(pending_writes(home).unwrap().is_empty());
+
+    fake.lose_next_write_reply(false, false);
+    let uncertain2 = run(
+        home,
+        &["set", &rich_target, "title=Lost before competing edit"],
+        &fake.adapters_writable(),
+    );
+    assert!(!uncertain2.ok);
+    fake.take_write_commands();
+    fake.advance_clock(2_000);
+    fake.set_item_content("u-alpha", "t-rich", "Competing edit after lost CLI write");
+
+    let blocked = run(
+        home,
+        &["set", &rich_target, "title=Lost before competing edit"],
+        &fake.adapters_writable(),
+    );
+    assert!(!blocked.ok);
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(home).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    if let Ok(ob) = cadet_app::outbox::Outbox::open(home) {
+        assert!(ob.waiting_changes().unwrap().is_empty());
+    }
 }

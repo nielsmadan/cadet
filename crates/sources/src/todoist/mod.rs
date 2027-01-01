@@ -5,18 +5,19 @@ pub mod check;
 pub mod fake;
 mod mirror;
 mod projection;
+pub mod writes;
 
 use crate::adapter::{
     AccountBinding, AdapterDescriptor, ConnectContext, DiscoveredProject, ListingCompleteness,
     OpenProjectOptions, SourceAdapter, SourceBackend, SourceBinding, SourceConnection,
     SourceDiscovery,
 };
-use crate::identity::map_provider_tasks;
+use crate::identity::{ProviderTaskId, derive_task_uid, map_provider_tasks};
 use crate::{SourceError, credentials};
-use api::{ApiError, Client, SyncAnswer};
+use api::{ApiError, Client, CommandError, CommandStatus, SyncAnswer};
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions, Revision,
-    Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, revision,
+    Backend, BackendError, Capability, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
+    Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, WriteOperation, revision,
 };
 use cadet_registry::{Registry, SourceConfig};
 use cadet_store_sqlite::{
@@ -24,9 +25,14 @@ use cadet_store_sqlite::{
     SavedListingCompleteness, SavedProjectStatus, SqliteIndex, StreamCommit, StreamCommitOutcome,
     StreamRecord,
 };
-use mirror::{Access, Mirror};
+use mirror::{Access, Mirror, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use writes::{
+    PendingWrite, RetryCheck, RetryDecision, StateUpdate, WriteJournal, WriteState,
+    evaluate_pending_retry, generate_uuid_v4, item_update_title_command_json,
+    retry_clock_rejection,
+};
 
 pub const TODOIST_SOURCE: &str = "todoist";
 pub const TODOIST_URL: &str = "https://api.todoist.com";
@@ -46,10 +52,25 @@ struct Engine {
     fresh_ms: i64,
     now: Clock,
     before_commit: Option<Hook>,
+    allow_title_write: bool,
+    before_write_send: Option<Hook>,
     // Which account each token belongs to, asked once per process and never stored.
     accounts: Mutex<BTreeMap<String, String>>,
     // One per account, so a slow one holds up no other.
     pulling: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+}
+
+impl Engine {
+    fn capabilities(&self) -> SourceCapabilities {
+        if self.allow_title_write {
+            SourceCapabilities {
+                edit_title: true,
+                ..SourceCapabilities::read_only()
+            }
+        } else {
+            SourceCapabilities::read_only()
+        }
+    }
 }
 
 pub struct TodoistAdapter {
@@ -63,6 +84,8 @@ impl Default for TodoistAdapter {
             FRESH_MS,
             Arc::new(|| jiff::Timestamp::now().as_millisecond()),
             None,
+            false,
+            None,
         )
     }
 }
@@ -73,6 +96,8 @@ pub struct TestOptions {
     pub fresh_ms: i64,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub allow_title_write: bool,
+    pub before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TodoistAdapter {
@@ -83,16 +108,27 @@ impl TodoistAdapter {
             options.fresh_ms,
             options.now,
             options.before_commit,
+            options.allow_title_write,
+            options.before_write_send,
         )
     }
 
-    fn new(endpoint: String, fresh_ms: i64, now: Clock, before_commit: Option<Hook>) -> Self {
+    fn new(
+        endpoint: String,
+        fresh_ms: i64,
+        now: Clock,
+        before_commit: Option<Hook>,
+        allow_title_write: bool,
+        before_write_send: Option<Hook>,
+    ) -> Self {
         Self {
             engine: Arc::new(Engine {
                 endpoint,
                 fresh_ms,
                 now,
                 before_commit,
+                allow_title_write,
+                before_write_send,
                 accounts: Mutex::default(),
                 pulling: Mutex::default(),
             }),
@@ -116,7 +152,7 @@ impl SourceAdapter for TodoistAdapter {
             requires_url: false,
             default_url: Some(self.engine.endpoint.clone()),
             requires_explicit_account: true,
-            capabilities: SourceCapabilities::read_only(),
+            capabilities: self.engine.capabilities(),
         }
     }
 
@@ -189,15 +225,90 @@ impl TodoistConnection {
         SqliteIndex::open(&self.registry.index_path()).map_err(index_error)
     }
 
-    // Runs one request, or none while Todoist still asks to be left alone.
-    fn ask<T>(&self, request: impl FnOnce(&Client) -> Result<T, ApiError>) -> Result<T, ApiError> {
+    fn ask_tracked_gated<T>(
+        &self,
+        pre_send: impl FnOnce() -> Result<(), BackendError>,
+        request: impl FnOnce(&Client) -> Result<T, ApiError>,
+    ) -> Result<T, (ApiError, bool)> {
         let known = locked(&self.engine.accounts)
             .get(self.client.token())
             .cloned();
         let account = known.or_else(|| self.saved_config()?.account.clone());
         let Some(key) = account.map(|account| self.binding_key(&account)) else {
-            return request(&self.client);
+            pre_send().map_err(|err| (ApiError::from(err), false))?;
+            return request(&self.client).map_err(|err| (err, true));
         };
+        let index = self.index().map_err(|err| (ApiError::from(err), false))?;
+        let now = self.now();
+        let left = index
+            .source_wait(&key)
+            .map_err(|err| (ApiError::from(index_error(err)), false))?
+            .map(|until| until - now)
+            .filter(|left| (1..=MAX_WAIT_MS).contains(left));
+        if let Some(left) = left {
+            return Err((
+                BackendError::RateLimited {
+                    reason: format!(
+                        "Todoist asked to wait another {} seconds",
+                        (left + 999) / 1000
+                    ),
+                    retry_after_ms: Some(left as u64),
+                }
+                .into(),
+                false,
+            ));
+        }
+        pre_send().map_err(|err| (ApiError::from(err), false))?;
+        let answer = request(&self.client);
+        if let Err(ApiError {
+            wait_ms: Some(wait_ms),
+            ..
+        }) = &answer
+        {
+            let wait_ms = i64::try_from(*wait_ms).map_or(MAX_WAIT_MS, |ms| ms.min(MAX_WAIT_MS));
+            let now = self.now();
+            index
+                .extend_source_wait(&key, now + wait_ms, now + MAX_WAIT_MS)
+                .map_err(|err| (ApiError::from(index_error(err)), true))?;
+        }
+        answer.map_err(|err| (err, true))
+    }
+
+    // Runs one request, or none while Todoist still asks to be left alone.
+    fn ask<T>(&self, request: impl FnOnce(&Client) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        self.ask_tracked_gated(|| Ok(()), request)
+            .map_err(|(err, _)| err)
+    }
+
+    fn account(&self) -> Result<String, BackendError> {
+        if let Some(account) = locked(&self.engine.accounts).get(self.client.token()) {
+            return Ok(account.clone());
+        }
+        let account = self.fetch_live_account()?;
+        locked(&self.engine.accounts).insert(self.client.token().to_string(), account.clone());
+        Ok(account)
+    }
+
+    fn fetch_live_account(&self) -> Result<String, BackendError> {
+        let account = self.ask(Client::user_id).map_err(|err| err.error)?;
+        AccountBinding::parse_explicit(&account)
+            .ok()
+            .and_then(|binding| binding.as_id().map(str::to_string))
+            .ok_or_else(|| BackendError::Refused("Todoist reported no usable account id".into()))
+    }
+
+    fn verify_live_account(&self, expected: &str) -> Result<(), BackendError> {
+        let live = self.fetch_live_account()?;
+        if live != expected {
+            return Err(BackendError::Refused(format!(
+                "Todoist answered for account `{live}` instead of `{expected}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_rate_limit(&self, account: &str) -> Result<(), BackendError> {
+        let key = self.binding_key(account);
         let index = self.index()?;
         let now = self.now();
         let left = index
@@ -212,35 +323,9 @@ impl TodoistConnection {
                     (left + 999) / 1000
                 ),
                 retry_after_ms: Some(left as u64),
-            }
-            .into());
+            });
         }
-        let answer = request(&self.client);
-        if let Err(ApiError {
-            wait_ms: Some(wait_ms),
-            ..
-        }) = &answer
-        {
-            let wait_ms = i64::try_from(*wait_ms).map_or(MAX_WAIT_MS, |ms| ms.min(MAX_WAIT_MS));
-            let now = self.now();
-            index
-                .extend_source_wait(&key, now + wait_ms, now + MAX_WAIT_MS)
-                .map_err(index_error)?;
-        }
-        answer
-    }
-
-    fn account(&self) -> Result<String, BackendError> {
-        if let Some(account) = locked(&self.engine.accounts).get(self.client.token()) {
-            return Ok(account.clone());
-        }
-        let account = self.ask(Client::user_id).map_err(|err| err.error)?;
-        let account = AccountBinding::parse_explicit(&account)
-            .ok()
-            .and_then(|binding| binding.as_id().map(str::to_string))
-            .ok_or_else(|| BackendError::Refused("Todoist reported no usable account id".into()))?;
-        locked(&self.engine.accounts).insert(self.client.token().to_string(), account.clone());
-        Ok(account)
+        Ok(())
     }
 
     fn check_owner(&self, account: &str, answer: &SyncAnswer) -> Result<(), BackendError> {
@@ -347,6 +432,20 @@ impl TodoistConnection {
 
     // With `only`, a copy that is recent enough is reused and just that project is made sure of.
     fn pull(&self, account: &str, only: Option<&str>) -> Result<Mirror, BackendError> {
+        self.pull_with_freshness(account, only, false)
+            .map(|(mirror, _)| mirror)
+    }
+
+    fn pull_fresh(&self, account: &str) -> Result<(Mirror, i64), BackendError> {
+        self.pull_with_freshness(account, None, true)
+    }
+
+    fn pull_with_freshness(
+        &self,
+        account: &str,
+        only: Option<&str>,
+        force_fresh: bool,
+    ) -> Result<(Mirror, i64), BackendError> {
         let key = self.binding_key(account);
         let pulling = Arc::clone(locked(&self.engine.pulling).entry(key.clone()).or_default());
         let _one_at_a_time = locked(&pulling);
@@ -380,7 +479,9 @@ impl TodoistConnection {
                 .and_then(|checkpoint| std::str::from_utf8(checkpoint).ok());
             let now = self.now();
             let recent = checkpoint.zip(saved_ms).filter(|(_, saved_ms)| {
-                only.is_some() && (0..self.engine.fresh_ms).contains(&(now - saved_ms))
+                !force_fresh
+                    && only.is_some()
+                    && (0..self.engine.fresh_ms).contains(&(now - saved_ms))
             });
             let (advance, synced_ms, only, moved_into) = match recent {
                 Some((checkpoint, saved_ms)) => {
@@ -399,11 +500,12 @@ impl TodoistConnection {
             let (projections, confirmed) =
                 self.projections(&index, account, &key, &advance.mirror, only, &moved_into)?;
             if recent.is_some() && projections.is_empty() {
-                return Ok(advance.mirror);
+                return Ok((advance.mirror, synced_ms));
             }
             let new = advance.mirror.to_records()?;
             let (upserts, deletes) = record_changes(old, &new);
-            let listed: Vec<_> = discovered(&advance.mirror)
+            let caps = self.engine.capabilities();
+            let listed: Vec<_> = discovered(&advance.mirror, caps)
                 .iter()
                 .map(listing_record)
                 .collect();
@@ -423,7 +525,7 @@ impl TodoistConnection {
                         url: &self.engine.endpoint,
                         account_id: Some(account),
                         server_version: None,
-                        capabilities: SourceCapabilities::read_only(),
+                        capabilities: caps,
                         completeness: SavedListingCompleteness::Complete,
                         checkpoint: None,
                         projects: &listed,
@@ -435,7 +537,7 @@ impl TodoistConnection {
                 })
                 .map_err(index_error)?;
             match outcome {
-                StreamCommitOutcome::Committed => return Ok(advance.mirror),
+                StreamCommitOutcome::Committed => return Ok((advance.mirror, synced_ms)),
                 StreamCommitOutcome::Unwanted => return Err(changed()),
                 StreamCommitOutcome::Superseded => {}
             }
@@ -565,7 +667,7 @@ fn record_changes(
     (upserts, deletes)
 }
 
-fn discovered(mirror: &Mirror) -> Vec<DiscoveredProject> {
+fn discovered(mirror: &Mirror, capabilities: SourceCapabilities) -> Vec<DiscoveredProject> {
     mirror
         .projects
         .iter()
@@ -575,7 +677,7 @@ fn discovered(mirror: &Mirror) -> Vec<DiscoveredProject> {
             display_name: Some(project.name.clone()),
             storage: None,
             access: project.access.into(),
-            capabilities: SourceCapabilities::read_only(),
+            capabilities,
         })
         .collect()
 }
@@ -601,7 +703,7 @@ impl SourceConnection for TodoistConnection {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::read_only()
+        self.engine.capabilities()
     }
 
     fn account_id(&self) -> Result<Option<String>, SourceError> {
@@ -622,13 +724,14 @@ impl SourceConnection for TodoistConnection {
             self.preview(&account)
         }
         .map_err(|err| self.source_error(&err))?;
+        let caps = self.engine.capabilities();
         Ok(SourceDiscovery {
-            projects: discovered(&mirror),
+            projects: discovered(&mirror, caps),
             account: Some(account),
             server_version: None,
             completeness: ListingCompleteness::Complete,
             checkpoint: None,
-            capabilities: SourceCapabilities::read_only(),
+            capabilities: caps,
             is_stored,
         })
     }
@@ -665,11 +768,10 @@ impl TodoistProject {
         }
     }
 
-    fn pull(&self) -> Result<Mirror, BackendError> {
-        let mirror = self.conn.pull(&self.account, Some(&self.project_id))?;
+    fn check_listed(&self, mirror: &Mirror) -> Result<(), BackendError> {
         match mirror.projects.get(&self.project_id) {
             Some(project) => match project.access {
-                Access::Listed => Ok(mirror),
+                Access::Listed => Ok(()),
                 Access::Unlisted => Err(BackendError::ProjectUnavailable(format!(
                     "Todoist does not list project `{}` now — it may be archived",
                     project.name
@@ -685,6 +787,45 @@ impl TodoistProject {
         }
     }
 
+    fn pull(&self) -> Result<Mirror, BackendError> {
+        let mirror = self.conn.pull(&self.account, Some(&self.project_id))?;
+        self.check_listed(&mirror)?;
+        Ok(mirror)
+    }
+
+    fn pull_fresh_verified(&self) -> Result<(Mirror, i64), BackendError> {
+        if !self.conn.is_configured(&self.account) {
+            return Err(BackendError::Unavailable(format!(
+                "source `{}` was changed or removed meanwhile — try again",
+                self.conn.source
+            )));
+        }
+        self.conn.verify_live_account(&self.account)?;
+        let (mirror, synced_ms) = self.conn.pull_fresh(&self.account)?;
+        self.check_listed(&mirror)?;
+        Ok((mirror, synced_ms))
+    }
+
+    fn live_task_in_mirror(
+        &self,
+        mirror: &Mirror,
+        uid: &TaskUid,
+    ) -> Result<Option<(String, mirror::Task, Task)>, BackendError> {
+        let Some((provider_id, mirror_task)) = mirror.tasks.iter().find(|(id, item)| {
+            item.project == self.project_id
+                && derive_task_uid(&self.key, &ProviderTaskId::account_wide(*id)) == *uid
+        }) else {
+            return Ok(None);
+        };
+        let (_, tasks) = self
+            .conn
+            .rows(&self.account, &self.key, mirror, &self.project_id)?;
+        let Some(projected) = tasks.into_iter().find(|item| item.uid == *uid) else {
+            return Ok(None);
+        };
+        Ok(Some((provider_id.clone(), mirror_task.clone(), projected)))
+    }
+
     fn rows(&self) -> Result<(ProjectConfig, Vec<Task>), BackendError> {
         let mirror = self.pull()?;
         let config =
@@ -696,9 +837,37 @@ impl TodoistProject {
     }
 }
 
+fn only_title_changed(before: &Task, after: &Task) -> bool {
+    before.uid == after.uid
+        && before.state == after.state
+        && before.due == after.due
+        && before.priority == after.priority
+        && before.tags == after.tags
+        && before.parent == after.parent
+        && before.depends_on == after.depends_on
+        && before.fields == after.fields
+        && before.body == after.body
+}
+
+fn format_command_error(err: &CommandError) -> String {
+    let code = match (err.http_code, err.error_code) {
+        (Some(http), Some(code)) => format!("HTTP {http}, code {code}"),
+        (Some(http), None) => format!("HTTP {http}"),
+        (None, Some(code)) => format!("code {code}"),
+        (None, None) => "error".into(),
+    };
+    let detail = err
+        .error
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .or(err.error_tag.as_deref())
+        .unwrap_or("Todoist rejected the command");
+    format!("Todoist rejected title edit ({code}): {detail}")
+}
+
 impl SourceBackend for TodoistProject {
     fn source_capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::read_only()
+        self.conn.engine.capabilities()
     }
 
     fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
@@ -728,7 +897,7 @@ impl SourceBackend for TodoistProject {
 
 impl Backend for TodoistProject {
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::read_only()
+        self.conn.engine.capabilities()
     }
 
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
@@ -758,11 +927,382 @@ impl Backend for TodoistProject {
 
     fn put(
         &self,
-        _task: Task,
-        _expected: Option<Revision>,
-        _options: PutOptions,
+        task: Task,
+        expected: Option<Revision>,
+        options: PutOptions,
     ) -> Result<Revision, BackendError> {
-        Err(Self::unsupported("writing tasks"))
+        if !self.capabilities().supports(Capability::EditTitle) {
+            return Err(Self::unsupported("writing tasks"));
+        }
+        if options.create_new
+            || options.transfer_from.is_some()
+            || !matches!(options.operation, WriteOperation::Edit)
+        {
+            return Err(Self::unsupported(Capability::Edit.label()));
+        }
+        if !options.set.is_empty() && !options.set.iter().all(|field| field == "title") {
+            return Err(Self::unsupported(Capability::Edit.label()));
+        }
+        let Some(expected_rev) = expected else {
+            return Err(Self::unsupported("unconditional Todoist writes"));
+        };
+        if !self.conn.is_configured(&self.account) {
+            return Err(BackendError::Unavailable(format!(
+                "source `{}` was changed or removed meanwhile — try again",
+                self.conn.source
+            )));
+        }
+
+        let mut journal = WriteJournal::open(&self.conn.registry.root)?;
+        let _task_lock = journal.try_lock_task(&self.key, &task.uid)?;
+        let existing = journal.get(&self.key, &task.uid)?;
+
+        let (mirror, live_synced_ms) = self.pull_fresh_verified()?;
+        let found = self.live_task_in_mirror(&mirror, &task.uid)?;
+
+        struct SendPlan {
+            uuid: String,
+            command_json: String,
+            earliest_send_ms: i64,
+            observed_ms: i64,
+            live_title: String,
+            live_revision: String,
+            was_retry: bool,
+        }
+
+        let plan = match existing {
+            Some(pending) => {
+                let check_now = self.conn.now();
+                let observed_check = (check_now > 0).then_some(check_now.max(live_synced_ms));
+                let Some((provider_id, mirror_task, live_task)) = found else {
+                    let reason = "Todoist task is no longer in this project after an uncertain write; reconcile before writing";
+                    journal.mark_state(
+                        &self.key,
+                        &task.uid,
+                        &pending.uuid,
+                        StateUpdate {
+                            state: WriteState::NeedsReconciliation,
+                            reason: Some(reason),
+                            observed_title: None,
+                            observed_revision: None,
+                            observed_time_ms: observed_check,
+                        },
+                    )?;
+                    return Err(BackendError::WriteUncertain(reason.into()));
+                };
+                if mirror_task.status != Status::Active {
+                    let reason = "Todoist task is no longer active after an uncertain write; reconcile before writing";
+                    let live_rev = revision(&live_task);
+                    journal.mark_state(
+                        &self.key,
+                        &task.uid,
+                        &pending.uuid,
+                        StateUpdate {
+                            state: WriteState::NeedsReconciliation,
+                            reason: Some(reason),
+                            observed_title: Some(&live_task.title),
+                            observed_revision: Some(live_rev.as_str()),
+                            observed_time_ms: observed_check,
+                        },
+                    )?;
+                    return Err(BackendError::WriteUncertain(reason.into()));
+                }
+                let live_rev = revision(&live_task);
+                match evaluate_pending_retry(
+                    &pending,
+                    &RetryCheck {
+                        binding_key: &self.key,
+                        account_id: &self.account,
+                        source: &self.conn.source,
+                        project_id: &self.project_id,
+                        provider_task_id: &provider_id,
+                        desired_title: &task.title,
+                        live_title: &live_task.title,
+                        live_revision: &live_rev,
+                        now_ms: check_now,
+                        live_synced_ms,
+                    },
+                ) {
+                    RetryDecision::Replay => {
+                        if live_rev != expected_rev {
+                            return Err(BackendError::RevisionMismatch);
+                        }
+                        if !only_title_changed(&live_task, &task) {
+                            return Err(Self::unsupported(Capability::Edit.label()));
+                        }
+                        self.conn.check_rate_limit(&self.account)?;
+                        let observed_ms = pending.last_synced_ms.max(check_now).max(live_synced_ms);
+                        journal.record_observed_time(
+                            &self.key,
+                            &task.uid,
+                            &pending.uuid,
+                            observed_ms,
+                        )?;
+                        SendPlan {
+                            uuid: pending.uuid,
+                            command_json: pending.command_json,
+                            earliest_send_ms: pending.earliest_send_ms,
+                            observed_ms,
+                            live_title: live_task.title,
+                            live_revision: live_rev.as_str().to_string(),
+                            was_retry: true,
+                        }
+                    }
+                    RetryDecision::NeedsReconciliation {
+                        reason,
+                        observed_title,
+                        observed_revision,
+                    } => {
+                        journal.mark_state(
+                            &self.key,
+                            &task.uid,
+                            &pending.uuid,
+                            StateUpdate {
+                                state: WriteState::NeedsReconciliation,
+                                reason: Some(&reason),
+                                observed_title: observed_title.as_deref(),
+                                observed_revision: observed_revision.as_deref(),
+                                observed_time_ms: observed_check,
+                            },
+                        )?;
+                        return Err(BackendError::WriteUncertain(reason));
+                    }
+                }
+            }
+            None => {
+                let Some((provider_id, mirror_task, live_task)) = found else {
+                    return Err(BackendError::NotFound);
+                };
+                let live_rev = revision(&live_task);
+                if live_rev != expected_rev {
+                    return Err(BackendError::RevisionMismatch);
+                }
+                if !only_title_changed(&live_task, &task) {
+                    return Err(Self::unsupported(Capability::Edit.label()));
+                }
+                if mirror_task.status != Status::Active {
+                    return Err(BackendError::Refused(
+                        "only active Todoist tasks can have their title edited".into(),
+                    ));
+                }
+                if task.title == live_task.title {
+                    return Ok(live_rev);
+                }
+                self.conn.check_rate_limit(&self.account)?;
+                let now = self.conn.now();
+                if now <= 0 || (live_synced_ms > 0 && now < live_synced_ms) {
+                    return Err(BackendError::WriteUnsent(
+                        "system clock is invalid or moved backward; refusing Todoist write".into(),
+                    ));
+                }
+                let observed_ms = live_synced_ms.max(now);
+                let uuid = generate_uuid_v4();
+                let command_json =
+                    item_update_title_command_json(&uuid, &provider_id, &task.title)?;
+                let pending = PendingWrite {
+                    binding_key: self.key.clone(),
+                    task_uid: task.uid.as_str().to_string(),
+                    account_id: self.account.clone(),
+                    source: self.conn.source.clone(),
+                    project_id: self.project_id.clone(),
+                    provider_task_id: provider_id,
+                    uuid: uuid.clone(),
+                    base_title: live_task.title.clone(),
+                    base_revision: live_rev.as_str().to_string(),
+                    target_title: task.title.clone(),
+                    command_json: command_json.clone(),
+                    earliest_send_ms: now,
+                    last_synced_ms: observed_ms,
+                    state: WriteState::InFlight,
+                    reason: None,
+                    observed_title: None,
+                    observed_revision: None,
+                };
+                journal.insert_in_flight(&pending)?;
+                SendPlan {
+                    uuid,
+                    command_json,
+                    earliest_send_ms: now,
+                    observed_ms,
+                    live_title: live_task.title,
+                    live_revision: live_rev.as_str().to_string(),
+                    was_retry: false,
+                }
+            }
+        };
+
+        if let Some(before_write_send) = &self.conn.engine.before_write_send {
+            before_write_send();
+        }
+
+        let send_result = self.conn.ask_tracked_gated(
+            || {
+                let send_now = self.conn.now();
+                if plan.was_retry {
+                    if let Some(reason) = retry_clock_rejection(
+                        plan.earliest_send_ms,
+                        plan.observed_ms,
+                        live_synced_ms,
+                        send_now,
+                    ) {
+                        journal.mark_state(
+                            &self.key,
+                            &task.uid,
+                            &plan.uuid,
+                            StateUpdate {
+                                state: WriteState::NeedsReconciliation,
+                                reason: Some(reason),
+                                observed_title: Some(&plan.live_title),
+                                observed_revision: Some(&plan.live_revision),
+                                observed_time_ms: (send_now > 0).then_some(send_now),
+                            },
+                        )?;
+                        return Err(BackendError::WriteUncertain(reason.into()));
+                    }
+                    journal.record_retry_send(&self.key, &task.uid, &plan.uuid, send_now)?;
+                } else {
+                    if send_now <= 0
+                        || send_now < plan.earliest_send_ms
+                        || send_now < plan.observed_ms
+                        || (live_synced_ms > 0 && send_now < live_synced_ms)
+                    {
+                        return Err(BackendError::WriteUnsent(
+                            "system clock is invalid or moved backward; refusing Todoist write"
+                                .into(),
+                        ));
+                    }
+                    if send_now > plan.observed_ms {
+                        journal.record_observed_time(&self.key, &task.uid, &plan.uuid, send_now)?;
+                    }
+                }
+                Ok(())
+            },
+            |client| client.send_commands(&plan.command_json),
+        );
+
+        let post_observed = || {
+            let now = self.conn.now();
+            (now > 0).then_some(now)
+        };
+
+        match send_result {
+            Ok(answer) => match answer.sync_status.get(&plan.uuid) {
+                Some(status) if status.is_ok() => {
+                    journal.resolve_and_scrub(&self.key, &task.uid, &plan.uuid)?;
+                    if let Ok((refreshed_mirror, _)) = self.pull_fresh_verified()
+                        && let Ok(Some((_, _, refreshed))) =
+                            self.live_task_in_mirror(&refreshed_mirror, &task.uid)
+                    {
+                        return Ok(revision(&refreshed));
+                    }
+                    Ok(revision(&task))
+                }
+                Some(CommandStatus::Err(err)) => {
+                    let message = format_command_error(err);
+                    let terminal = err.http_code.is_some_and(|code| {
+                        (400..500).contains(&code) && !matches!(code, 408 | 429)
+                    });
+                    if terminal {
+                        journal.resolve_and_scrub(&self.key, &task.uid, &plan.uuid)?;
+                        Err(BackendError::Refused(message))
+                    } else {
+                        journal.mark_state(
+                            &self.key,
+                            &task.uid,
+                            &plan.uuid,
+                            StateUpdate {
+                                state: WriteState::Uncertain,
+                                reason: Some(&message),
+                                observed_title: None,
+                                observed_revision: None,
+                                observed_time_ms: post_observed(),
+                            },
+                        )?;
+                        Err(BackendError::WriteUncertain(message))
+                    }
+                }
+                Some(CommandStatus::Ok(other)) => {
+                    let message =
+                        format!("Todoist returned unexpected sync_status `{other}` for title edit");
+                    journal.mark_state(
+                        &self.key,
+                        &task.uid,
+                        &plan.uuid,
+                        StateUpdate {
+                            state: WriteState::Uncertain,
+                            reason: Some(&message),
+                            observed_title: None,
+                            observed_revision: None,
+                            observed_time_ms: post_observed(),
+                        },
+                    )?;
+                    Err(BackendError::WriteUncertain(message))
+                }
+                None => {
+                    let message =
+                        "Todoist response omitted sync_status for the submitted title command";
+                    journal.mark_state(
+                        &self.key,
+                        &task.uid,
+                        &plan.uuid,
+                        StateUpdate {
+                            state: WriteState::Uncertain,
+                            reason: Some(message),
+                            observed_title: None,
+                            observed_revision: None,
+                            observed_time_ms: post_observed(),
+                        },
+                    )?;
+                    Err(BackendError::WriteUncertain(message.into()))
+                }
+            },
+            Err((api_err, sent)) => {
+                if !sent {
+                    if !plan.was_retry {
+                        journal.resolve_and_scrub(&self.key, &task.uid, &plan.uuid)?;
+                    }
+                    return Err(api_err.error);
+                }
+                let refused_before_exec =
+                    matches!(api_err.error, BackendError::TokenRejected) || api_err.is_refusal;
+                if refused_before_exec {
+                    if plan.was_retry {
+                        let reason = api_err.error.to_string();
+                        journal.mark_state(
+                            &self.key,
+                            &task.uid,
+                            &plan.uuid,
+                            StateUpdate {
+                                state: WriteState::NeedsReconciliation,
+                                reason: Some(&reason),
+                                observed_title: None,
+                                observed_revision: None,
+                                observed_time_ms: post_observed(),
+                            },
+                        )?;
+                    } else {
+                        journal.resolve_and_scrub(&self.key, &task.uid, &plan.uuid)?;
+                    }
+                    Err(api_err.error)
+                } else {
+                    let message =
+                        format!("Todoist title edit outcome is uncertain: {}", api_err.error);
+                    journal.mark_state(
+                        &self.key,
+                        &task.uid,
+                        &plan.uuid,
+                        StateUpdate {
+                            state: WriteState::Uncertain,
+                            reason: Some(&message),
+                            observed_title: None,
+                            observed_revision: None,
+                            observed_time_ms: post_observed(),
+                        },
+                    )?;
+                    Err(BackendError::WriteUncertain(message))
+                }
+            }
+        }
     }
 
     fn delete(&self, _uid: TaskUid, _expected: Option<Revision>) -> Result<(), BackendError> {
@@ -797,7 +1337,10 @@ impl Backend for TodoistProject {
     }
 
     fn persist_high_water(&self, _min_value: u32) -> Result<(), BackendError> {
-        Err(Self::unsupported("persisting key high-water mark"))
+        if !self.capabilities().any_write() {
+            return Err(Self::unsupported("persisting key high-water mark"));
+        }
+        Ok(())
     }
 
     fn reserve_next_key_number(&self, _floor: u32) -> Result<Option<u32>, BackendError> {

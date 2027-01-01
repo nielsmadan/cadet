@@ -972,3 +972,1169 @@ fn live_check_with_an_injected_account() {
         .collect();
     assert_eq!(writes, Vec::<String>::new());
 }
+
+fn rich_todoist_snapshot() -> serde_json::Value {
+    let rich = with(
+        item("t-rich", "p-A", "Rich scheduled task"),
+        json!({
+            "description": "Keep this body verbatim",
+            "priority": 4,
+            "labels": ["urgent", "home"],
+            "due": {
+                "date": "2026-03-28T07:00:00Z",
+                "timezone": "Europe/Berlin",
+                "string": "every day at 08:00",
+                "lang": "en",
+                "is_recurring": true,
+            },
+            "deadline": {"date": "2026-04-15"},
+            "duration": {"amount": 45, "unit": "minute"},
+            "parent_id": "t-01",
+            "section_id": "s-1",
+            "responsible_uid": "u-collab",
+            "comments": [{"id": "c-1", "content": "Preserve comment"}],
+            "x_unknown_provider_meta": {"nested": [1, 2, 3], "opaque": "keep"},
+        }),
+    );
+    json!({
+        "projects": [project("p-A", "Home")],
+        "sections": [{"id": "s-1", "name": "Today", "project_id": "p-A", "is_deleted": false}],
+        "items": [
+            item("t-01", "p-A", "Parent task"),
+            item("t-ord", "p-A", "Ordinary task"),
+            rich,
+        ],
+    })
+}
+
+fn open_todoist_backend(
+    reg: &Registry,
+    project_id: &str,
+    adapters: &AdapterRegistry,
+) -> Box<dyn cadet_sources::SourceBackend> {
+    let project = reg.source_project("todo", project_id).unwrap();
+    open_remote_with_adapters(reg, &project, adapters)
+        .unwrap()
+        .backend
+}
+
+fn assert_no_outbox_changes(home: &Path) {
+    if let Ok(ob) = cadet_app::outbox::Outbox::open(home) {
+        assert!(ob.waiting_changes().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn title_edit_sends_only_id_and_content_and_preserves_rich_task_fields_comment_and_unknown_json() {
+    use cadet_core::{FieldValue, revision};
+    use cadet_sources::todoist::writes::pending_writes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.set_full("c1", rich_todoist_snapshot());
+    save(dir.path(), &fake, "todo", "u-alpha");
+
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    let adapters = fake.adapters_writable();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters, &|_| {}).unwrap();
+    fake.take_asked();
+    fake.take_write_commands();
+
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let cached = index.list_cached_tasks("todo/p-A").unwrap();
+    let ordinary = cached
+        .iter()
+        .find(|t| t.title == "Ordinary task")
+        .unwrap()
+        .clone();
+    let rev_ord = revision(&ordinary);
+
+    let mut edited_ord = ordinary.clone();
+    edited_ord.title = "Ordinary task renamed".into();
+    backend
+        .put(edited_ord, Some(rev_ord), PutOptions::default())
+        .unwrap();
+
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].command_type, "item_update");
+    let args = cmds[0].args.as_object().unwrap();
+    let mut keys: Vec<&str> = args.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["content", "id"]);
+    assert_eq!(args["id"], "t-ord");
+    assert_eq!(args["content"], "Ordinary task renamed");
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+    assert_no_outbox_changes(dir.path());
+
+    let rich_before = fake.raw_item("u-alpha", "t-rich").unwrap();
+    let rich_task = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Rich scheduled task")
+        .unwrap();
+    let rev_rich = revision(&rich_task);
+    let mut edited_rich = rich_task.clone();
+    edited_rich.title = "Rich scheduled task renamed".into();
+    backend
+        .put(edited_rich, Some(rev_rich), PutOptions::default())
+        .unwrap();
+
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    let args = cmds[0].args.as_object().unwrap();
+    let mut keys: Vec<&str> = args.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["content", "id"]);
+    assert_eq!(args["id"], "t-rich");
+    assert_eq!(args["content"], "Rich scheduled task renamed");
+
+    let rich_after = fake.raw_item("u-alpha", "t-rich").unwrap();
+    assert_eq!(rich_after["content"], "Rich scheduled task renamed");
+    for untouched in [
+        "description",
+        "priority",
+        "labels",
+        "due",
+        "deadline",
+        "duration",
+        "parent_id",
+        "section_id",
+        "responsible_uid",
+        "comments",
+        "x_unknown_provider_meta",
+    ] {
+        assert_eq!(rich_after[untouched], rich_before[untouched], "{untouched}");
+    }
+
+    let reread = backend.get(rich_task.uid.clone()).unwrap().unwrap();
+    assert_eq!(reread.title, "Rich scheduled task renamed");
+    assert_eq!(reread.body, "Keep this body verbatim");
+    assert_eq!(reread.priority.as_str(), "p1");
+    assert_eq!(reread.tags, vec!["urgent", "home"]);
+    assert_eq!(reread.parent, rich_task.parent);
+    assert_eq!(
+        reread.fields.get("deadline"),
+        Some(&FieldValue::Date("2026-04-15".into()))
+    );
+    assert_eq!(
+        reread.fields.get("duration"),
+        Some(&FieldValue::Str("45 minute".into()))
+    );
+    assert_eq!(
+        reread.fields.get("section"),
+        Some(&FieldValue::Str("Today".into()))
+    );
+    assert_eq!(
+        reread.fields.get("assignee"),
+        Some(&FieldValue::Str("u-collab".into()))
+    );
+    assert_eq!(
+        reread.fields.get("repeats"),
+        Some(&FieldValue::Str("every day at 08:00".into()))
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+    assert_no_outbox_changes(dir.path());
+}
+
+#[test]
+fn preflight_rejects_stale_title_with_zero_writes_and_post_preflight_race_is_lww() {
+    use cadet_core::revision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    let adapters = fake.adapters_writable_with(60_000, None);
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters, &|_| {}).unwrap();
+
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let stale_rev = revision(&rent);
+
+    fake.advance_clock(1_000);
+    fake.set_item_content("u-alpha", "t-04", "Remote client changed title");
+    fake.take_write_commands();
+
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    let mut stale_edit = rent.clone();
+    stale_edit.title = "My stale edit".into();
+    let err = backend
+        .put(stale_edit, Some(stale_rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+
+    let fresh_rent = backend.get(rent.uid.clone()).unwrap().unwrap();
+    assert_eq!(fresh_rent.title, "Remote client changed title");
+    let fresh_rev = revision(&fresh_rent);
+
+    let fake_ptr = Arc::new(Mutex::new(false));
+    let injected = Arc::clone(&fake_ptr);
+    let race_fake = FakeTodoist::start(TOKEN, "u-alpha");
+    race_fake.first_snapshot();
+    let dir2 = tempfile::tempdir().unwrap();
+    save(dir2.path(), &race_fake, "todo", "u-alpha");
+    let reg2 = Registry::load_from(dir2.path().to_path_buf()).unwrap();
+    let initial_adapters = race_fake.adapters_writable();
+    refresh_source_with_adapters(&reg2, "todo", NOW_MS, &initial_adapters, &|_| {}).unwrap();
+    let idx2 = SqliteIndex::open(&reg2.index_path()).unwrap();
+    let task2 = idx2
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev2 = revision(&task2);
+
+    let race_fake_arc = Arc::new(race_fake);
+    let hook_fake = Arc::clone(&race_fake_arc);
+    let race_adapters = race_fake_arc.adapters_writable_with(
+        0,
+        Some(Arc::new(move || {
+            let mut done = injected.lock().unwrap();
+            if !*done {
+                *done = true;
+                hook_fake.advance_clock(1_000);
+                hook_fake.set_item_content("u-alpha", "t-04", "Interleaved client title");
+                hook_fake.advance_clock(1_000);
+            }
+        })),
+    );
+    let race_backend = open_todoist_backend(&reg2, "p-A", &race_adapters);
+    let mut mine = task2.clone();
+    mine.title = "Last write wins title".into();
+    race_backend
+        .put(mine, Some(rev2), PutOptions::default())
+        .unwrap();
+    assert_eq!(
+        race_fake_arc.raw_item("u-alpha", "t-04").unwrap()["content"],
+        "Last write wins title"
+    );
+    assert!(!fresh_rev.as_str().is_empty());
+}
+
+#[test]
+fn missing_write_capability_and_non_title_edits_refuse_with_zero_requests() {
+    use cadet_core::revision;
+
+    let home = Home::started();
+    let reg = home.reg();
+    let task = home
+        .tasks("p-A")
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&task);
+
+    home.fake.take_asked();
+    let project = reg.source_project("todo", "p-A").unwrap();
+    let err = require_project_capability_with_adapters(
+        &reg,
+        &project,
+        Capability::EditTitle,
+        &home.fake.adapters(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SourceError::Unsupported(_)), "{err:?}");
+    assert!(home.fake.take_asked().is_empty());
+
+    let ro_backend = open_todoist_backend(&reg, "p-A", &home.fake.adapters());
+    home.fake.take_asked();
+    let mut title_edit = task.clone();
+    title_edit.title = "Blocked on read-only".into();
+    let err = ro_backend
+        .put(title_edit, Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Unsupported { .. }), "{err:?}");
+    assert!(matches!(
+        ro_backend.persist_high_water(1),
+        Err(BackendError::Unsupported { .. })
+    ));
+    assert!(home.fake.take_asked().is_empty());
+    assert!(home.fake.take_write_commands().is_empty());
+
+    let rw_adapters = home.fake.adapters_writable();
+    home.refresh_with(&rw_adapters).unwrap();
+    let rw_backend = open_todoist_backend(&reg, "p-A", &rw_adapters);
+    assert!(rw_backend.capabilities().supports(Capability::EditTitle));
+    assert!(!rw_backend.capabilities().supports(Capability::Edit));
+    assert!(!rw_backend.capabilities().supports(Capability::Outbox));
+    home.fake.take_asked();
+    rw_backend.persist_high_water(1).unwrap();
+    assert!(home.fake.take_asked().is_empty());
+
+    home.fake.take_write_commands();
+    let mut body_edit = task.clone();
+    body_edit.body = "Disallowed body edit".into();
+    let err = rw_backend
+        .put(body_edit, Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Unsupported { .. }), "{err:?}");
+    assert!(home.fake.take_write_commands().is_empty());
+
+    let mut prio_edit = task.clone();
+    prio_edit.priority = cadet_core::Priority::new("p1");
+    let err = rw_backend
+        .put(prio_edit, Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Unsupported { .. }), "{err:?}");
+    assert!(home.fake.take_write_commands().is_empty());
+
+    let err = rw_backend.delete(task.uid.clone(), Some(rev)).unwrap_err();
+    assert!(matches!(err, BackendError::Unsupported { .. }), "{err:?}");
+    assert!(home.fake.take_write_commands().is_empty());
+    assert_no_outbox_changes(home.dir.path());
+}
+
+#[test]
+fn lost_reply_restart_retries_identical_bytes_and_uuid_inside_window_without_double_apply() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{WriteState, pending_writes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&rent);
+
+    fake.lose_next_write_reply(false, false);
+    let backend1 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut edited = rent.clone();
+    edited.title = "Pay rent retried".into();
+    let err = backend1
+        .put(edited.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+
+    let first_cmds = fake.take_write_commands();
+    assert_eq!(first_cmds.len(), 1);
+    let journal_rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(journal_rows.len(), 1);
+    assert_eq!(journal_rows[0].state, WriteState::Uncertain);
+    assert_eq!(journal_rows[0].uuid, first_cmds[0].uuid);
+
+    fake.advance_clock(60_000);
+    let backend2 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    backend2
+        .put(edited.clone(), Some(rev), PutOptions::default())
+        .unwrap();
+
+    let retry_cmds = fake.take_write_commands();
+    assert_eq!(retry_cmds.len(), 1);
+    assert_eq!(retry_cmds[0].uuid, first_cmds[0].uuid);
+    assert_eq!(retry_cmds[0].raw_body, first_cmds[0].raw_body);
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-04").unwrap()["content"],
+        "Pay rent retried"
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+
+    let book = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Read book")
+        .unwrap();
+    let book_rev = revision(&book);
+    fake.lose_next_write_reply(true, true);
+    let mut book_edit = book.clone();
+    book_edit.title = "Read book deduped".into();
+    let err = backend2
+        .put(
+            book_edit.clone(),
+            Some(book_rev.clone()),
+            PutOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    let dedup_first = fake.take_write_commands();
+    assert_eq!(fake.apply_count("u-alpha", "t-06"), 1);
+
+    let backend3 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    backend3
+        .put(book_edit, Some(book_rev), PutOptions::default())
+        .unwrap();
+    let dedup_retry = fake.take_write_commands();
+    assert_eq!(dedup_retry.len(), 1);
+    assert_eq!(dedup_retry[0].uuid, dedup_first[0].uuid);
+    assert_eq!(dedup_retry[0].raw_body, dedup_first[0].raw_body);
+    assert_eq!(fake.apply_count("u-alpha", "t-06"), 1);
+    assert_eq!(
+        backend3.get(book.uid).unwrap().unwrap().title,
+        "Read book deduped"
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn lost_success_when_remote_matches_desired_and_lost_request_with_competing_edit_never_replay() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{WriteState, pending_writes, reconcile_pending_write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&rent);
+
+    fake.lose_next_write_reply(true, false);
+    let backend = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut edited = rent.clone();
+    edited.title = "Pay rent already applied".into();
+    let err = backend
+        .put(edited.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    fake.take_write_commands();
+
+    let restarted = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let err = restarted
+        .put(edited, Some(rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    assert_eq!(
+        rows[0].observed_title.as_deref(),
+        Some("Pay rent already applied")
+    );
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &rent.uid, &rows[0].uuid)
+            .unwrap()
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+
+    let book = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Read book")
+        .unwrap();
+    let book_rev = revision(&book);
+    fake.lose_next_write_reply(false, false);
+    let mut book_edit = book.clone();
+    book_edit.title = "Read book mine".into();
+    let err = restarted
+        .put(
+            book_edit.clone(),
+            Some(book_rev.clone()),
+            PutOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    let first_uuid = fake.take_write_commands()[0].uuid.clone();
+
+    fake.advance_clock(5_000);
+    fake.set_item_content("u-alpha", "t-06", "Competing remote title");
+
+    let err = restarted
+        .put(book_edit, Some(book_rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    assert_eq!(
+        rows[0].observed_title.as_deref(),
+        Some("Competing remote title")
+    );
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &book.uid, &rows[0].uuid)
+            .unwrap()
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+
+    let latest_book = restarted.get(book.uid.clone()).unwrap().unwrap();
+    assert_eq!(latest_book.title, "Competing remote title");
+    let latest_rev = revision(&latest_book);
+    let mut fresh_decision = latest_book.clone();
+    fresh_decision.title = "Fresh user decision".into();
+    restarted
+        .put(fresh_decision, Some(latest_rev), PutOptions::default())
+        .unwrap();
+    let fresh_cmds = fake.take_write_commands();
+    assert_eq!(fresh_cmds.len(), 1);
+    assert_ne!(fresh_cmds[0].uuid, first_uuid);
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+
+    let errand = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Old errand")
+        .unwrap();
+    let errand_rev = revision(&errand);
+    fake.lose_next_write_reply(false, false);
+    let mut errand_edit = errand.clone();
+    errand_edit.title = "Errand renamed".into();
+    assert!(matches!(
+        restarted.put(
+            errand_edit.clone(),
+            Some(errand_rev.clone()),
+            PutOptions::default()
+        ),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    fake.take_write_commands();
+    assert!(matches!(
+        restarted.put(
+            errand_edit.clone(),
+            Some(cadet_core::Revision::from_raw("stale-rev")),
+            PutOptions::default()
+        ),
+        Err(BackendError::RevisionMismatch)
+    ));
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(dir.path()).unwrap()[0].state,
+        WriteState::Uncertain
+    );
+
+    fake.advance_clock(3_000);
+    fake.set_item_description("u-alpha", "t-05", "Remote body changed");
+    let err = restarted
+        .put(errand_edit, Some(errand_rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &errand.uid, &rows[0].uuid)
+            .unwrap()
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn changed_intent_expired_window_backward_clock_and_per_command_error() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{
+        DEDUP_WINDOW_MS, WriteState, pending_writes, reconcile_pending_write,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&rent);
+    let backend = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+
+    fake.lose_next_write_reply(false, false);
+    let mut intent_a = rent.clone();
+    intent_a.title = "Intent A".into();
+    assert!(matches!(
+        backend.put(intent_a.clone(), Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    fake.take_write_commands();
+
+    let mut intent_b = rent.clone();
+    intent_b.title = "Intent B".into();
+    assert!(matches!(
+        backend.put(intent_b, Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &rent.uid, &rows[0].uuid)
+            .unwrap()
+    );
+
+    fake.lose_next_write_reply(false, false);
+    assert!(matches!(
+        backend.put(intent_a.clone(), Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    fake.take_write_commands();
+    fake.advance_clock(DEDUP_WINDOW_MS);
+    assert!(matches!(
+        backend.put(intent_a.clone(), Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &rent.uid, &rows[0].uuid)
+            .unwrap()
+    );
+
+    fake.lose_next_write_reply(false, false);
+    assert!(matches!(
+        backend.put(intent_a.clone(), Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    fake.take_write_commands();
+    let rows = pending_writes(dir.path()).unwrap();
+    fake.set_clock(rows[0].earliest_send_ms - 10_000);
+    assert!(matches!(
+        backend.put(intent_a.clone(), Some(rev.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    assert!(fake.take_write_commands().is_empty());
+    let rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(rows[0].state, WriteState::NeedsReconciliation);
+    fake.set_clock(rows[0].earliest_send_ms + 10_000);
+    assert!(
+        reconcile_pending_write(dir.path(), &rows[0].binding_key, &rent.uid, &rows[0].uuid)
+            .unwrap()
+    );
+
+    fake.fail_next_write_status(json!({
+        "error_tag": "ITEM_NOT_FOUND",
+        "error_code": 22,
+        "error": "Item not found",
+        "http_code": 400
+    }));
+    let err = backend
+        .put(intent_a.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-04").unwrap()["content"],
+        "Pay rent"
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+
+    fake.omit_next_sync_status();
+    let err = backend
+        .put(intent_a, Some(rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert_eq!(pending_writes(dir.path()).unwrap().len(), 1);
+}
+
+#[test]
+fn account_rebind_with_reused_task_ids_and_changed_title_after_ack_stay_isolated() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::pending_writes;
+
+    const BETA_TOKEN: &str = "synthetic-beta-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.also_answer_for(BETA_TOKEN, "u-beta");
+    fake.set_user_full(
+        "u-alpha",
+        "a1",
+        json!({
+            "projects": [project("p-A", "Shared")],
+            "items": [item("t-01", "p-A", "Shared title")],
+        }),
+    );
+    fake.set_user_full(
+        "u-beta",
+        "b1",
+        json!({
+            "projects": [project("p-A", "Shared")],
+            "items": [item("t-01", "p-A", "Shared title")],
+        }),
+    );
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg_a = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg_a, "todo", NOW_MS, &fake.adapters_writable(), &|_| {})
+        .unwrap();
+    let task_a = SqliteIndex::open(&reg_a.index_path())
+        .unwrap()
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .remove(0);
+    let rev_a = revision(&task_a);
+
+    fake.lose_next_write_reply(false, false);
+    let backend_a = open_todoist_backend(&reg_a, "p-A", &fake.adapters_writable());
+    let mut edit_a = task_a.clone();
+    edit_a.title = "Alpha uncertain edit".into();
+    assert!(matches!(
+        backend_a.put(edit_a.clone(), Some(rev_a.clone()), PutOptions::default()),
+        Err(BackendError::WriteUncertain(_))
+    ));
+    fake.take_write_commands();
+
+    fake.answer_as("u-beta");
+    let err = backend_a
+        .put(edit_a, Some(rev_a), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        fake.raw_item("u-beta", "t-01").unwrap()["content"],
+        "Shared title"
+    );
+
+    fake.answer_as("u-alpha");
+    save_with_token(dir.path(), &fake, "todo", "u-beta", BETA_TOKEN);
+    let reg_b = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg_b, "todo", NOW_MS, &fake.adapters_writable(), &|_| {})
+        .unwrap();
+    let task_b = SqliteIndex::open(&reg_b.index_path())
+        .unwrap()
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .remove(0);
+    assert_ne!(task_b.uid, task_a.uid);
+    let rev_b = revision(&task_b);
+    let backend_b = open_todoist_backend(&reg_b, "p-A", &fake.adapters_writable());
+    let mut edit_b = task_b.clone();
+    edit_b.title = "Beta acknowledged edit".into();
+    backend_b
+        .put(edit_b, Some(rev_b), PutOptions::default())
+        .unwrap();
+    let cmds_b1 = fake.take_write_commands();
+    assert_eq!(cmds_b1.len(), 1);
+    assert_eq!(cmds_b1[0].user, "u-beta");
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-01").unwrap()["content"],
+        "Shared title"
+    );
+    assert_eq!(
+        fake.raw_item("u-beta", "t-01").unwrap()["content"],
+        "Beta acknowledged edit"
+    );
+
+    fake.advance_clock(5_000);
+    fake.set_item_content("u-beta", "t-01", "Beta changed after ack");
+    let latest_b = backend_b.get(task_b.uid.clone()).unwrap().unwrap();
+    let rev_b2 = revision(&latest_b);
+    let mut edit_b2 = latest_b.clone();
+    edit_b2.title = "Beta second edit".into();
+    backend_b
+        .put(edit_b2, Some(rev_b2), PutOptions::default())
+        .unwrap();
+    let cmds_b2 = fake.take_write_commands();
+    assert_eq!(cmds_b2.len(), 1);
+    assert_ne!(cmds_b2[0].uuid, cmds_b1[0].uuid);
+    let remaining = pending_writes(dir.path()).unwrap();
+    assert!(remaining.iter().all(|row| row.account_id == "u-alpha"));
+}
+
+const COMPETING_HOME: &str = "CADET_TEST_COMPETING_HOME";
+const COMPETING_URL: &str = "CADET_TEST_COMPETING_URL";
+
+#[test]
+#[ignore = "run by two_competing_processes_claiming_same_intent_never_send_duplicate_writes"]
+fn competing_process_helper() {
+    use cadet_core::revision;
+
+    let (Ok(home), Ok(url)) = (std::env::var(COMPETING_HOME), std::env::var(COMPETING_URL)) else {
+        return;
+    };
+    let mut adapters = AdapterRegistry::default();
+    adapters.register(Arc::new(cadet_sources::todoist::TodoistAdapter::for_test(
+        cadet_sources::todoist::TestOptions {
+            url,
+            fresh_ms: 0,
+            now: Arc::new(|| NOW_MS),
+            before_commit: None,
+            allow_title_write: true,
+            before_write_send: None,
+        },
+    )));
+    let reg = Registry::load_from(Path::new(&home).to_path_buf()).unwrap();
+    let task = SqliteIndex::open(&reg.index_path())
+        .unwrap()
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&task);
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    let edited = Task {
+        title: "Competing title".into(),
+        ..task
+    };
+    let res = backend.put(edited, Some(rev), PutOptions::default());
+    assert!(
+        matches!(res, Err(BackendError::ProjectBusy)),
+        "expected ProjectBusy in competing process, got {res:?}"
+    );
+}
+
+#[test]
+fn two_competing_processes_claiming_same_intent_never_send_duplicate_writes() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::pending_writes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTodoist::start(TOKEN, "u-alpha"));
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+    let task = SqliteIndex::open(&reg.index_path())
+        .unwrap()
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&task);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let adapters1 = fake.adapters_writable_with(
+        0,
+        Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+        })),
+    );
+
+    let home_path = dir.path().to_path_buf();
+    let task1 = Task {
+        title: "Competing title".into(),
+        ..task
+    };
+    let t1 = std::thread::spawn(move || {
+        let reg1 = Registry::load_from(home_path).unwrap();
+        let backend1 = open_todoist_backend(&reg1, "p-A", &adapters1);
+        backend1.put(task1, Some(rev), PutOptions::default())
+    });
+
+    entered_rx.recv().unwrap();
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "todoist::competing_process_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(COMPETING_HOME, dir.path())
+        .env(COMPETING_URL, fake.url())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "{child:?}"
+    );
+
+    release_tx.send(()).unwrap();
+    t1.join().unwrap().unwrap();
+
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn send_boundary_expiry_blocks_replay_without_double_apply() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{
+        DEDUP_WINDOW_MS, WriteState, pending_writes, reconcile_pending_write,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTodoist::start(TOKEN, "u-alpha"));
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&rent);
+
+    fake.lose_next_write_reply(true, true);
+    let backend1 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut edited = rent.clone();
+    edited.title = "Pay rent once".into();
+    let err = backend1
+        .put(edited.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    let first_cmds = fake.take_write_commands();
+    assert_eq!(first_cmds.len(), 1);
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let before_rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(before_rows.len(), 1);
+    let earliest = before_rows[0].earliest_send_ms;
+
+    fake.advance_clock(60_000);
+    let fake_for_hook = Arc::clone(&fake);
+    let adapters2 = fake.adapters_writable_with(
+        0,
+        Some(Arc::new(move || {
+            fake_for_hook.advance_clock(DEDUP_WINDOW_MS);
+        })),
+    );
+    let backend2 = open_todoist_backend(&reg, "p-A", &adapters2);
+    let err = backend2
+        .put(edited, Some(rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let after_rows = pending_writes(dir.path()).unwrap();
+    assert_eq!(after_rows.len(), 1);
+    assert_eq!(after_rows[0].state, WriteState::NeedsReconciliation);
+    assert_eq!(after_rows[0].earliest_send_ms, earliest);
+    assert_eq!(after_rows[0].uuid, first_cmds[0].uuid);
+
+    assert!(
+        reconcile_pending_write(
+            dir.path(),
+            &after_rows[0].binding_key,
+            &rent.uid,
+            &after_rows[0].uuid,
+        )
+        .unwrap()
+    );
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn repeated_uncertainty_across_restart_catches_clock_rollback_above_earliest_send() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{WriteState, pending_writes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let rent = index
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap();
+    let rev = revision(&rent);
+
+    fake.lose_next_write_reply(true, true);
+    let backend1 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut edited = rent.clone();
+    edited.title = "Pay rent repeated".into();
+    let err = backend1
+        .put(edited.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    let first_cmds = fake.take_write_commands();
+    assert_eq!(first_cmds.len(), 1);
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let after_first = pending_writes(dir.path()).unwrap();
+    assert_eq!(after_first.len(), 1);
+    let earliest = after_first[0].earliest_send_ms;
+
+    let attempt2_time = earliest + 120_000;
+    fake.set_clock(attempt2_time);
+    fake.lose_next_write_reply(true, true);
+    let backend2 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let err = backend2
+        .put(edited.clone(), Some(rev.clone()), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    let second_cmds = fake.take_write_commands();
+    assert_eq!(second_cmds.len(), 1);
+    assert_eq!(second_cmds[0].uuid, first_cmds[0].uuid);
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let after_second = pending_writes(dir.path()).unwrap();
+    assert_eq!(after_second.len(), 1);
+    assert_eq!(after_second[0].earliest_send_ms, earliest);
+    assert!(
+        after_second[0].last_synced_ms >= attempt2_time,
+        "expected durable last_synced_ms >= {attempt2_time}, got {}",
+        after_second[0].last_synced_ms
+    );
+
+    fake.set_clock(earliest + 60_000);
+    let backend3 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let err = backend3
+        .put(edited, Some(rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let after_third = pending_writes(dir.path()).unwrap();
+    assert_eq!(after_third.len(), 1);
+    assert_eq!(after_third[0].state, WriteState::NeedsReconciliation);
+    assert_eq!(after_third[0].earliest_send_ms, earliest);
+    assert!(after_third[0].last_synced_ms >= attempt2_time);
+}
+
+#[test]
+fn send_boundary_margin_and_backward_clock_refuse_replay_without_requests() {
+    use cadet_core::revision;
+    use cadet_sources::todoist::writes::{MAX_SAFE_RETRY_AGE_MS, WriteState, pending_writes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTodoist::start(TOKEN, "u-alpha"));
+    fake.first_snapshot();
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &fake.adapters_writable(), &|_| {}).unwrap();
+
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    let tasks = index.list_cached_tasks("todo/p-A").unwrap();
+    let rent = tasks
+        .iter()
+        .find(|t| t.title == "Pay rent")
+        .unwrap()
+        .clone();
+    let book = tasks
+        .iter()
+        .find(|t| t.title == "Read book")
+        .unwrap()
+        .clone();
+    let rent_rev = revision(&rent);
+    let book_rev = revision(&book);
+
+    fake.lose_next_write_reply(true, true);
+    let backend1 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut rent_edit = rent.clone();
+    rent_edit.title = "Pay rent near edge".into();
+    let err = backend1
+        .put(
+            rent_edit.clone(),
+            Some(rent_rev.clone()),
+            PutOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    fake.take_write_commands();
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+
+    let rent_earliest = pending_writes(dir.path())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.task_uid == rent.uid.as_str())
+        .unwrap()
+        .earliest_send_ms;
+
+    fake.set_clock(rent_earliest + 60_000);
+    let fake_for_margin = Arc::clone(&fake);
+    let margin_adapters = fake.adapters_writable_with(
+        0,
+        Some(Arc::new(move || {
+            fake_for_margin.set_clock(rent_earliest + MAX_SAFE_RETRY_AGE_MS);
+        })),
+    );
+    let backend_edge = open_todoist_backend(&reg, "p-A", &margin_adapters);
+    let err = backend_edge
+        .put(rent_edit, Some(rent_rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.apply_count("u-alpha", "t-04"), 1);
+    let rent_row = pending_writes(dir.path())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.task_uid == rent.uid.as_str())
+        .unwrap();
+    assert_eq!(rent_row.state, WriteState::NeedsReconciliation);
+    assert_eq!(rent_row.earliest_send_ms, rent_earliest);
+    assert!(rent_row.last_synced_ms >= rent_earliest + MAX_SAFE_RETRY_AGE_MS);
+
+    let book_start = rent_earliest + MAX_SAFE_RETRY_AGE_MS + 10_000;
+    fake.set_clock(book_start);
+    fake.lose_next_write_reply(true, true);
+    let backend_book1 = open_todoist_backend(&reg, "p-A", &fake.adapters_writable());
+    let mut book_edit = book.clone();
+    book_edit.title = "Read book rollback at send".into();
+    let err = backend_book1
+        .put(
+            book_edit.clone(),
+            Some(book_rev.clone()),
+            PutOptions::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    fake.take_write_commands();
+    assert_eq!(fake.apply_count("u-alpha", "t-06"), 1);
+
+    let book_earliest = pending_writes(dir.path())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.task_uid == book.uid.as_str())
+        .unwrap()
+        .earliest_send_ms;
+
+    fake.set_clock(book_earliest + 60_000);
+    let fake_for_rollback = Arc::clone(&fake);
+    let rollback_adapters = fake.adapters_writable_with(
+        0,
+        Some(Arc::new(move || {
+            fake_for_rollback.set_clock(book_earliest + 30_000);
+        })),
+    );
+    let backend_book2 = open_todoist_backend(&reg, "p-A", &rollback_adapters);
+    let err = backend_book2
+        .put(book_edit, Some(book_rev), PutOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::WriteUncertain(_)), "{err:?}");
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.apply_count("u-alpha", "t-06"), 1);
+    let book_row = pending_writes(dir.path())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.task_uid == book.uid.as_str())
+        .unwrap();
+    assert_eq!(book_row.state, WriteState::NeedsReconciliation);
+    assert_eq!(book_row.earliest_send_ms, book_earliest);
+    assert!(book_row.last_synced_ms >= book_earliest + 60_000);
+}

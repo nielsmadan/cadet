@@ -404,6 +404,16 @@ fn cli_runs_cadet_and_fixture_side_by_side_and_gates_writes_with_zero_requests()
                 "FIX-1",
                 "title=Changed",
             ],
+            Some(Capability::EditTitle),
+        ),
+        (
+            vec![
+                "--project",
+                "readonly/alpha",
+                "set",
+                "FIX-1",
+                "priority=high",
+            ],
             Some(Capability::Edit),
         ),
         (
@@ -1413,9 +1423,23 @@ fn cli_claim_and_release_succeed_with_claim_and_change_state_without_edit_capabi
         released.stdout, released.stderr
     );
 
-    let blocked_edit = run_cli(
+    let blocked_title = run_cli(
         home.path(),
         &["--project", "studio/work", "set", &key, "title=Blocked"],
+        adapters.clone(),
+    );
+    assert!(!blocked_title.ok);
+    assert!(
+        blocked_title
+            .stderr
+            .contains("does not support editing task titles"),
+        "{}",
+        blocked_title.stderr
+    );
+
+    let blocked_edit = run_cli(
+        home.path(),
+        &["--project", "studio/work", "set", &key, "priority=high"],
         adapters,
     );
     assert!(!blocked_edit.ok);
