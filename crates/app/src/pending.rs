@@ -17,6 +17,10 @@ pub(crate) struct Mark {
     // The files alone cannot show whether the change happened: it makes a new one, or the paths
     // are unknown.
     pub open_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,9 +30,10 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    // Of several unrecorded changes at one place in the history, the newest stands for all.
     pub fn add_unrecorded(&mut self, mark: Mark) {
-        self.unrecorded.retain(|older| older.head != mark.head);
+        self.unrecorded.retain(|older| {
+            !(older.head == mark.head && older.actor == mark.actor && older.command == mark.command)
+        });
         self.unrecorded.push(mark);
     }
 
@@ -52,7 +57,19 @@ fn fingerprint(path: &str) -> String {
 }
 
 impl Mark {
+    #[cfg(test)]
     pub fn new(what: &str, head: Option<String>, paths: &[String], open_ended: bool) -> Self {
+        Self::new_attributed(what, head, paths, open_ended, None, None)
+    }
+
+    pub fn new_attributed(
+        what: &str,
+        head: Option<String>,
+        paths: &[String],
+        open_ended: bool,
+        actor: Option<String>,
+        command: Option<String>,
+    ) -> Self {
         Self {
             id: TaskUid::generate().as_str().to_owned(),
             at: jiff::Timestamp::now().as_second(),
@@ -63,6 +80,8 @@ impl Mark {
                 .map(|path| (path.clone(), fingerprint(path)))
                 .collect(),
             open_ended,
+            actor,
+            command,
         }
     }
 
@@ -74,6 +93,8 @@ impl Mark {
             head: None,
             files: BTreeMap::new(),
             open_ended: true,
+            actor: None,
+            command: None,
         }
     }
 
@@ -234,5 +255,60 @@ mod tests {
             marks.each_ref().map(Mark::files_changed),
             [false, true, true]
         );
+    }
+
+    #[test]
+    fn pending_preserves_distinct_actor_and_command_marks_at_same_head() {
+        let mut pending = Pending::default();
+        pending.add_unrecorded(Mark::new_attributed(
+            "alice cmd1 first",
+            Some("h1".into()),
+            &[],
+            true,
+            Some("alice".into()),
+            Some("cmd1".into()),
+        ));
+        pending.add_unrecorded(Mark::new_attributed(
+            "bob cmd2",
+            Some("h1".into()),
+            &[],
+            true,
+            Some("bob".into()),
+            Some("cmd2".into()),
+        ));
+        pending.add_unrecorded(Mark::new_attributed(
+            "alice cmd1 newer",
+            Some("h1".into()),
+            &[],
+            true,
+            Some("alice".into()),
+            Some("cmd1".into()),
+        ));
+        pending.add_unrecorded(Mark::new("local", Some("h1".into()), &[], true));
+        assert_eq!(pending.unrecorded.len(), 3);
+        assert!(
+            pending
+                .unrecorded
+                .iter()
+                .any(|m| m.actor.as_deref() == Some("alice") && m.what == "alice cmd1 newer")
+        );
+        assert!(
+            pending
+                .unrecorded
+                .iter()
+                .any(|m| m.actor.as_deref() == Some("bob") && m.command.as_deref() == Some("cmd2"))
+        );
+        assert!(
+            pending
+                .unrecorded
+                .iter()
+                .any(|m| m.actor.is_none() && m.command.is_none())
+        );
+
+        let legacy_json = r#"{"writing":null,"unrecorded":[{"id":"u1","at":10,"what":"old","head":"h1","files":{},"open_ended":true}]}"#;
+        let parsed: Pending = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.unrecorded.len(), 1);
+        assert_eq!(parsed.unrecorded[0].actor, None);
+        assert_eq!(parsed.unrecorded[0].command, None);
     }
 }

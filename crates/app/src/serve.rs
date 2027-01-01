@@ -1,3 +1,4 @@
+use crate::git::WriteActor;
 use crate::reconcile::{App, AppError};
 use crate::write::{OpenWrite, validate_blocked_entry, validate_due};
 use cadet_core::*;
@@ -11,12 +12,23 @@ pub struct ClientWrite {
     // `None` comes from a client too old to name its operation.
     pub operation: Option<WriteOperation>,
     pub command: Option<TaskUid>,
+    pub actor: Option<WriteActor>,
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
     pub transfer_from: Option<String>,
     pub priority_from_client_name: bool,
     pub parent_aware: bool,
     pub allow_open_sub_tasks: bool,
+}
+
+pub struct ClientDelete<'a> {
+    pub uid: &'a TaskUid,
+    pub expected: Option<Revision>,
+    pub expected_key: Option<TaskKey>,
+    pub strict_revision: bool,
+    pub parent_aware: bool,
+    pub command: Option<TaskUid>,
+    pub actor: Option<WriteActor>,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -161,7 +173,10 @@ impl App {
         })
     }
 
-    pub fn apply_client_write(&self, write: ClientWrite) -> Result<Revision, AppError> {
+    pub fn apply_client_write(&self, mut write: ClientWrite) -> Result<Revision, AppError> {
+        if write.actor.is_some() && write.command.is_none() {
+            write.command = Some(TaskUid::generate());
+        }
         let Some(current) = self.read_to_change(&write.task.uid)? else {
             return match write.expected {
                 Some(_) => Err(BackendError::RevisionMismatch.into()),
@@ -169,6 +184,7 @@ impl App {
                     write.task,
                     write.operation,
                     write.command.as_ref(),
+                    write.actor,
                     write.transfer_from.as_deref(),
                 ),
             };
@@ -311,6 +327,7 @@ impl App {
         mut task: Task,
         operation: Option<WriteOperation>,
         command: Option<&TaskUid>,
+        actor: Option<WriteActor>,
         transfer_from: Option<&str>,
     ) -> Result<Revision, AppError> {
         if transfer_from.is_some() {
@@ -382,7 +399,7 @@ impl App {
                 "the last change received task(s) transferred from `{from}` and cannot be undone here — remove or move {} manually if needed",
                 task.key
             );
-            let write = self.begin_create(&message, &task.uid);
+            let write = self.begin_create_with_origin(&message, &task.uid, actor, command);
             if let Some(p) = &task.parent {
                 self.index
                     .upsert_parent_link(&self.project, &task.uid, Some(p))?;
@@ -437,7 +454,7 @@ impl App {
             self.validate_parent_assignment(&task.uid, &task.key, parent_uid, &cfg, true)?;
         }
         let message = format!("add {}: {}", task.key, task.title);
-        let write = self.begin_create(&message, &task.uid);
+        let write = self.begin_create_with_origin(&message, &task.uid, actor, command);
         if let Some(p) = &task.parent {
             self.index
                 .upsert_parent_link(&self.project, &task.uid, Some(p))?;
@@ -633,7 +650,12 @@ impl App {
         } else {
             format!("update {key}")
         };
-        let open = self.begin_write(&message, self.location(&current.uid));
+        let open = self.begin_write_with_origin(
+            &message,
+            self.location(&current.uid),
+            write.actor,
+            write.command.as_ref(),
+        );
         if setting_parent && let Some(p) = &next.parent {
             self.index
                 .upsert_parent_link(&self.project, &next.uid, Some(p))?;
@@ -772,21 +794,19 @@ impl App {
             .map_or_else(|| revision(task), |stored| revision(&stored)))
     }
 
-    pub fn delete_for_client(
-        &self,
-        uid: &TaskUid,
-        expected: Option<Revision>,
-        expected_key: Option<TaskKey>,
-        strict_revision: bool,
-        parent_aware: bool,
-        command: Option<TaskUid>,
-    ) -> Result<(), AppError> {
+    pub fn delete_for_client(&self, delete: ClientDelete<'_>) -> Result<(), AppError> {
         self.require_capability(Capability::Delete)?;
-        let Some(expected) = expected else {
+        let Some(expected) = delete.expected else {
             return refused("a delete must name the revision it was based on");
         };
-        let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
-        if let Some(want_key) = expected_key
+        let command = match (&delete.actor, delete.command) {
+            (Some(_), None) => Some(TaskUid::generate()),
+            (_, cmd) => cmd,
+        };
+        let task = self
+            .read_to_change(delete.uid)?
+            .ok_or(BackendError::NotFound)?;
+        if let Some(want_key) = delete.expected_key
             && task.key != want_key
         {
             return refused(format!(
@@ -798,12 +818,13 @@ impl App {
             &task,
             &expected,
             &self.backend.load_project()?.priorities,
-            strict_revision,
-            parent_aware,
+            delete.strict_revision,
+            delete.parent_aware,
         ) {
             return Err(BackendError::RevisionMismatch.into());
         }
-        let report = self.delete_tasks_with_origin(&[task], command.as_ref(), true)?;
+        let report =
+            self.delete_tasks_with_origin(&[task], command.as_ref(), delete.actor, true)?;
         report.error.map_or(Ok(()), Err)
     }
 }

@@ -1,7 +1,9 @@
 use crate::folder::{Content, Folder, Kind};
 use crate::git::{
-    Contents, Files, GitError, GitNet, bytes_of, check_undo_paths, read_current, timestamp,
+    Commit, Contents, Files, GitError, GitNet, RemoteUndoApply, WriteActorKind, bytes_of,
+    check_undo_paths, read_current, timestamp,
 };
+use crate::pending::Mark;
 use crate::reconcile::{App, AppError};
 use crate::write::{
     UndoneTask, check_restored_prefixes_files, check_restored_priorities_files,
@@ -9,6 +11,7 @@ use crate::write::{
 };
 use cadet_backend_markdown::parse_frontmatter;
 use cadet_core::{BackendError, ChangeSet, Priority, Task, TaskKey, TaskPathFilter, TaskUid};
+use cadet_remote_protocol::validate_actor_id;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -23,10 +26,32 @@ pub struct RemoteUndoPreview {
     pub tasks: Vec<UndoneTask>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUndoOutcome {
+    pub command_id: TaskUid,
+    pub op_id: String,
+    pub undo_commit_id: String,
+    pub preview_token: String,
+    pub at: jiff::Timestamp,
+    pub changes: Vec<String>,
+    pub keys: Vec<TaskKey>,
+    pub tasks: Vec<UndoneTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUndoStatus {
+    Applied { undo_commit_id: String },
+    NotApplied,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteUndoRefusal {
     #[error("remote undo is only supported for Markdown-backed projects")]
     UnsupportedStorage,
+    #[error("automated identities cannot use remote undo")]
+    AutomatedNotEligible,
+    #[error("{0}")]
+    AmbiguousAuthorship(String),
     #[error("no matching recorded change was found for this command")]
     CommandNotFound,
     #[error("that change was already undone")]
@@ -78,13 +103,17 @@ pub enum RemoteUndoRefusal {
 }
 
 pub(crate) struct CommandUndoInspection {
+    pub(crate) head: String,
+    pub(crate) command_id: TaskUid,
     pub(crate) op_id: String,
     pub(crate) at: jiff::Timestamp,
     pub(crate) changes: Vec<String>,
     pub(crate) folder: Folder,
     pub(crate) restore: Contents,
+    pub(crate) restore_files: Files,
     pub(crate) expected_after: Contents,
     pub(crate) current: Contents,
+    pub(crate) path_labels: BTreeMap<String, String>,
     pub(crate) expected_uid_paths: BTreeMap<TaskUid, BTreeSet<String>>,
     pub(crate) affected_uids: BTreeSet<TaskUid>,
 }
@@ -133,6 +162,36 @@ fn intervening_message(labels: impl IntoIterator<Item = String>) -> String {
     )
 }
 
+fn check_filter_paths<'a>(
+    paths: impl IntoIterator<Item = &'a String>,
+    path_labels: &BTreeMap<String, String>,
+    filter: &TaskPathFilter,
+) -> Result<(), RemoteUndoRefusal> {
+    let excluded_labels: Vec<String> = paths
+        .into_iter()
+        .filter(|path| !filter.matches(path))
+        .map(|path| {
+            path_labels
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| "an affected task".into())
+        })
+        .collect();
+    if !excluded_labels.is_empty() {
+        return Err(RemoteUndoRefusal::ExcludedByFilter(format!(
+            "cannot undo changes to {} while excluded by the project's task filters — nothing was changed",
+            format_labels(excluded_labels)
+        )));
+    }
+    Ok(())
+}
+
+struct MatchedCommand<'a> {
+    command_id: &'a TaskUid,
+    matched: &'a [usize],
+    filter: Option<&'a TaskPathFilter>,
+}
+
 fn map_git_setup_error(err: GitError) -> RemoteUndoRefusal {
     match err {
         GitError::FolderChanged(_) => RemoteUndoRefusal::FolderChanged,
@@ -153,6 +212,53 @@ fn map_git_setup_error(err: GitError) -> RemoteUndoRefusal {
                 .into(),
         ),
         _ => RemoteUndoRefusal::Unavailable("the project's undo history cannot be read".into()),
+    }
+}
+
+fn map_apply_error(err: GitError, path_labels: &BTreeMap<String, String>) -> RemoteUndoRefusal {
+    match err {
+        GitError::ChangedSince(paths) => RemoteUndoRefusal::InterveningEdit(intervening_message(
+            paths.into_iter().map(|path| {
+                path_labels
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| "an affected task".into())
+            }),
+        )),
+        GitError::NotLast { .. } => RemoteUndoRefusal::PreviewChanged,
+        GitError::Blocked { path, .. } => {
+            let label = path_labels
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| "an affected task".into());
+            RemoteUndoRefusal::BlockedFilesystem(format!(
+                "cannot safely restore {label} in the project folder — nothing was changed"
+            ))
+        }
+        GitError::NotRecovered { .. } => RemoteUndoRefusal::Unavailable(
+            "remote undo failed and the project folder could not be restored automatically — check the server log"
+                .into(),
+        ),
+        GitError::FolderChanged(_) => RemoteUndoRefusal::FolderChanged,
+        GitError::Unidentified(_) => RemoteUndoRefusal::UnidentifiedFolder,
+        GitError::Linked(_) => RemoteUndoRefusal::BlockedFilesystem(
+            "cannot safely restore a linked file in the project folder — nothing was changed"
+                .into(),
+        ),
+        GitError::Unavailable => {
+            RemoteUndoRefusal::Unavailable("git is unavailable on the server".into())
+        }
+        _ => RemoteUndoRefusal::Unavailable(
+            "remote undo could not be applied — check the server log".into(),
+        ),
+    }
+}
+
+fn mark_place_index(mark: &Mark, idx_by_id: &HashMap<&str, usize>) -> Option<Option<usize>> {
+    match mark.head.as_deref() {
+        Some("") => Some(None),
+        Some(place) => idx_by_id.get(place).copied().map(Some),
+        None => None,
     }
 }
 
@@ -180,7 +286,7 @@ impl GitNet {
                     .then_some(idx)
             })
             .collect();
-        let (Some(&first_idx), Some(&last_idx)) = (matched.first(), matched.last()) else {
+        let Some(&first_idx) = matched.first() else {
             return Err(RemoteUndoRefusal::CommandNotFound);
         };
 
@@ -191,7 +297,230 @@ impl GitNet {
             return Err(RemoteUndoRefusal::AlreadyUndone);
         }
 
+        let pending = self.left_behind();
+        let marks = self
+            .placed(&pending.unrecorded, &head)
+            .map_err(map_git_setup_error)?;
+
+        self.inspect_matched_command(
+            folder,
+            head,
+            &chain,
+            &marks,
+            MatchedCommand {
+                command_id,
+                matched: &matched,
+                filter,
+            },
+        )
+    }
+
+    pub(crate) fn inspect_latest_for_actor(
+        &self,
+        actor_id: &str,
+        filter: Option<&TaskPathFilter>,
+    ) -> Result<CommandUndoInspection, RemoteUndoRefusal> {
+        validate_actor_id(actor_id)
+            .map_err(|_| RemoteUndoRefusal::AmbiguousAuthorship("invalid actor identity".into()))?;
+        self.check_folder().map_err(map_git_setup_error)?;
+        let folder = self.open_folder().map_err(map_git_setup_error)?;
+        if !self.repo_dir().join("HEAD").exists() {
+            return Err(RemoteUndoRefusal::CommandNotFound);
+        }
+        let Some(head) = self.head().map_err(map_git_setup_error)? else {
+            return Err(RemoteUndoRefusal::CommandNotFound);
+        };
+        let chain = self.read_commit_chain(&head).map_err(map_git_setup_error)?;
+        let pending = self.left_behind();
+        let marks = self
+            .placed(&pending.unrecorded, &head)
+            .map_err(map_git_setup_error)?;
+        let idx_by_id: HashMap<&str, usize> = chain
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _))| (id.as_str(), idx))
+            .collect();
+
+        if chain.iter().any(|(_, commit)| commit.malformed_headers) {
+            return Err(RemoteUndoRefusal::AmbiguousAuthorship(
+                "the project's history contains malformed authorship metadata — nothing was changed"
+                    .into(),
+            ));
+        }
+        let latest_idx = chain
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, (_, commit))| {
+                (!commit.snapshot && commit.actor.as_deref() == Some(actor_id)).then_some(idx)
+            });
+        let Some(latest_idx) = latest_idx else {
+            if marks
+                .iter()
+                .any(|mark| mark.actor.as_deref() == Some(actor_id))
+            {
+                return Err(RemoteUndoRefusal::UnrecordedIntervening);
+            }
+            return Err(RemoteUndoRefusal::CommandNotFound);
+        };
+
+        let (_, latest_commit) = &chain[latest_idx];
+        if latest_commit.undoes.is_some() {
+            return Err(RemoteUndoRefusal::AmbiguousAuthorship(
+                "that change has malformed authorship metadata — nothing was changed".into(),
+            ));
+        }
+        match latest_commit
+            .actor_kind
+            .as_deref()
+            .and_then(WriteActorKind::parse)
+        {
+            Some(WriteActorKind::Individual) => {}
+            Some(WriteActorKind::Automated) => return Err(RemoteUndoRefusal::AutomatedNotEligible),
+            None => {
+                return Err(RemoteUndoRefusal::AmbiguousAuthorship(
+                    "that change has missing or invalid authorship metadata — nothing was changed"
+                        .into(),
+                ));
+            }
+        }
+
+        let actor_has_newer_unrecorded = marks.iter().any(|mark| {
+            mark.actor.as_deref() == Some(actor_id)
+                && match mark_place_index(mark, &idx_by_id) {
+                    Some(None) => false,
+                    Some(Some(place_idx)) => place_idx >= latest_idx,
+                    None => true,
+                }
+        });
+        if actor_has_newer_unrecorded {
+            return Err(RemoteUndoRefusal::UnrecordedIntervening);
+        }
+
+        let command_id = latest_commit
+            .command
+            .as_deref()
+            .and_then(TaskUid::parse)
+            .ok_or_else(|| {
+                RemoteUndoRefusal::AmbiguousAuthorship(
+                    "that change is missing a valid command identifier — nothing was changed"
+                        .into(),
+                )
+            })?;
+
+        let matched: Vec<usize> = chain
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, commit))| {
+                (!commit.snapshot && commit.command.as_deref() == Some(command_id.as_str()))
+                    .then_some(idx)
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(RemoteUndoRefusal::CommandNotFound);
+        }
         for &idx in &matched {
+            let commit = &chain[idx].1;
+            if commit.undoes.is_some()
+                || commit.actor.as_deref() != Some(actor_id)
+                || commit.actor_kind.as_deref().and_then(WriteActorKind::parse)
+                    != Some(WriteActorKind::Individual)
+            {
+                return Err(RemoteUndoRefusal::AmbiguousAuthorship(
+                    "that command identifier appears on changes with different or invalid authorship — nothing was changed"
+                        .into(),
+                ));
+            }
+        }
+
+        let first_idx = matched[0];
+        if chain[first_idx + 1..]
+            .iter()
+            .any(|(_, commit)| commit.undoes.as_deref() == Some(command_id.as_str()))
+        {
+            return Err(RemoteUndoRefusal::AlreadyUndone);
+        }
+
+        self.inspect_matched_command(
+            folder,
+            head,
+            &chain,
+            &marks,
+            MatchedCommand {
+                command_id: &command_id,
+                matched: &matched,
+                filter,
+            },
+        )
+    }
+
+    pub(crate) fn remote_undo_status_for_actor(
+        &self,
+        actor_id: &str,
+        command_id: &TaskUid,
+        op_id: &str,
+        preview_token: &str,
+    ) -> Result<RemoteUndoStatus, RemoteUndoRefusal> {
+        validate_actor_id(actor_id)
+            .map_err(|_| RemoteUndoRefusal::AmbiguousAuthorship("invalid actor identity".into()))?;
+        self.check_folder().map_err(map_git_setup_error)?;
+        let _folder = self.open_folder().map_err(map_git_setup_error)?;
+        if !self.repo_dir().join("HEAD").exists() {
+            return Ok(RemoteUndoStatus::NotApplied);
+        }
+        let Some(head) = self.head().map_err(map_git_setup_error)? else {
+            return Ok(RemoteUndoStatus::NotApplied);
+        };
+        let chain = self.read_commit_chain(&head).map_err(map_git_setup_error)?;
+        if chain.iter().any(|(_, commit)| commit.malformed_headers) {
+            return Err(RemoteUndoRefusal::AmbiguousAuthorship(
+                "the project's history contains malformed authorship metadata — nothing was changed"
+                    .into(),
+            ));
+        }
+        if let Some((id, _)) = chain.iter().rev().find(|(_, commit)| {
+            commit.undoes.as_deref() == Some(command_id.as_str())
+                && commit.undo_actor.as_deref() == Some(actor_id)
+                && commit.undo_op.as_deref() == Some(op_id)
+                && commit.undo_preview.as_deref() == Some(preview_token)
+        }) {
+            return Ok(RemoteUndoStatus::Applied {
+                undo_commit_id: id.clone(),
+            });
+        }
+        let pending = self.left_behind();
+        let marks = self
+            .placed(&pending.unrecorded, &head)
+            .map_err(map_git_setup_error)?;
+        let has_uncertain = marks.iter().any(|mark| {
+            mark.head.is_none()
+                || (mark.actor.as_deref() == Some(actor_id)
+                    && mark.command.as_deref() == Some(command_id.as_str()))
+        });
+        if has_uncertain {
+            return Err(RemoteUndoRefusal::UnrecordedIntervening);
+        }
+        Ok(RemoteUndoStatus::NotApplied)
+    }
+
+    fn inspect_matched_command(
+        &self,
+        folder: Folder,
+        head: String,
+        chain: &[(String, Commit)],
+        marks: &[Mark],
+        target: MatchedCommand<'_>,
+    ) -> Result<CommandUndoInspection, RemoteUndoRefusal> {
+        let MatchedCommand {
+            command_id,
+            matched,
+            filter,
+        } = target;
+        let (Some(&first_idx), Some(&last_idx)) = (matched.first(), matched.last()) else {
+            return Err(RemoteUndoRefusal::CommandNotFound);
+        };
+
+        for &idx in matched {
             let commit = &chain[idx].1;
             if let Some(detail) = &commit.transfer {
                 return Err(RemoteUndoRefusal::TransferCannotUndo {
@@ -213,7 +542,7 @@ impl GitNet {
             .map_err(map_git_setup_error)?;
 
         let mut matched_blob_ids: BTreeSet<String> = BTreeSet::new();
-        for &idx in &matched {
+        for &idx in matched {
             let id = &chain[idx].0;
             let (before_i, after_i) = diffs.get(id).ok_or_else(|| {
                 RemoteUndoRefusal::Unavailable("the project's undo history cannot be read".into())
@@ -233,7 +562,7 @@ impl GitNet {
         let mut first_touched_uid: BTreeMap<TaskUid, usize> = BTreeMap::new();
         let mut changes = Vec::with_capacity(matched.len());
 
-        for &idx in &matched {
+        for &idx in matched {
             let (id, commit) = &chain[idx];
             let (before_i, after_i) = diffs.get(id).ok_or_else(|| {
                 RemoteUndoRefusal::Unavailable("the project's undo history cannot be read".into())
@@ -306,6 +635,11 @@ impl GitNet {
                 .map(|k| k.to_string())
                 .unwrap_or_else(|| "an affected task".into());
             path_labels.insert(path.clone(), label.clone());
+            if before_c.is_some_and(|c| c.kind == Kind::Link) {
+                return Err(RemoteUndoRefusal::BlockedFilesystem(format!(
+                    "cannot safely restore linked file for {label} — nothing was changed"
+                )));
+            }
             if let Some(uid) = uid_of(before_c) {
                 uid_labels.entry(uid).or_insert_with(|| label.clone());
             }
@@ -321,22 +655,7 @@ impl GitNet {
         }
 
         if let Some(filter) = filter {
-            let excluded_labels: Vec<String> = net_before
-                .keys()
-                .filter(|path| !filter.matches(path))
-                .map(|path| {
-                    path_labels
-                        .get(path)
-                        .cloned()
-                        .unwrap_or_else(|| "an affected task".into())
-                })
-                .collect();
-            if !excluded_labels.is_empty() {
-                return Err(RemoteUndoRefusal::ExcludedByFilter(format!(
-                    "cannot undo changes to {} while excluded by the project's task filters — nothing was changed",
-                    format_labels(excluded_labels)
-                )));
-            }
+            check_filter_paths(net_before.keys(), &path_labels, filter)?;
         }
 
         // Per-path and per-UID start indices allow intra-command snapshots of newly touched files.
@@ -403,21 +722,20 @@ impl GitNet {
             }
         }
 
-        let pending = self.left_behind();
-        let marks = self
-            .placed(&pending.unrecorded, &head)
-            .map_err(map_git_setup_error)?;
         let idx_by_id: HashMap<&str, usize> = chain
             .iter()
             .enumerate()
             .map(|(idx, (id, _))| (id.as_str(), idx))
             .collect();
-        for mark in &marks {
-            let before_command = mark
-                .head
-                .as_deref()
-                .and_then(|place| idx_by_id.get(place).copied())
-                .is_some_and(|place_idx| place_idx < first_idx);
+        for mark in marks {
+            if mark.command.as_deref() == Some(command_id.as_str()) {
+                return Err(RemoteUndoRefusal::UnrecordedIntervening);
+            }
+            let before_command = match mark_place_index(mark, &idx_by_id) {
+                Some(None) => true,
+                Some(Some(place_idx)) => place_idx < first_idx,
+                None => false,
+            };
             if !before_command {
                 return Err(RemoteUndoRefusal::UnrecordedIntervening);
             }
@@ -480,13 +798,17 @@ impl GitNet {
         let affected_uids: BTreeSet<TaskUid> = uid_labels.into_keys().collect();
         let (last_id, last_commit) = &chain[last_idx];
         Ok(CommandUndoInspection {
+            head,
+            command_id: command_id.clone(),
             op_id: last_id.clone(),
             at: timestamp(last_commit.at),
             changes,
             folder,
             restore,
+            restore_files: net_before,
             expected_after,
             current,
+            path_labels,
             expected_uid_paths,
             affected_uids,
         })
@@ -518,12 +840,18 @@ fn hash_str(hasher: &mut blake3::Hasher, s: &str) {
 
 fn compute_preview_token(
     project: &str,
+    actor_id: Option<&str>,
     command_id: &TaskUid,
     inspection: &CommandUndoInspection,
     tasks: &[UndoneTask],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hash_str(&mut hasher, "cadet-remote-undo-preview-v1");
+    if let Some(actor_id) = actor_id {
+        hash_str(&mut hasher, "cadet-remote-undo-preview-v2");
+        hash_str(&mut hasher, actor_id);
+    } else {
+        hash_str(&mut hasher, "cadet-remote-undo-preview-v1");
+    }
     hash_str(&mut hasher, project);
     hash_str(&mut hasher, command_id.as_str());
     hash_str(&mut hasher, &inspection.op_id);
@@ -572,13 +900,17 @@ fn removed_tasks_for_undo(
     inspection: &CommandUndoInspection,
     cfg: &cadet_core::ProjectConfig,
 ) -> Vec<Task> {
+    let restored_uids: BTreeSet<TaskUid> = inspection
+        .files()
+        .filter_map(|(next_bytes, _)| uid_of_bytes(next_bytes))
+        .collect();
+    let mut seen = BTreeSet::new();
     inspection
         .files()
-        .filter_map(|(next_bytes, now_bytes)| {
+        .filter_map(|(_, now_bytes)| {
             let now = frontmatter_of(now_bytes)?;
             let uid = now.get("uid").and_then(TaskUid::parse)?;
-            let next_uid = uid_of_bytes(next_bytes);
-            if next_uid.as_ref() == Some(&uid) {
+            if restored_uids.contains(&uid) || !seen.insert(uid.clone()) {
                 return None;
             }
             let key = now
@@ -606,11 +938,175 @@ fn removed_tasks_for_undo(
         .collect()
 }
 
+enum RemoteUndoTarget<'a> {
+    Command(&'a TaskUid),
+    LatestByActor(&'a str),
+}
+
 impl App {
     pub fn preview_remote_undo(
         &self,
         command_id: &TaskUid,
     ) -> Result<RemoteUndoPreview, RemoteUndoRefusal> {
+        self.inspect_remote_undo_plan(RemoteUndoTarget::Command(command_id))
+            .map(|(_, _, preview)| preview)
+    }
+
+    pub fn preview_remote_undo_for_actor(
+        &self,
+        actor_id: &str,
+    ) -> Result<RemoteUndoPreview, RemoteUndoRefusal> {
+        self.inspect_remote_undo_plan(RemoteUndoTarget::LatestByActor(actor_id))
+            .map(|(_, _, preview)| preview)
+    }
+
+    pub fn remote_undo_status_for_actor(
+        &self,
+        actor_id: &str,
+        command_id: &TaskUid,
+        op_id: &str,
+        preview_token: &str,
+    ) -> Result<RemoteUndoStatus, RemoteUndoRefusal> {
+        let Some(git) = &self.git else {
+            return Err(RemoteUndoRefusal::UnsupportedStorage);
+        };
+        git.remote_undo_status_for_actor(actor_id, command_id, op_id, preview_token)
+    }
+
+    pub fn execute_remote_undo_for_actor(
+        &self,
+        actor_id: &str,
+        expected_command_id: &TaskUid,
+        expected_op_id: &str,
+        expected_preview_token: &str,
+        now_ms: i64,
+    ) -> Result<RemoteUndoOutcome, RemoteUndoRefusal> {
+        let (git, inspection, preview) =
+            self.inspect_remote_undo_plan(RemoteUndoTarget::LatestByActor(actor_id))?;
+        if preview.command_id != *expected_command_id
+            || preview.op_id != expected_op_id
+            || preview.preview_token != expected_preview_token
+        {
+            return Err(RemoteUndoRefusal::PreviewChanged);
+        }
+
+        let needs_lock = self
+            .undo_touches_hierarchy_files(inspection.files())
+            .map_err(|_| {
+                RemoteUndoRefusal::Unavailable(
+                    "project hierarchy could not be inspected for undo".into(),
+                )
+            })?;
+        let _parent_lock = if needs_lock {
+            self.acquire_parent_links_lock().map_err(|_| {
+                RemoteUndoRefusal::Unavailable(
+                    "project hierarchy lock could not be acquired for undo".into(),
+                )
+            })?
+        } else {
+            None
+        };
+        if needs_lock {
+            let filter = self
+                .backend
+                .load_project()
+                .and_then(|cfg| {
+                    cfg.task_path_filter()
+                        .map_err(|err| BackendError::Io(format!("invalid task path filter: {err}")))
+                })
+                .map_err(|_| {
+                    RemoteUndoRefusal::Unavailable(
+                        "the project configuration could not be read for undo inspection".into(),
+                    )
+                })?;
+            check_filter_paths(inspection.restore.keys(), &inspection.path_labels, &filter)?;
+            self.check_undo_hierarchy_files(inspection.files(), true, None, None)
+                .map_err(|err| match err {
+                    AppError::Refused(msg) => RemoteUndoRefusal::Hierarchy(msg),
+                    _ => RemoteUndoRefusal::Unavailable(
+                        "project hierarchy could not be verified for undo".into(),
+                    ),
+                })?;
+        }
+
+        let parent_links = if needs_lock {
+            self.pre_write_undo_parent_links(inspection.files())
+                .map_err(|_| {
+                    RemoteUndoRefusal::Unavailable(
+                        "the project index could not be updated for undo".into(),
+                    )
+                })?
+        } else {
+            crate::parent::UndoParentLinks::default()
+        };
+
+        let first_change = preview
+            .changes
+            .first()
+            .map(String::as_str)
+            .unwrap_or("change");
+        let message = if preview.changes.len() == 1 {
+            format!("remote undo: {first_change}")
+        } else {
+            format!(
+                "remote undo ({} changes): {first_change}",
+                preview.changes.len()
+            )
+        };
+        let undo_commit_id = match git.apply_remote_undo(RemoteUndoApply {
+            head: &inspection.head,
+            folder: &inspection.folder,
+            restore: &inspection.restore,
+            restore_files: &inspection.restore_files,
+            current: &inspection.current,
+            command_id: &preview.command_id,
+            actor_id,
+            op_id: &preview.op_id,
+            preview_token: &preview.preview_token,
+            message: &message,
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                self.rollback_undo_parent_links(parent_links);
+                if matches!(
+                    err,
+                    GitError::NotRecovered { .. }
+                        | GitError::Failed { .. }
+                        | GitError::Unopened { .. }
+                        | GitError::Unavailable
+                        | GitError::NoFile(_)
+                ) {
+                    self.warn(format!("remote undo failed: {err}"));
+                }
+                return Err(map_apply_error(err, &inspection.path_labels));
+            }
+        };
+
+        self.clear_undo_parent_links(parent_links);
+        drop(_parent_lock);
+        self.clear_cached_dependency_snapshot();
+        if let Err(err) = self.reconcile_after_undo(now_ms) {
+            self.warn(format!(
+                "remote undo saved, but the task list could not be refreshed: {err}"
+            ));
+        }
+
+        Ok(RemoteUndoOutcome {
+            command_id: preview.command_id,
+            op_id: preview.op_id,
+            undo_commit_id,
+            preview_token: preview.preview_token,
+            at: preview.at,
+            changes: preview.changes,
+            keys: preview.keys,
+            tasks: preview.tasks,
+        })
+    }
+
+    fn inspect_remote_undo_plan(
+        &self,
+        target: RemoteUndoTarget<'_>,
+    ) -> Result<(&GitNet, CommandUndoInspection, RemoteUndoPreview), RemoteUndoRefusal> {
         let Some(git) = &self.git else {
             return Err(RemoteUndoRefusal::UnsupportedStorage);
         };
@@ -645,7 +1141,15 @@ impl App {
             )
         })?;
 
-        let inspection = git.inspect_command_undo(command_id, Some(&filter))?;
+        let (actor_id, inspection) = match target {
+            RemoteUndoTarget::Command(command_id) => {
+                (None, git.inspect_command_undo(command_id, Some(&filter))?)
+            }
+            RemoteUndoTarget::LatestByActor(actor_id) => (
+                Some(actor_id),
+                git.inspect_latest_for_actor(actor_id, Some(&filter))?,
+            ),
+        };
 
         // Unadopted files have obs.uid == None in Markdown scans, so read them through the open folder.
         let ChangeSet::Snapshot {
@@ -747,16 +1251,21 @@ impl App {
                 remaining_live_keys.insert(key);
             }
         }
+        let now_uid_keys: BTreeMap<TaskUid, TaskKey> = inspection
+            .expected_after
+            .values()
+            .filter_map(|after| Some((uid_of(after.as_ref())?, key_of(after.as_ref())?)))
+            .collect();
         let restored_keys: Vec<TaskKey> = inspection
             .restore
-            .iter()
-            .filter_map(|(path, before)| {
-                let after = inspection.expected_after.get(path).and_then(Option::as_ref);
+            .values()
+            .filter_map(|before| {
                 let restored_uid = uid_of(before.as_ref())?;
-                if uid_of(after).as_ref() == Some(&restored_uid) {
+                let restored_key = key_of(before.as_ref())?;
+                if now_uid_keys.get(&restored_uid) == Some(&restored_key) {
                     return None;
                 }
-                key_of(before.as_ref())
+                Some(restored_key)
             })
             .collect();
         if !restored_keys.is_empty() {
@@ -846,18 +1355,24 @@ impl App {
             .files()
             .filter_map(|file| undone_task(file, &waiting))
             .collect();
-        let preview_token =
-            compute_preview_token(&self.project, command_id, &inspection, &preview_tasks);
-
-        Ok(RemoteUndoPreview {
-            command_id: command_id.clone(),
-            op_id: inspection.op_id,
+        let preview_token = compute_preview_token(
+            &self.project,
+            actor_id,
+            &inspection.command_id,
+            &inspection,
+            &preview_tasks,
+        );
+        let preview = RemoteUndoPreview {
+            command_id: inspection.command_id.clone(),
+            op_id: inspection.op_id.clone(),
             preview_token,
             at: inspection.at,
-            changes: inspection.changes,
+            changes: inspection.changes.clone(),
             keys,
             tasks: preview_tasks,
-        })
+        };
+
+        Ok((git, inspection, preview))
     }
 
     pub fn verify_remote_undo_preview(
