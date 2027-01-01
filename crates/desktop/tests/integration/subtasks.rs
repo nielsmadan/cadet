@@ -821,3 +821,110 @@ fn remote_reparent_during_detach_refreshes_the_open_page(cx: &mut TestAppContext
     let saved = service.load_task_detail("base", &child.uid).unwrap();
     assert_eq!(saved.task.parent, TaskUid::parse(&other.uid));
 }
+
+#[gpui::test]
+fn cross_project_sub_task_removal_follows_the_child_project_rights(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    let parent = create(&service, BASE, "Prepare a guide", None);
+    let child = create(&service, WORK, "Draw a map", Some(&parent));
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait_synced();
+
+    desk.open_task(&parent);
+    desk.wait("the cross-project sub-task", |w| {
+        w.detail_editor()
+            .unwrap()
+            .detail
+            .hierarchy
+            .sub_tasks
+            .iter()
+            .any(|item| item.uid.as_str() == child.uid)
+    });
+    assert!(
+        desk.read(|w| w.model().detail_rights(WORK).parent),
+        "the writable child project allows removing the sub-task link"
+    );
+    assert!(desk.read(|w| w.model().detail_rights(BASE).parent));
+
+    desk.cx.simulate_accessibility_activation();
+    let remove_id = format!("detail-remove-sub-task-{}", child.uid);
+    let link_id = format!("detail-link-{}", child.uid);
+    let tree = a11y::wait_for_tree(&mut desk.cx, "the sub-task controls", |tree| {
+        a11y::find_node(tree, &remove_id).is_some()
+    });
+    assert!(
+        a11y::node_is_actionable(a11y::find_node(&tree, &remove_id).unwrap()),
+        "removal is available while the child project is writable"
+    );
+    assert!(a11y::node_is_actionable(
+        a11y::find_node(&tree, &link_id).unwrap()
+    ));
+
+    machines.set_mode(Mode::WorkBusy);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the child project to be marked unavailable", |w| {
+        w.model().remote_problem(WORK).is_some()
+    });
+    desk.wait("the child project rights to drop", |w| {
+        !w.model().detail_rights(WORK).parent
+    });
+    assert!(
+        desk.read(|w| w.model().detail_rights(BASE).parent),
+        "the parent project keeps its own rights"
+    );
+
+    let tree = a11y::wait_for_tree(&mut desk.cx, "the mixed-rights sub-task controls", |tree| {
+        a11y::find_node(tree, &remove_id).is_some_and(|node| !a11y::node_is_actionable(node))
+    });
+    assert!(
+        !a11y::node_is_actionable(a11y::find_node(&tree, &remove_id).unwrap()),
+        "removal must follow the child project's rights, not the open parent's"
+    );
+    assert!(
+        a11y::node_is_actionable(a11y::find_node(&tree, &link_id).unwrap()),
+        "navigation to the child stays available"
+    );
+    assert!(
+        a11y::node_is_actionable(a11y::find_node(&tree, "detail-delete-btn").unwrap()),
+        "the writable parent keeps its own actions"
+    );
+
+    let child_ref = child.clone();
+    let expected_parent = TaskUid::parse(&parent.uid).unwrap();
+    desk.act(|w, _, cx| {
+        w.request_parent_change(child_ref.clone(), Some(expected_parent), None, cx)
+    });
+    desk.wait("the refusal toast", |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| !toast.is_empty())
+    });
+    desk.wait("the worker to stay idle", |w| w.active_requests() == 0);
+    desk.wait("the sub-task to remain linked", |w| {
+        w.detail_editor()
+            .unwrap()
+            .detail
+            .hierarchy
+            .sub_tasks
+            .iter()
+            .any(|item| item.uid.as_str() == child.uid)
+    });
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    assert!(queue.problems().unwrap().is_empty());
+    assert!(queue.waiting_changes().unwrap().is_empty());
+
+    desk.open_task(&child);
+    desk.wait("the child detail", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.task.uid.as_str() == child.uid)
+    });
+    assert_eq!(
+        desk.read(|w| w.model().detail_rights(WORK)),
+        cadet_desktop::state::DetailRights::NONE
+    );
+}

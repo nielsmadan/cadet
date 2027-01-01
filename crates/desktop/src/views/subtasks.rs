@@ -16,7 +16,7 @@ use super::a11y::{
 use super::detail::section_label;
 use super::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
 use crate::service::{CloseQuestion, Progress, TaskDetailData, TaskRef};
-use crate::state::AppModel;
+use crate::state::{AppModel, DetailRights};
 use crate::theme::CadetPalette;
 use crate::window::CadetWindow;
 
@@ -104,7 +104,7 @@ pub(super) fn section(
     detail: &TaskDetailData,
     model: &AppModel,
     show_finished: bool,
-    blocked: bool,
+    rights: DetailRights,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
@@ -148,7 +148,7 @@ pub(super) fn section(
         "detail-set-parent",
         picker_label,
         picker_aria,
-        !blocked,
+        rights.parent,
         Some(reveal),
         palette,
         move |window, cx| {
@@ -160,7 +160,7 @@ pub(super) fn section(
         "detail-add-sub-task",
         "Add sub-task",
         "Add sub-task",
-        !blocked,
+        rights.create && rights.parent,
         Some(reveal),
         palette,
         move |window, cx| {
@@ -191,7 +191,7 @@ pub(super) fn section(
             &task,
             detail.task.parent.clone(),
             true,
-            blocked,
+            rights.parent,
             reveal,
             palette,
             weak,
@@ -351,7 +351,7 @@ pub(super) fn section(
                 &target,
                 detail.task.uid.clone().into(),
                 false,
-                blocked,
+                model.detail_rights(&target.project_id).parent,
                 reveal,
                 palette,
                 weak,
@@ -437,7 +437,7 @@ fn remove_link(
     target: &TaskRef,
     expected: Option<TaskUid>,
     parent: bool,
-    blocked: bool,
+    enabled: bool,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
@@ -473,7 +473,7 @@ fn remove_link(
             div().id(id.clone()).debug_selector(move || id),
             focus,
             aria_label,
-            !blocked,
+            enabled,
             &palette,
             move |_, cx| {
                 let _ = weak.update(cx, |w, cx| {
@@ -489,8 +489,8 @@ fn remove_link(
         .justify_center()
         .rounded(px(4.))
         .text_color(palette.text_muted)
-        .when(!blocked, |el| el.hover(move |s| s.bg(hover)))
-        .when(blocked, |el| el.opacity(0.45))
+        .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+        .when(!enabled, |el| el.opacity(0.45))
         .child(super::glyphs::svg_icon(
             "icons/x.svg",
             12.,

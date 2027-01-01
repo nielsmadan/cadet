@@ -26,6 +26,7 @@ use gpui_shortcutkit::action::ShortcutAction as _;
 
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::shortcuts::{AppAction, CTX_APP, CTX_DETAIL, DetailAction, ShortcutRuntime};
+use crate::state::DetailRights;
 use crate::theme::CadetPalette;
 use crate::views::a11y::{
     FocusHandlePool, FocusRevealCtx, RevealedFocusState, accessible_button,
@@ -1807,6 +1808,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         cx,
     } = props;
     let is_blocked = blocked.is_some();
+    let rights = model.detail_rights(&task_ref.project_id);
 
     let Some(editor) = editor else {
         return render_loading_detail(task_ref, palette, shortcuts, weak, cx);
@@ -1818,7 +1820,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
 
     let detail = &editor.detail;
     let project_name = project_display_name(&detail.project, Some(&detail.config));
-    let can_undo = detail.can_undo && model.undo_block(&detail.project.id).is_none();
+    let can_undo = !is_blocked && detail.can_undo && model.undo_block(&detail.project.id).is_none();
     let has_markdown_file =
         detail.project.backend == BackendKind::Markdown && detail.file_path.is_some();
 
@@ -1837,7 +1839,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         show_unknown_storage,
         can_undo,
         has_markdown_file,
-        is_blocked,
+        rights,
         stack_toolbar,
         super::sync::task_waiting_accessible(
             model,
@@ -1897,7 +1899,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
     };
     let main_col = render_main_column(
         editor,
-        is_blocked,
+        rights,
         stacked,
         &main_reveal,
         palette,
@@ -1910,7 +1912,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         model,
         project_tasks,
         today,
-        is_blocked,
+        rights,
         stacked,
         &sidebar_reveal,
         palette,
@@ -2080,7 +2082,7 @@ fn render_breadcrumb(
     show_unknown_storage: bool,
     can_undo: bool,
     has_markdown_file: bool,
-    blocked: bool,
+    rights: DetailRights,
     stack_toolbar: bool,
     waiting: Option<AnyElement>,
     palette: &CadetPalette,
@@ -2223,7 +2225,7 @@ fn render_breadcrumb(
         .items_center()
         .when(stack_toolbar, |el| el.w_full().min_w_0().flex_wrap())
         .when(!stack_toolbar, |el| el.flex_shrink_0())
-        .when(can_undo && !blocked, |el| {
+        .when(can_undo, |el| {
             el.child(
                 accessible_button(
                     h_flex()
@@ -2308,7 +2310,7 @@ fn render_breadcrumb(
                     .id("detail-delete-btn")
                     .debug_selector(|| "detail-delete-btn".to_string()),
                 format!("Delete {key_str}"),
-                !blocked,
+                rights.delete,
                 palette,
                 move |window, cx| {
                     let _ = weak_delete.update(cx, |this, cx| {
@@ -2326,10 +2328,10 @@ fn render_breadcrumb(
             .border_1()
             .border_color(palette.danger.alpha(0.35))
             .bg(palette.surface_elevated)
-            .when(!blocked, |el| {
+            .when(rights.delete, |el| {
                 el.hover(|s| s.bg(palette.danger.alpha(0.12)))
             })
-            .when(blocked, |el| el.opacity(0.45))
+            .when(!rights.delete, |el| el.opacity(0.45))
             .child(svg_icon("icons/trash.svg", 12., palette.danger))
             .child(
                 div()
@@ -2799,7 +2801,7 @@ fn render_conflict_banner(
 #[allow(clippy::too_many_arguments)]
 fn render_main_column(
     editor: &DetailEditorState,
-    blocked: bool,
+    rights: DetailRights,
     stacked: bool,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
@@ -2807,7 +2809,7 @@ fn render_main_column(
     weak: &WeakEntity<CadetWindow>,
     cx: &App,
 ) -> AnyElement {
-    let can_edit_body = !blocked || editor.body_dirty;
+    let can_edit_body = rights.edit || editor.body_dirty;
     let body_shortcut =
         shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::ToggleBodyEdit.id(), cx);
     let weak_title_save = weak.clone();
@@ -2859,7 +2861,7 @@ fn render_main_column(
                                     .child(
                                         Input::new(&editor.title_input)
                                             .aria_label("Task title")
-                                            .readonly(blocked && !editor.title_dirty)
+                                            .readonly(!rights.title && !editor.title_dirty)
                                             .appearance(false)
                                             .bordered(false)
                                             .h(px(36.))
@@ -2878,11 +2880,11 @@ fn render_main_column(
                             )
                         })
                         .when(editor.title_dirty, |el| {
-                            let can_save = editor.title_error.is_none() && !blocked;
-                            let unsaved_text = if blocked {
-                                "Unsaved title · saving is off for now"
-                            } else {
+                            let can_save = editor.title_error.is_none() && rights.title;
+                            let unsaved_text = if rights.title {
                                 "Unsaved title"
+                            } else {
+                                "Unsaved title · saving is off for now"
                             };
                             el.child(
                                 h_flex()
@@ -2933,7 +2935,7 @@ fn render_main_column(
                                         "Save Title",
                                         "Save title",
                                         can_save,
-                                        !blocked,
+                                        rights.title,
                                         reveal,
                                         palette,
                                         move |window, cx| {
@@ -3062,7 +3064,7 @@ fn render_main_column(
                                 ),
                         )
                         .child(if editor.body_editing {
-                            let hint_text = if blocked {
+                            let hint_text = if !rights.edit {
                                 "Saving is off for now · Esc for preview"
                             } else {
                                 "⌘Enter to save · Esc for preview"
@@ -3077,7 +3079,7 @@ fn render_main_column(
                                             "detail-body-textarea-wrap",
                                             Textarea::new(&editor.body_textarea)
                                                 .aria_label("Task description")
-                                                .readonly(blocked && !editor.body_dirty)
+                                                .readonly(!rights.edit && !editor.body_dirty)
                                                 .h(px(if stacked { 220. } else { 300. })),
                                         ),
                                     ),
@@ -3149,8 +3151,8 @@ fn render_main_column(
                                                     "detail-body-save-btn",
                                                     "Save",
                                                     "Save description",
-                                                    editor.body_dirty && !blocked,
-                                                    !blocked,
+                                                    editor.body_dirty && rights.edit,
+                                                    rights.edit,
                                                     reveal,
                                                     palette,
                                                     move |window, cx| {
@@ -3259,8 +3261,8 @@ fn render_main_column(
                                                 "detail-preview-save-btn",
                                                 "Save Description",
                                                 "Save description",
-                                                !blocked,
-                                                !blocked,
+                                                rights.edit,
+                                                rights.edit,
                                                 reveal,
                                                 palette,
                                                 move |window, cx| {
@@ -3428,7 +3430,7 @@ fn render_properties_sidebar(
     model: &crate::state::AppModel,
     project_tasks: &[TaskRow],
     today: jiff::civil::Date,
-    blocked: bool,
+    rights: DetailRights,
     stacked: bool,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
@@ -3545,7 +3547,7 @@ fn render_properties_sidebar(
                                         .child(task.state.clone()),
                                 )
                                 .into_any_element(),
-                            !blocked,
+                            rights.state,
                             palette,
                             move |window, cx| {
                                 let _ = weak_state.update(cx, |this, cx| {
@@ -3571,7 +3573,7 @@ fn render_properties_sidebar(
                                         .child(priority_label(&task.priority)),
                                 )
                                 .into_any_element(),
-                            !blocked,
+                            rights.edit,
                             palette,
                             move |window, cx| {
                                 let _ = weak_prio.update(cx, |this, cx| {
@@ -3597,7 +3599,7 @@ fn render_properties_sidebar(
                                         .child(due_label),
                                 )
                                 .into_any_element(),
-                            !blocked,
+                            rights.edit,
                             palette,
                             move |window, cx| {
                                 let _ = weak_due.update(cx, |this, cx| {
@@ -3640,7 +3642,7 @@ fn render_properties_sidebar(
                                                     h_flex().id("detail-edit-tags-btn"),
                                                     focus,
                                                     "Edit tags",
-                                                    !blocked,
+                                                    rights.edit,
                                                     &palette,
                                                     move |window, cx| {
                                                         let _ = weak_tags.update(cx, |this, cx| {
@@ -3656,10 +3658,10 @@ fn render_properties_sidebar(
                                                 .px(px(5.))
                                                 .py(px(2.))
                                                 .rounded(px(4.))
-                                                .when(!blocked, |el| {
+                                                .when(rights.edit, |el| {
                                                     el.hover(move |s| s.bg(palette.surface_hover))
                                                 })
-                                                .when(blocked, |el| el.opacity(0.45))
+                                                .when(!rights.edit, |el| el.opacity(0.45))
                                                 .child(
                                                     div()
                                                         .text_size(px(11.))
@@ -3714,7 +3716,7 @@ fn render_properties_sidebar(
                                                             ),
                                                             focus,
                                                             rm_label,
-                                                            !blocked,
+                                                            rights.edit,
                                                             &palette,
                                                             move |_, cx| {
                                                                 let _ = weak_rm.update(
@@ -3733,12 +3735,12 @@ fn render_properties_sidebar(
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .when(!blocked, |el| {
+                                                        .when(rights.edit, |el| {
                                                             el.hover(move |s| {
                                                                 s.bg(palette.surface_hover)
                                                             })
                                                         })
-                                                        .when(blocked, |el| el.opacity(0.45))
+                                                        .when(!rights.edit, |el| el.opacity(0.45))
                                                         .child(svg_icon(
                                                             "icons/x.svg",
                                                             9.,
@@ -3799,7 +3801,7 @@ fn render_properties_sidebar(
                                             ),
                                             focus,
                                             "Add prerequisite",
-                                            !blocked,
+                                            rights.dependencies,
                                             &palette,
                                             move |window, cx| {
                                                 let _ = weak_add_prereq.update(cx, |this, cx| {
@@ -3815,10 +3817,10 @@ fn render_properties_sidebar(
                                         .border_1()
                                         .border_color(palette.border)
                                         .bg(palette.surface_elevated)
-                                        .when(!blocked, |el| {
+                                        .when(rights.dependencies, |el| {
                                             el.hover(move |s| s.bg(palette.surface_hover))
                                         })
-                                        .when(blocked, |el| el.opacity(0.45))
+                                        .when(!rights.dependencies, |el| el.opacity(0.45))
                                         .child(svg_icon(
                                             "icons/plus.svg",
                                             10.,
@@ -3853,7 +3855,7 @@ fn render_properties_sidebar(
                                             detail,
                                             model,
                                             project_tasks,
-                                            blocked,
+                                            rights,
                                             reveal,
                                             palette,
                                             weak,
@@ -3867,7 +3869,7 @@ fn render_properties_sidebar(
                     detail,
                     model,
                     editor.show_finished,
-                    blocked,
+                    rights,
                     reveal,
                     palette,
                     weak,
@@ -3893,7 +3895,7 @@ fn render_properties_sidebar(
                                     labels.get(name).map_or(name.as_str(), String::as_str),
                                     field_editor,
                                     editor.detail.task.fields.contains_key(name),
-                                    blocked,
+                                    rights.edit,
                                     reveal,
                                     palette,
                                     weak,
@@ -3980,7 +3982,7 @@ fn render_prerequisite_row(
     detail: &TaskDetailData,
     model: &crate::state::AppModel,
     project_tasks: &[TaskRow],
-    blocked: bool,
+    rights: DetailRights,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
@@ -4166,7 +4168,7 @@ fn render_prerequisite_row(
                     div().id(rm_selector).debug_selector(move || rm_id.clone()),
                     focus,
                     rm_label,
-                    !blocked,
+                    rights.dependencies,
                     &palette,
                     move |_, cx| {
                         let _ = weak_rm.update(cx, |this, cx| {
@@ -4180,10 +4182,10 @@ fn render_prerequisite_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!blocked, |el| {
+                .when(rights.dependencies, |el| {
                     el.hover(move |s| s.bg(palette.danger.alpha(0.16)))
                 })
-                .when(blocked, |el| el.opacity(0.45))
+                .when(!rights.dependencies, |el| el.opacity(0.45))
                 .child(svg_icon("icons/x.svg", 11., palette.text_muted))
                 .into_any_element()
             })
@@ -4197,13 +4199,13 @@ fn render_custom_field(
     label: &str,
     field_editor: &CustomFieldEditor,
     has_saved_value: bool,
-    blocked: bool,
+    editable: bool,
     reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
     cx: &App,
 ) -> AnyElement {
-    let readonly = blocked && !field_editor.is_dirty();
+    let readonly = !editable && !field_editor.is_dirty();
     let def = field_editor.def();
     let field_aria_label = if def.required {
         format!("{label} (required)")
@@ -4255,7 +4257,7 @@ fn render_custom_field(
                     div().id(clear_id),
                     focus,
                     clear_label,
-                    !blocked,
+                    editable,
                     &palette,
                     move |window, cx| {
                         let _ = weak_clear.update(cx, |this, cx| {
@@ -4268,10 +4270,10 @@ fn render_custom_field(
                 .rounded(px(3.))
                 .text_size(px(10.))
                 .text_color(palette.text_muted)
-                .when(!blocked, |el| {
+                .when(editable, |el| {
                     el.hover(move |s| s.bg(palette.surface_hover))
                 })
-                .when(blocked, |el| el.opacity(0.45))
+                .when(!editable, |el| el.opacity(0.45))
                 .child("Clear")
                 .into_any_element()
             }))
@@ -4304,7 +4306,7 @@ fn render_custom_field(
                         "Save",
                         format!("Save {label}"),
                         can_save,
-                        !blocked,
+                        editable,
                         reveal,
                         palette,
                         move |window, cx| {
@@ -4341,7 +4343,7 @@ fn render_custom_field(
                         "Save",
                         format!("Save {label}"),
                         true,
-                        !blocked,
+                        editable,
                         reveal,
                         palette,
                         move |window, cx| {
@@ -4368,7 +4370,7 @@ fn render_custom_field(
                     Switch::new(format!("detail-field-bool-{name}"))
                         .accessibility_label(field_aria_label)
                         .checked(value.unwrap_or(false))
-                        .disabled(blocked)
+                        .disabled(!editable)
                         .on_change(move |checked, window, cx| {
                             let val = *checked;
                             let _ = weak_toggle.update(cx, |this, cx| {
@@ -4401,7 +4403,7 @@ fn render_custom_field(
                     h_flex().id(enum_id),
                     focus,
                     enum_label,
-                    !blocked,
+                    editable,
                     &palette,
                     move |window, cx| {
                         let _ = weak_open.update(cx, |this, cx| {
@@ -4418,10 +4420,10 @@ fn render_custom_field(
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
-                .when(!blocked, |el| {
+                .when(editable, |el| {
                     el.hover(move |s| s.bg(palette.surface_hover))
                 })
-                .when(blocked, |el| el.opacity(0.45))
+                .when(!editable, |el| el.opacity(0.45))
                 .child(
                     div()
                         .truncate()
@@ -4480,7 +4482,7 @@ fn render_custom_field(
                                             div().id(rm_id),
                                             focus,
                                             rm_label,
-                                            !blocked,
+                                            editable,
                                             &palette,
                                             move |window, cx| {
                                                 let _ = weak_rm.update(cx, |this, cx| {
@@ -4495,10 +4497,10 @@ fn render_custom_field(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .when(!blocked, |el| {
+                                        .when(editable, |el| {
                                             el.hover(move |s| s.bg(palette.surface_hover))
                                         })
-                                        .when(blocked, |el| el.opacity(0.45))
+                                        .when(!editable, |el| el.opacity(0.45))
                                         .child(svg_icon("icons/x.svg", 9., palette.text_muted))
                                         .into_any_element()
                                     })
@@ -4520,7 +4522,7 @@ fn render_custom_field(
                         "Add",
                         format!("Add item to {label}"),
                         true,
-                        !blocked,
+                        editable,
                         reveal,
                         palette,
                         move |window, cx| {
