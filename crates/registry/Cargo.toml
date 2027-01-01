@@ -2,6 +2,7 @@
 name = "cadet-registry"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 cadet-app = { path = "../app" }

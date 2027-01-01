@@ -2,6 +2,7 @@
 name = "cadet-backend-remote"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 cadet-core = { path = "../core" }

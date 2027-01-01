@@ -419,3 +419,7 @@ workspace version. The resulting files are `cadet-macos-universal`, `cadet-linux
 `cadet-linux-x86_64`, `cadet-server-macos-universal`, `cadet-server-linux-aarch64`,
 `cadet-server-linux-x86_64`, and `SHA256SUMS`. A publishing workflow must also compare those
 versions with the release tag and check each Linux binary on a compatible runner.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
