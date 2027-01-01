@@ -612,6 +612,13 @@ fn nested_state_note_is_neither_listed_nor_offered_for_adoption() {
 #[test]
 fn undo_asks_at_a_terminal() {
     let m = Machine::new();
+    let format_out = |out: &Output| {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        )
+    };
     let answer = |answer: &str| {
         let script = m.path("ask.exp");
         std::fs::write(
@@ -619,11 +626,22 @@ fn undo_asks_at_a_terminal() {
             format!(
                 "set timeout 20\n\
                  spawn $env(CADET_BIN) undo\n\
-                 expect \"take it back?\"\n\
+                 expect {{\n\
+                     \"take it back?\" {{}}\n\
+                     timeout {{puts stderr \"timed out waiting for undo prompt\"; exit 97}}\n\
+                     eof {{puts stderr \"undo exited before asking for confirmation\"; exit 96}}\n\
+                 }}\n\
                  send \"{answer}\\r\"\n\
-                 expect eof\n\
-                 lassign [wait] _ _ _ code\n\
-                 exit $code\n"
+                 expect {{\n\
+                     eof {{}}\n\
+                     timeout {{puts stderr \"undo did not exit after confirmation\"; exit 94}}\n\
+                 }}\n\
+                 set result [wait]\n\
+                 if {{[llength $result] != 4 || [lindex $result 2] != 0}} {{\n\
+                     puts stderr \"unexpected undo wait result: $result\"\n\
+                     exit 93\n\
+                 }}\n\
+                 exit [lindex $result 3]\n"
             ),
         )
         .unwrap();
@@ -642,14 +660,16 @@ fn undo_asks_at_a_terminal() {
     let before = m.notes();
     let no = answer("n");
     let shown = String::from_utf8_lossy(&no.stdout).into_owned();
-    assert!(shown.contains("add T-2: theirs (task T-2)"), "{shown}");
-    assert_eq!(no.status.code(), Some(1), "{shown}");
+    let diag = format_out(&no);
+    assert!(shown.contains("add T-2: theirs (task T-2)"), "{diag}");
+    assert_eq!(no.status.code(), Some(1), "{diag}");
     assert_eq!(m.notes(), before);
 
     let yes = answer("y");
     let shown = String::from_utf8_lossy(&yes.stdout).into_owned();
-    assert!(yes.status.success(), "{shown}");
-    assert!(shown.contains("reverted"), "{shown}");
+    let diag = format_out(&yes);
+    assert!(yes.status.success(), "{diag}");
+    assert!(shown.contains("reverted"), "{diag}");
     assert!(!m.path("tasks/theirs.md").exists());
 
     let raced = Machine::new();
@@ -658,12 +678,28 @@ fn undo_asks_at_a_terminal() {
         &script,
         "set timeout 20\n\
          spawn $env(CADET_BIN) undo\n\
-         expect \"take it back?\"\n\
-         exec $env(CADET_BIN) add raced </dev/null\n\
+         expect {\n\
+             \"take it back?\" {}\n\
+             timeout {puts stderr \"timed out waiting for undo prompt\"; exit 97}\n\
+             eof {puts stderr \"undo exited before asking for confirmation\"; exit 96}\n\
+         }\n\
+         # Keep stderr in the pipe so Tcl does not need a temporary file.\n\
+         if {[catch {exec $env(CADET_BIN) add raced </dev/null 2>@1} add_out]} {\n\
+             puts stderr \"intervening add failed: $add_out\"\n\
+             exit 95\n\
+         }\n\
+         puts stdout $add_out\n\
          send \"y\\r\"\n\
-         expect eof\n\
-         lassign [wait] _ _ _ code\n\
-         exit $code\n",
+         expect {\n\
+             eof {}\n\
+             timeout {puts stderr \"undo did not exit after confirmation\"; exit 94}\n\
+         }\n\
+         set result [wait]\n\
+         if {[llength $result] != 4 || [lindex $result 2] != 0} {\n\
+             puts stderr \"unexpected undo wait result: $result\"\n\
+             exit 93\n\
+         }\n\
+         exit [lindex $result 3]\n",
     )
     .unwrap();
     let mut expect = Command::new("/usr/bin/expect");
@@ -675,8 +711,9 @@ fn undo_asks_at_a_terminal() {
         .output()
         .unwrap();
     let shown = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert_eq!(out.status.code(), Some(1), "{shown}");
-    assert!(shown.contains("is not the last change"), "{shown}");
+    let diag = format_out(&out);
+    assert_eq!(out.status.code(), Some(1), "{diag}");
+    assert!(shown.contains("is not the last change"), "{diag}");
     assert!(raced.path("tasks/theirs.md").exists());
     assert!(raced.path("tasks/raced.md").exists());
 }
