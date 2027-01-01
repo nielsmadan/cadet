@@ -2746,6 +2746,7 @@ impl Render for QuickCreateView {
                                     "Remove",
                                     remove_parent_aria,
                                     !self.is_submitting,
+                                    None,
                                     &palette,
                                     move |window, cx| {
                                         let _ = weak.update(cx, |form, cx| {

@@ -104,9 +104,12 @@ pub(crate) fn task_waiting_accessible(
     palette: &CadetPalette,
 ) -> Option<AnyElement> {
     let label = task_waiting_label(model, project, uid, snapshot)?;
+    let node_id = id();
+    let selector = node_id.clone();
     Some(
         div()
-            .id(id())
+            .id(node_id)
+            .debug_selector(move || selector.clone())
             .role(gpui::Role::Label)
             .aria_value(label)
             .flex_shrink_0()
@@ -747,6 +750,7 @@ fn problem_card(
             other_version,
             available_width,
             max_body_height,
+            focus_reveal: None,
             palette,
             weak: weak.clone(),
         }))

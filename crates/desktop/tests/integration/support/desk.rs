@@ -41,7 +41,7 @@ pub fn draft(title: &str) -> CreateDraft {
     }
 }
 
-fn intern_selector(id: &str) -> &'static str {
+pub fn intern_selector(id: &str) -> &'static str {
     static INTERNED: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<&'static str>>,
     > = std::sync::OnceLock::new();
