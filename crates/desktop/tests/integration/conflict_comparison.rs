@@ -110,6 +110,12 @@ fn wait_selector(desk: &mut Desk, what: &str, id: &str) {
     desk.wait_control_for(what, id, Duration::from_secs(15));
 }
 
+fn wait_idle(desk: &mut Desk, what: &str) {
+    desk.wait(what, |view| {
+        view.active_requests() == 0 && view.model().sources.iter().all(|state| !state.asking)
+    });
+}
+
 fn own_markdown_file(machines: &Machines) -> PathBuf {
     std::fs::read_dir(machines.root().join(OWN))
         .unwrap()
@@ -1053,6 +1059,7 @@ fn remote_detail_conflict_retries_after_server_outage_without_hanging(cx: &mut T
             "remote detail conflict available before outage",
             "detail-conflict-other-available",
         );
+        wait_idle(&mut desk, "pre-outage refresh settled");
 
         machines.stop();
         if legacy {
@@ -1065,6 +1072,11 @@ fn remote_detail_conflict_retries_after_server_outage_without_hanging(cx: &mut T
                 cx.notify();
             });
             desk.click("detail-conflict-retry-btn");
+            desk.wait("legacy retry replaces synthetic error", |view| {
+                view.detail_editor()
+                    .and_then(|editor| editor.conflict_load_error.as_deref())
+                    .is_some_and(|err| err != "server unreachable")
+            });
         } else {
             desk.act(|view, _, cx| view.request_refresh_project(WORK, cx));
         }
@@ -1073,6 +1085,7 @@ fn remote_detail_conflict_retries_after_server_outage_without_hanging(cx: &mut T
             "remote detail conflict cleared to error during outage",
             "detail-conflict-other-error",
         );
+        wait_idle(&mut desk, "outage error requests settled");
         assert!(has_bounds(&mut desk, "detail-conflict-retry-btn"));
         set_clipboard(&desk, "sentinel-remote-outage");
         desk.click("detail-conflict-copy-other");
@@ -1089,6 +1102,7 @@ fn remote_detail_conflict_retries_after_server_outage_without_hanging(cx: &mut T
             "retry while still offline returns to error",
             "detail-conflict-other-error",
         );
+        wait_idle(&mut desk, "offline retry settled");
         assert!(has_bounds(&mut desk, "detail-conflict-retry-btn"));
 
         machines.restart();
@@ -1107,6 +1121,7 @@ fn remote_detail_conflict_retries_after_server_outage_without_hanging(cx: &mut T
             "retry after server restart loads fresh version",
             "detail-conflict-other-available",
         );
+        wait_idle(&mut desk, "recovery retry settled");
         assert!(desk.read(|view| {
             let editor = view.detail_editor().unwrap();
             editor.conflict.is_some() && editor.is_dirty()
