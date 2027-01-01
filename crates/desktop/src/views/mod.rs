@@ -23,23 +23,27 @@ pub(crate) fn field_display_name<'a>(config: Option<&'a ProjectConfig>, name: &'
         .map_or(name, cadet_core::FieldDef::display_name)
 }
 
-// A display name several fields share gains its key in parentheses; one equal to its own key stays.
 pub(crate) fn disambiguated_display_names<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> BTreeMap<String, String> {
     let entries: Vec<(&str, &str)> = entries.into_iter().collect();
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, display) in &entries {
-        *counts.entry(display).or_default() += 1;
+        *counts.entry((*display).to_owned()).or_default() += 1;
     }
     entries
         .into_iter()
         .map(|(name, display)| {
-            let text = if counts[display] > 1 && display != name {
-                format!("{display} ({name})")
-            } else {
-                display.to_string()
-            };
+            let mut text = display.to_string();
+            if counts[display] > 1 && display != name {
+                text = format!("{display} ({name})");
+                let mut suffix = 2;
+                while counts.contains_key(&text) {
+                    text = format!("{display} ({name}) {suffix}");
+                    suffix += 1;
+                }
+                counts.insert(text.clone(), 1);
+            }
             (name.to_string(), text)
         })
         .collect()
@@ -71,6 +75,20 @@ mod tests {
         assert_eq!(qualified["risk_low"], "Risk (risk_low)");
         assert_eq!(qualified["risk"], "risk");
         assert_eq!(qualified["hazard"], "risk (hazard)");
+    }
+
+    #[test]
+    fn generated_labels_leave_existing_display_names_available() {
+        let qualified = disambiguated_display_names([
+            ("risk_high", "Risk"),
+            ("risk_low", "Risk"),
+            ("summary", "Risk (risk_high)"),
+            ("extra", "Risk (risk_high) 2"),
+        ]);
+        assert_eq!(qualified["risk_high"], "Risk (risk_high) 3");
+        assert_eq!(qualified["risk_low"], "Risk (risk_low)");
+        assert_eq!(qualified["summary"], "Risk (risk_high)");
+        assert_eq!(qualified["extra"], "Risk (risk_high) 2");
     }
 
     #[test]
