@@ -50,6 +50,7 @@ pub(crate) fn project_config(mirror: &Mirror, id: &str) -> Option<ProjectConfig>
                 ty: ty.clone(),
                 required: false,
                 default: None,
+                label: None,
             })
             .collect(),
         require_hold_reason: false,

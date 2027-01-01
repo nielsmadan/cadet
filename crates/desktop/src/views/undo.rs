@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use cadet_app::{UndoEffect, UndoneChange, UndoneTask};
@@ -26,7 +27,7 @@ fn joined(parts: &[String]) -> String {
     }
 }
 
-fn effect_on(task: &UndoneTask) -> String {
+fn effect_on(task: &UndoneTask, field_labels: &BTreeMap<String, String>) -> String {
     let name = format!("{} “{}”", task.key, task.title);
     let UndoEffect::Changed { values, body } = &task.effect else {
         return match task.effect {
@@ -42,12 +43,17 @@ fn effect_on(task: &UndoneTask) -> String {
     } else {
         name
     };
-    let values = values.iter().map(|(field, value)| match value.as_str() {
-        "" => format!("no {field}"),
-        value if value.contains('\n') || value.chars().count() > LONGEST_VALUE => {
-            format!("its earlier {field}")
+    let values = values.iter().map(|(field, value)| {
+        let field = field_labels
+            .get(field)
+            .map_or(field.as_str(), String::as_str);
+        match value.as_str() {
+            "" => format!("no {field}"),
+            value if value.contains('\n') || value.chars().count() > LONGEST_VALUE => {
+                format!("its earlier {field}")
+            }
+            value => format!("{field} “{value}”"),
         }
-        value => format!("{field} “{value}”"),
     });
     let text = body.then(|| "its earlier text".to_string());
     let parts: Vec<String> = values.chain(text).collect();
@@ -57,13 +63,17 @@ fn effect_on(task: &UndoneTask) -> String {
     }
 }
 
-fn effects(change: &UndoneChange) -> Vec<String> {
+fn effects(change: &UndoneChange, field_labels: &BTreeMap<String, String>) -> Vec<String> {
     let left = change.tasks.len().saturating_sub(MOST_TASKS);
     let more = (left > 0).then(|| match left {
         1 => "1 more task goes back too".to_string(),
         left => format!("{left} more tasks go back too"),
     });
-    let shown = change.tasks.iter().take(MOST_TASKS).map(effect_on);
+    let shown = change
+        .tasks
+        .iter()
+        .take(MOST_TASKS)
+        .map(|task| effect_on(task, field_labels));
     shown.chain(more).collect()
 }
 
@@ -85,7 +95,7 @@ pub fn undone_message(outcome: &UndoOutcome) -> String {
     let done = format!(
         "Took back “{}”{suffix}. {}.",
         outcome.change.changes.join("; "),
-        effects(&outcome.change).join(". ")
+        effects(&outcome.change, &outcome.field_labels).join(". ")
     );
     match &outcome.not_refreshed {
         Some(reason) => format!("{done} The list could not be refreshed: {reason}"),
@@ -111,7 +121,10 @@ impl UndoQuestion {
         if let Some(remote) = &self.remote {
             let signed_in = format!("Signed in as {}.", remote.actor_id);
             let change = format!("The change: {}.", recorded(&self.change));
-            let after = format!("Afterwards: {}.", effects(&self.change).join(". "));
+            let after = format!(
+                "Afterwards: {}.",
+                effects(&self.change, &self.field_labels).join(". ")
+            );
             return vec![signed_in, change, after];
         }
         let origin = (self.refusal.is_none() && !self.made_here).then(|| {
@@ -136,7 +149,10 @@ impl UndoQuestion {
             None => "The change:",
         };
         let change = format!("{lead} {}.", recorded(&self.change));
-        let after = format!("Afterwards: {}.", effects(&self.change).join(". "));
+        let after = format!(
+            "Afterwards: {}.",
+            effects(&self.change, &self.field_labels).join(". ")
+        );
         reason
             .into_iter()
             .chain(origin)
@@ -345,7 +361,7 @@ mod tests {
             newer_version: 0,
         };
         assert_eq!(
-            effects(&change),
+            effects(&change, &BTreeMap::new()),
             [
                 "T-1 “task 1” is back",
                 "T-2 “task 2” has no due, owner “kim”, its earlier title and its earlier text again",
@@ -383,6 +399,7 @@ mod tests {
                 op_id: "0123456789abcdef".into(),
                 preview_token: "fedcba9876543210".into(),
             }),
+            field_labels: BTreeMap::new(),
         };
         assert_eq!(
             question.headline(),
@@ -427,6 +444,7 @@ mod tests {
             snapshot,
             changed: Vec::new(),
             confirmed_after_lost_reply: false,
+            field_labels: BTreeMap::new(),
         };
         assert_eq!(
             undone_message(&outcome),
@@ -449,7 +467,10 @@ mod tests {
                 body: false,
             },
         };
-        assert_eq!(effect_on(&title_only), "WRK-1 has title “Previous” again");
+        assert_eq!(
+            effect_on(&title_only, &BTreeMap::new()),
+            "WRK-1 has title “Previous” again"
+        );
 
         let title_and_state = UndoneTask {
             key: cadet_core::TaskKey::new("WRK".to_string(), 1),
@@ -463,7 +484,7 @@ mod tests {
             },
         };
         assert_eq!(
-            effect_on(&title_and_state),
+            effect_on(&title_and_state, &BTreeMap::new()),
             "WRK-1 has state “todo” and title “Previous” again"
         );
 
@@ -477,7 +498,7 @@ mod tests {
             },
         };
         assert_eq!(
-            effect_on(&long_title_change),
+            effect_on(&long_title_change, &BTreeMap::new()),
             "WRK-1 has its earlier title again"
         );
 
@@ -490,7 +511,7 @@ mod tests {
             },
         };
         assert_eq!(
-            effect_on(&state_only),
+            effect_on(&state_only, &BTreeMap::new()),
             "WRK-1 “Previous” has state “todo” again"
         );
 
@@ -499,6 +520,9 @@ mod tests {
             title: "Previous".into(),
             effect: UndoEffect::Removed,
         };
-        assert_eq!(effect_on(&removed), "WRK-1 “Previous” is removed again");
+        assert_eq!(
+            effect_on(&removed, &BTreeMap::new()),
+            "WRK-1 “Previous” is removed again"
+        );
     }
 }

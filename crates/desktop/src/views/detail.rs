@@ -41,6 +41,7 @@ use crate::views::glyphs::{
     StatusCategory, format_due_label, kbd_hint, priority_icon, priority_label,
     project_backend_pill_for, project_monogram, state_status_category, status_glyph, svg_icon,
 };
+use crate::views::qualified_display_name_map;
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
 use crate::window::CadetWindow;
 
@@ -1407,7 +1408,12 @@ impl DetailEditorState {
             .map(|(name, _)| name.clone())
             .collect();
 
+        let qualified = qualified_display_name_map(&self.detail.config);
         for name in field_names {
+            let label = qualified
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| name.clone());
             match self.custom_fields.get(&name) {
                 Some(CustomFieldEditor::Input { def, input, .. }) => {
                     let raw = input.read(cx).value().to_string();
@@ -1423,7 +1429,7 @@ impl DetailEditorState {
                             if let Some(editor) = self.custom_fields.get_mut(&name) {
                                 editor.set_error(Some(err.clone()));
                             }
-                            return Err(format!("{name}: {err}"));
+                            return Err(format!("{label}: {err}"));
                         }
                     }
                 }
@@ -1441,7 +1447,7 @@ impl DetailEditorState {
                             if let Some(editor) = self.custom_fields.get_mut(&name) {
                                 editor.set_error(Some(err.clone()));
                             }
-                            return Err(format!("{name}: {err}"));
+                            return Err(format!("{label}: {err}"));
                         }
                     }
                 }
@@ -1464,7 +1470,7 @@ impl DetailEditorState {
                             if let Some(editor) = self.custom_fields.get_mut(&name) {
                                 editor.set_error(Some(err.clone()));
                             }
-                            return Err(format!("{name}: {err}"));
+                            return Err(format!("{label}: {err}"));
                         }
                     }
                 }
@@ -1487,7 +1493,7 @@ impl DetailEditorState {
                             if let Some(editor) = self.custom_fields.get_mut(&name) {
                                 editor.set_error(Some(err.clone()));
                             }
-                            return Err(format!("{name}: {err}"));
+                            return Err(format!("{label}: {err}"));
                         }
                     }
                 }
@@ -1505,7 +1511,7 @@ impl DetailEditorState {
                             if let Some(editor) = self.custom_fields.get_mut(&name) {
                                 editor.set_error(Some(err.clone()));
                             }
-                            return Err(format!("{name}: {err}"));
+                            return Err(format!("{label}: {err}"));
                         }
                         if let Some(editor) = self.custom_fields.get_mut(&name) {
                             editor.set_error(None);
@@ -1555,7 +1561,13 @@ impl DetailEditorState {
                 let raw = textarea.read(cx).value().to_string();
                 (parse_field_input(def, &raw), Some(raw))
             }
-            _ => return Err(format!("field `{name}` is not text-editable")),
+            _ => {
+                let label = qualified_display_name_map(&self.detail.config)
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
+                return Err(format!("field `{label}` is not text-editable"));
+            }
         };
 
         match parsed {
@@ -2363,7 +2375,7 @@ fn build_detail_comparison_fields(
         let other_title = task_field_content(other_task, &TaskField::Title);
         if editor.title_dirty || mine_title != other_title {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Title),
+                label: task_field_label(&TaskField::Title, Some(&editor.detail.config)),
                 mine: mine_title.clone(),
                 other: Some(other_title),
             });
@@ -2371,7 +2383,7 @@ fn build_detail_comparison_fields(
         let other_body = task_field_content(other_task, &TaskField::Description);
         if editor.body_dirty || mine_body != other_body {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Description),
+                label: task_field_label(&TaskField::Description, Some(&editor.detail.config)),
                 mine: mine_body.clone(),
                 other: Some(other_body),
             });
@@ -2388,7 +2400,7 @@ fn build_detail_comparison_fields(
             let other_val = task_field_content(other_task, &field);
             if mine_val != other_val {
                 fields.push(ComparisonField {
-                    label: task_field_label(&field),
+                    label: task_field_label(&field, Some(&editor.detail.config)),
                     mine: mine_val,
                     other: Some(other_val),
                 });
@@ -2412,7 +2424,12 @@ fn build_detail_comparison_fields(
                 custom_names.push(name.clone());
             }
         }
+        let qualified = qualified_display_name_map(&editor.detail.config);
         for name in custom_names {
+            let display = qualified
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| name.clone());
             let is_dirty = editor
                 .custom_fields
                 .get(&name)
@@ -2424,7 +2441,7 @@ fn build_detail_comparison_fields(
             let other_val = task_field_content(other_task, &TaskField::Custom(name.clone()));
             if is_dirty || mine_val != other_val {
                 fields.push(ComparisonField {
-                    label: name,
+                    label: display,
                     mine: mine_val,
                     other: Some(other_val),
                 });
@@ -2432,14 +2449,14 @@ fn build_detail_comparison_fields(
         }
         if fields.is_empty() {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Title),
+                label: task_field_label(&TaskField::Title, Some(&editor.detail.config)),
                 mine: mine_title,
                 other: Some(task_field_content(other_task, &TaskField::Title)),
             });
             let other_body = task_field_content(other_task, &TaskField::Description);
             if mine_body != FieldContent::Empty || other_body != FieldContent::Empty {
                 fields.push(ComparisonField {
-                    label: task_field_label(&TaskField::Description),
+                    label: task_field_label(&TaskField::Description, Some(&editor.detail.config)),
                     mine: mine_body,
                     other: Some(other_body),
                 });
@@ -2448,18 +2465,19 @@ fn build_detail_comparison_fields(
     } else {
         if editor.title_dirty {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Title),
+                label: task_field_label(&TaskField::Title, Some(&editor.detail.config)),
                 mine: mine_title.clone(),
                 other: None,
             });
         }
         if editor.body_dirty {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Description),
+                label: task_field_label(&TaskField::Description, Some(&editor.detail.config)),
                 mine: mine_body.clone(),
                 other: None,
             });
         }
+        let qualified = qualified_display_name_map(&editor.detail.config);
         let mut seen_custom = BTreeSet::new();
         for def in &editor.detail.config.fields {
             seen_custom.insert(def.name.as_str());
@@ -2467,7 +2485,10 @@ fn build_detail_comparison_fields(
                 && ed.is_dirty()
             {
                 fields.push(ComparisonField {
-                    label: def.name.clone(),
+                    label: qualified
+                        .get(&def.name)
+                        .cloned()
+                        .unwrap_or_else(|| def.name.clone()),
                     mine: ed.current_content(cx),
                     other: None,
                 });
@@ -2476,7 +2497,7 @@ fn build_detail_comparison_fields(
         for (name, ed) in &editor.custom_fields {
             if !seen_custom.contains(name.as_str()) && ed.is_dirty() {
                 fields.push(ComparisonField {
-                    label: name.clone(),
+                    label: qualified.get(name).cloned().unwrap_or_else(|| name.clone()),
                     mine: ed.current_content(cx),
                     other: None,
                 });
@@ -2484,13 +2505,13 @@ fn build_detail_comparison_fields(
         }
         if fields.is_empty() {
             fields.push(ComparisonField {
-                label: task_field_label(&TaskField::Title),
+                label: task_field_label(&TaskField::Title, Some(&editor.detail.config)),
                 mine: mine_title,
                 other: None,
             });
             if mine_body != FieldContent::Empty {
                 fields.push(ComparisonField {
-                    label: task_field_label(&TaskField::Description),
+                    label: task_field_label(&TaskField::Description, Some(&editor.detail.config)),
                     mine: mine_body,
                     other: None,
                 });
@@ -3852,6 +3873,7 @@ fn render_properties_sidebar(
                     weak,
                 ))
                 .when(!editor.custom_fields.is_empty(), |el| {
+                    let labels = qualified_display_name_map(&editor.detail.config);
                     el.child(
                         v_flex()
                             .w_full()
@@ -3868,6 +3890,7 @@ fn render_properties_sidebar(
                             .children(editor.custom_fields.iter().map(|(name, field_editor)| {
                                 render_custom_field(
                                     name,
+                                    labels.get(name).map_or(name.as_str(), String::as_str),
                                     field_editor,
                                     editor.detail.task.fields.contains_key(name),
                                     blocked,
@@ -4171,6 +4194,7 @@ fn render_prerequisite_row(
 #[allow(clippy::too_many_arguments)]
 fn render_custom_field(
     name: &str,
+    label: &str,
     field_editor: &CustomFieldEditor,
     has_saved_value: bool,
     blocked: bool,
@@ -4182,9 +4206,9 @@ fn render_custom_field(
     let readonly = blocked && !field_editor.is_dirty();
     let def = field_editor.def();
     let field_aria_label = if def.required {
-        format!("{name} (required)")
+        format!("{label} (required)")
     } else {
-        name.to_string()
+        label.to_string()
     };
     let can_clear = !def.required
         && (has_saved_value
@@ -4211,7 +4235,7 @@ fn render_custom_field(
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
-                        .child(name.to_string()),
+                        .child(label.to_string()),
                 )
                 .when(def.required, |el| {
                     el.child(
@@ -4224,7 +4248,7 @@ fn render_custom_field(
         )
         .when(can_clear, |el| {
             let clear_id = format!("detail-field-clear-{name}");
-            let clear_label = format!("Clear {name}");
+            let clear_label = format!("Clear {label}");
             let palette = *palette;
             el.child(reveal.control(clear_id.clone(), move |focus| {
                 accessible_button_with_focus(
@@ -4278,7 +4302,7 @@ fn render_custom_field(
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-save-{name}"),
                         "Save",
-                        format!("Save {name}"),
+                        format!("Save {label}"),
                         can_save,
                         !blocked,
                         reveal,
@@ -4315,7 +4339,7 @@ fn render_custom_field(
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-save-{name}"),
                         "Save",
-                        format!("Save {name}"),
+                        format!("Save {label}"),
                         true,
                         !blocked,
                         reveal,
@@ -4449,7 +4473,7 @@ fn render_custom_field(
                                 )
                                 .child({
                                     let rm_id = format!("detail-field-{name}-rm-{idx}-{item}");
-                                    let rm_label = format!("Remove {item} from {name}");
+                                    let rm_label = format!("Remove {item} from {label}");
                                     let palette = *palette;
                                     reveal.control(rm_id.clone(), move |focus| {
                                         accessible_button_with_focus(
@@ -4494,7 +4518,7 @@ fn render_custom_field(
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-add-{name}"),
                         "Add",
-                        format!("Add item to {name}"),
+                        format!("Add item to {label}"),
                         true,
                         !blocked,
                         reveal,
@@ -5256,6 +5280,7 @@ mod tests {
             ty,
             required,
             default: None,
+            label: None,
         }
     }
 

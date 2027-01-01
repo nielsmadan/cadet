@@ -1,3 +1,4 @@
+pub mod a11y;
 pub mod desk;
 pub mod preferences;
 

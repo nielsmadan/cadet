@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use cadet_core::{Task, merge::TaskField};
+use crate::views::field_display_name;
+use cadet_core::{ProjectConfig, Task, merge::TaskField};
 use gpui::{
     AnyElement, ClipboardItem, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
@@ -126,7 +127,7 @@ pub struct ConflictComparisonProps<'a> {
     pub weak: WeakEntity<CadetWindow>,
 }
 
-pub fn task_field_label(field: &TaskField) -> String {
+pub fn task_field_label(field: &TaskField, config: Option<&ProjectConfig>) -> String {
     match field {
         TaskField::Title => "Title".into(),
         TaskField::Description => "Description".into(),
@@ -136,7 +137,7 @@ pub fn task_field_label(field: &TaskField) -> String {
         TaskField::Tags => "Tags".into(),
         TaskField::Prerequisites => "Prerequisites".into(),
         TaskField::Parent => "Parent".into(),
-        TaskField::Custom(name) => name.clone(),
+        TaskField::Custom(name) => field_display_name(config, name).to_string(),
     }
 }
 

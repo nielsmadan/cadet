@@ -19,6 +19,7 @@ use crate::views::a11y::{
     accessible_primary_button, accessible_toggle, activates_task_row, focus_ring,
     interactive_control, live_alert, live_status,
 };
+use crate::views::field_display_name;
 use crate::views::glyphs::{
     due_color, format_due_label, kbd_hint, priority_label, priority_list_mark,
     project_backend_pill_for, project_monogram, state_status_category, status_glyph, svg_icon,
@@ -1074,7 +1075,13 @@ fn render_group_header(
     .into_any_element()
 }
 
-fn field_chip(uid: &str, name: &str, value: &str, palette: &CadetPalette) -> AnyElement {
+fn field_chip(
+    uid: &str,
+    name: &str,
+    label: &str,
+    value: &str,
+    palette: &CadetPalette,
+) -> AnyElement {
     let selector = format!("task-field-{uid}-{name}");
     h_flex()
         .debug_selector(move || selector)
@@ -1095,7 +1102,7 @@ fn field_chip(uid: &str, name: &str, value: &str, palette: &CadetPalette) -> Any
                 .min_w_0()
                 .truncate()
                 .text_color(palette.text_muted)
-                .child(format!("{name}:")),
+                .child(format!("{label}:")),
         )
         .child(
             div()
@@ -1152,7 +1159,15 @@ fn render_task_row(
     let field_values = items.values(row);
     let field_chips: Vec<AnyElement> = field_values
         .iter()
-        .map(|(name, value)| field_chip(&row.summary.uid, name, value, palette))
+        .map(|(name, value)| {
+            field_chip(
+                &row.summary.uid,
+                name,
+                field_display_name(cfg, name),
+                value,
+                palette,
+            )
+        })
         .collect();
     let (inline_chips, chips_below) = if fields_beside_title {
         (field_chips, Vec::new())
@@ -1239,7 +1254,8 @@ fn render_task_row(
         row_aria_label.push_str(&format!(", tags {}", tags.join(", ")));
     }
     for (name, value) in &field_values {
-        row_aria_label.push_str(&format!(", {name}: {value}"));
+        let label = field_display_name(cfg, name);
+        row_aria_label.push_str(&format!(", {label}: {value}"));
     }
 
     let item_id = format!("task-item-{}-{}", row.project_id, row.summary.uid);
