@@ -4038,3 +4038,880 @@ fn sync_conflict_comparison_keyboard_a11y_disabled_retry_and_stale_guards(cx: &m
     );
     let _ = tab_until(&mut desk.cx, &copy_mine_id, true);
 }
+
+fn open_sized_window(
+    home: PathBuf,
+    window_size: gpui::Size<gpui::Pixels>,
+    cx: &mut TestAppContext,
+) -> (Entity<CadetWindow>, VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let config = DesktopConfig {
+        cadet_home: home,
+        enable_global_hotkeys: false,
+        enable_watcher: false,
+        watcher_poll_interval: None,
+    };
+    let mut slot = None;
+    let window = cx.open_window(window_size, |window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = slot.unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.simulate_accessibility_activation();
+    wait_for(&mut vcx, &view, |w| {
+        w.model().workspace_loaded && w.active_requests() == 0
+    });
+    draw(&mut vcx);
+    (view, vcx)
+}
+
+fn resize_window(vcx: &mut VisualTestContext, size: gpui::Size<gpui::Pixels>) {
+    vcx.update(|window, cx| {
+        window.resize(size);
+        window.bounds_changed(cx);
+        let _ = window.draw(cx);
+        assert_eq!(window.viewport_size(), size);
+    });
+    draw(vcx);
+}
+
+fn bounds_of(vcx: &mut VisualTestContext, id: &str) -> gpui::Bounds<gpui::Pixels> {
+    draw(vcx);
+    vcx.debug_bounds(crate::support::desk::intern_selector(id))
+        .unwrap_or_else(|| panic!("expected bounds for `{id}`"))
+}
+
+fn assert_no_overlap(
+    a_id: &str,
+    a: gpui::Bounds<gpui::Pixels>,
+    b_id: &str,
+    b: gpui::Bounds<gpui::Pixels>,
+) {
+    let x_overlap = a.left() < b.right() && b.left() < a.right();
+    let y_overlap = a.top() < b.bottom() && b.top() < a.bottom();
+    assert!(
+        !(x_overlap && y_overlap),
+        "`{a_id}` ({a:?}) overlaps `{b_id}` ({b:?})"
+    );
+}
+
+#[gpui::test]
+fn detail_narrow_window_stacks_toolbar_and_editor_without_overlap_and_preserves_tab_order(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, home) = seed_workspace();
+    let svc = CadetService::new(home.clone());
+    let first_uid = svc
+        .load_project("alpha", today())
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|t| t.summary.key.to_string() == "ALP-1")
+        .unwrap()
+        .summary
+        .uid;
+    svc.change_task(
+        "alpha",
+        &first_uid,
+        cadet_app::TaskChanges {
+            body: Some(
+                "Prepare checklist\nConfirm staging backup\nVerify checksums\nNotify channel"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+        &Default::default(),
+        today(),
+    )
+    .unwrap();
+
+    let viewport = gpui::size(px(640.), px(480.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view
+        .read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.summary.key.to_string() == "ALP-1")
+                .map(cadet_desktop::state::AppModel::task_ref)
+        })
+        .expect("ALP-1");
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    let toolbar = bounds_of(&mut vcx, "detail-breadcrumb");
+    let back = bounds_of(&mut vcx, "detail-back-btn");
+    let proj = bounds_of(&mut vcx, "detail-project-label");
+    let copy_key = bounds_of(&mut vcx, "detail-copy-key-btn");
+    let undo_btn = bounds_of(&mut vcx, "detail-undo-project-btn");
+    let open_editor = bounds_of(&mut vcx, "detail-open-editor-btn");
+    let delete_btn = bounds_of(&mut vcx, "detail-delete-btn");
+
+    for (id, rect) in [
+        ("detail-back-btn", back),
+        ("detail-project-label", proj),
+        ("detail-copy-key-btn", copy_key),
+        ("detail-undo-project-btn", undo_btn),
+        ("detail-open-editor-btn", open_editor),
+        ("detail-delete-btn", delete_btn),
+    ] {
+        assert!(
+            rect.left() >= toolbar.left()
+                && rect.right() <= toolbar.right()
+                && rect.right() <= viewport.width
+                && rect.top() >= toolbar.top()
+                && rect.bottom() <= toolbar.bottom(),
+            "`{id}` ({rect:?}) exceeded toolbar ({toolbar:?}) or viewport ({viewport:?})"
+        );
+    }
+
+    for (lid, lrect) in [
+        ("detail-back-btn", back),
+        ("detail-project-label", proj),
+        ("detail-copy-key-btn", copy_key),
+    ] {
+        for (rid, rrect) in [
+            ("detail-undo-project-btn", undo_btn),
+            ("detail-open-editor-btn", open_editor),
+            ("detail-delete-btn", delete_btn),
+        ] {
+            assert_no_overlap(lid, lrect, rid, rrect);
+        }
+    }
+
+    let body = bounds_of(&mut vcx, "detail-body");
+    let main_col = bounds_of(&mut vcx, "detail-main-scroll");
+    let sidebar = bounds_of(&mut vcx, "detail-sidebar-scroll");
+    let title_wrap = bounds_of(&mut vcx, "detail-title-wrapper");
+    let preview_btn = bounds_of(&mut vcx, "detail-body-preview-btn");
+    let edit_btn = bounds_of(&mut vcx, "detail-body-edit-btn");
+
+    assert!(
+        sidebar.top() >= main_col.bottom() - px(1.),
+        "Properties sidebar ({sidebar:?}) must stack below main column ({main_col:?}) at 640x480"
+    );
+    assert!(
+        title_wrap.size.width >= px(300.),
+        "title input must stay readable at 640x480, got {title_wrap:?}"
+    );
+    assert!(
+        preview_btn.right() <= body.right() && edit_btn.right() <= body.right(),
+        "Preview/Edit controls must fit inside body ({body:?}); preview={preview_btn:?} edit={edit_btn:?}"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-back-btn", false);
+    let _ = tab_until(&mut vcx, "detail-copy-key-btn", false);
+    let _ = tab_until(&mut vcx, "detail-undo-project-btn", false);
+    let _ = tab_until(&mut vcx, "detail-open-editor-btn", false);
+    let _ = tab_until(&mut vcx, "detail-delete-btn", false);
+    let _ = tab_until(&mut vcx, "detail-body-preview-btn", false);
+    let _ = tab_until(&mut vcx, "detail-body-edit-btn", false);
+    let prop_state = tab_until(&mut vcx, "detail-prop-state", false);
+    assert_eq!(prop_state["aria"]["label"], "State: todo");
+    let state_rect = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        state_rect.top() >= body.top() && state_rect.bottom() <= body.bottom(),
+        "focused State property ({state_rect:?}) must be scrolled into view inside body ({body:?})"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-body-edit-btn", true);
+    let edit_rect = bounds_of(&mut vcx, "detail-body-edit-btn");
+    assert!(
+        edit_rect.top() >= body.top() && edit_rect.bottom() <= body.bottom(),
+        "Shift-Tab back to Edit ({edit_rect:?}) must stay visible inside body ({body:?})"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-prop-state", false);
+    resize_window(&mut vcx, gpui::size(px(1080.), px(720.)));
+    let wide_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&wide_tree).and_then(element_name),
+        Some("detail-prop-state"),
+        "focus must remain on detail-prop-state when resizing wider across breakpoint"
+    );
+    let wide_sidebar = bounds_of(&mut vcx, "detail-sidebar-scroll");
+    let wide_state = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        wide_state.top() >= wide_sidebar.top() && wide_state.bottom() <= wide_sidebar.bottom(),
+        "focused detail-prop-state ({wide_state:?}) must remain visible inside wide sidebar ({wide_sidebar:?})"
+    );
+    resize_window(&mut vcx, gpui::size(px(640.), px(480.)));
+    let narrow_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&narrow_tree).and_then(element_name),
+        Some("detail-prop-state"),
+        "focus must remain on detail-prop-state when resizing narrower across breakpoint"
+    );
+    let narrow_body = bounds_of(&mut vcx, "detail-body");
+    let narrow_state = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        narrow_state.top() >= narrow_body.top() && narrow_state.bottom() <= narrow_body.bottom(),
+        "focused detail-prop-state ({narrow_state:?}) must remain visible inside narrow body ({narrow_body:?})"
+    );
+}
+
+#[gpui::test]
+fn detail_normal_window_keeps_side_by_side_layout(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let viewport = gpui::size(px(1080.), px(720.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view
+        .read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.summary.key.to_string() == "ALP-1")
+                .map(cadet_desktop::state::AppModel::task_ref)
+        })
+        .expect("ALP-1");
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    let back = bounds_of(&mut vcx, "detail-back-btn");
+    let proj = bounds_of(&mut vcx, "detail-project-label");
+    let copy_key = bounds_of(&mut vcx, "detail-copy-key-btn");
+    let delete_btn = bounds_of(&mut vcx, "detail-delete-btn");
+    assert_no_overlap("detail-back-btn", back, "detail-delete-btn", delete_btn);
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-delete-btn",
+        delete_btn,
+    );
+    assert_no_overlap(
+        "detail-copy-key-btn",
+        copy_key,
+        "detail-delete-btn",
+        delete_btn,
+    );
+
+    let main_col = bounds_of(&mut vcx, "detail-main-scroll");
+    let sidebar = bounds_of(&mut vcx, "detail-sidebar-scroll");
+    assert!(
+        sidebar.left() >= main_col.right() - px(1.),
+        "normal window must keep Properties ({sidebar:?}) beside main column ({main_col:?})"
+    );
+}
+
+#[gpui::test]
+fn detail_narrow_tab_scrolls_offscreen_properties_and_back_into_view(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let svc = CadetService::new(home.clone());
+    let first_uid = svc
+        .load_project("alpha", today())
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|t| t.summary.key.to_string() == "ALP-1")
+        .unwrap()
+        .summary
+        .uid;
+    let long_body = (1..=18)
+        .map(|i| format!("Line {i}: synthetic task description line for scroll testing."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    svc.change_task(
+        "alpha",
+        &first_uid,
+        cadet_app::TaskChanges {
+            body: Some(long_body),
+            ..Default::default()
+        },
+        &Default::default(),
+        today(),
+    )
+    .unwrap();
+
+    let viewport = gpui::size(px(640.), px(480.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view
+        .read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.summary.key.to_string() == "ALP-1")
+                .map(cadet_desktop::state::AppModel::task_ref)
+        })
+        .expect("ALP-1");
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    let body = bounds_of(&mut vcx, "detail-body");
+    let state_before = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        state_before.top() >= body.bottom(),
+        "precondition: detail-prop-state ({state_before:?}) must start below detail-body ({body:?})"
+    );
+
+    let prop_state = tab_until(&mut vcx, "detail-prop-state", false);
+    assert_eq!(prop_state["aria"]["label"], "State: todo");
+    let state_after = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        state_after.top() >= body.top() && state_after.bottom() <= body.bottom(),
+        "Tab to off-screen detail-prop-state ({state_after:?}) must scroll it into view inside body ({body:?})"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-body-edit-btn", true);
+    let edit_after = bounds_of(&mut vcx, "detail-body-edit-btn");
+    assert!(
+        edit_after.top() >= body.top() && edit_after.bottom() <= body.bottom(),
+        "Shift-Tab back to detail-body-edit-btn ({edit_after:?}) must scroll it into view inside body ({body:?})"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-prop-state", false);
+    vcx.update(|window, cx| {
+        view.read(cx)
+            .detail_editor()
+            .unwrap()
+            .stacked_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    draw(&mut vcx);
+    let scrolled_away_state = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        scrolled_away_state.top() >= body.bottom(),
+        "precondition: after manual scroll to top, detail-prop-state ({scrolled_away_state:?}) is off-screen"
+    );
+    let _ = tab_until(&mut vcx, "detail-rm-tag-0-a11y", false);
+    let tag_rect = bounds_of(&mut vcx, "detail-rm-tag-0-a11y");
+    assert!(
+        tag_rect.top() >= body.top() && tag_rect.bottom() <= body.bottom(),
+        "Tab to detail-rm-tag-0-a11y ({tag_rect:?}) must scroll it into view inside body ({body:?})"
+    );
+    let _ = tab_until(&mut vcx, "detail-prop-state", true);
+    let re_revealed_state = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        re_revealed_state.top() >= body.top() && re_revealed_state.bottom() <= body.bottom(),
+        "returning to detail-prop-state from tag remove button ({re_revealed_state:?}) must re-reveal it inside body ({body:?})"
+    );
+
+    resize_window(&mut vcx, gpui::size(px(640.), px(260.)));
+    let shorter_body = bounds_of(&mut vcx, "detail-body");
+    let after_vertical_resize = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        after_vertical_resize.top() >= shorter_body.top()
+            && after_vertical_resize.bottom() <= shorter_body.bottom(),
+        "vertical shrink must keep focused detail-prop-state ({after_vertical_resize:?}) visible inside body ({shorter_body:?})"
+    );
+}
+
+#[gpui::test]
+fn detail_narrow_collapsed_and_max_sidebar_keep_toolbar_and_editor_unclipped(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let proj_dir = root.join("longproj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("project.toml"),
+        r#"[project]
+id = "longproj"
+name = "Very Long Synthetic Project Name For Narrow Toolbar"
+prefix = "LNG"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+"#,
+    )
+    .unwrap();
+    let mut reg = cadet_registry::Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(cadet_registry::Project {
+        id: "longproj".into(),
+        path: Some(proj_dir),
+        place: None,
+        backend: cadet_registry::BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.set_default("longproj").unwrap();
+    reg.save().unwrap();
+    let svc = CadetService::new(home.clone());
+    let created = svc
+        .create_task(
+            "longproj",
+            CreateDraft {
+                title: "Narrow sidebar check".into(),
+                body: "Body text".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    svc.change_task(
+        "longproj",
+        &created.created.uid,
+        cadet_app::TaskChanges {
+            priority: Some(Priority::from("high")),
+            ..Default::default()
+        },
+        &Default::default(),
+        today(),
+    )
+    .unwrap();
+
+    let viewport = gpui::size(px(640.), px(480.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view.read_with(&vcx, |w, _| {
+        cadet_desktop::state::AppModel::task_ref(
+            &w.model().project_snapshot("longproj").unwrap().tasks[0],
+        )
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.toggle_sidebar(cx));
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let toolbar = bounds_of(&mut vcx, "detail-breadcrumb");
+    let proj = bounds_of(&mut vcx, "detail-project-label");
+    let undo_btn = bounds_of(&mut vcx, "detail-undo-project-btn");
+    let delete_btn = bounds_of(&mut vcx, "detail-delete-btn");
+    assert!(proj.right() <= toolbar.right());
+    assert!(delete_btn.right() <= viewport.width);
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-undo-project-btn",
+        undo_btn,
+    );
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-delete-btn",
+        delete_btn,
+    );
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.toggle_sidebar(cx));
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    let _ = tab_until(&mut vcx, "sidebar-resize-handle", false);
+    press_key(&mut vcx, "end");
+    assert_eq!(view.read_with(&vcx, |w, _| w.sidebar_width()), 280);
+    let toolbar = bounds_of(&mut vcx, "detail-breadcrumb");
+    let back = bounds_of(&mut vcx, "detail-back-btn");
+    let proj = bounds_of(&mut vcx, "detail-project-label");
+    let copy_key = bounds_of(&mut vcx, "detail-copy-key-btn");
+    let undo_btn = bounds_of(&mut vcx, "detail-undo-project-btn");
+    let open_editor = bounds_of(&mut vcx, "detail-open-editor-btn");
+    let delete_btn = bounds_of(&mut vcx, "detail-delete-btn");
+    for (id, rect) in [
+        ("detail-back-btn", back),
+        ("detail-project-label", proj),
+        ("detail-copy-key-btn", copy_key),
+        ("detail-undo-project-btn", undo_btn),
+        ("detail-open-editor-btn", open_editor),
+        ("detail-delete-btn", delete_btn),
+    ] {
+        assert!(
+            rect.left() >= toolbar.left()
+                && rect.right() <= toolbar.right()
+                && rect.right() <= viewport.width
+                && rect.top() >= toolbar.top()
+                && rect.bottom() <= toolbar.bottom(),
+            "360px pane: `{id}` ({rect:?}) exceeded toolbar ({toolbar:?})"
+        );
+    }
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-undo-project-btn",
+        undo_btn,
+    );
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-open-editor-btn",
+        open_editor,
+    );
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-delete-btn",
+        delete_btn,
+    );
+    let title_wrap = bounds_of(&mut vcx, "detail-title-wrapper");
+    assert!(
+        title_wrap.size.width >= px(300.),
+        "360px pane must keep title readable, got {title_wrap:?}"
+    );
+}
+
+#[gpui::test]
+fn detail_narrow_conflict_preserves_focus_and_scrolls_between_banner_and_properties(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, home) = seed_workspace();
+    let svc = CadetService::new(home.clone());
+    let viewport = gpui::size(px(640.), px(480.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view.read_with(&vcx, |w, _| {
+        let task = w
+            .model()
+            .project_snapshot("alpha")
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|t| t.summary.key.to_string() == "ALP-1")
+            .unwrap();
+        cadet_desktop::state::AppModel::task_ref(task)
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            let editor = w.detail_editor_mut().unwrap();
+            let title = editor.title_input.clone();
+            title.update(cx, |s, cx| s.set_value("Mine", window, cx));
+            editor.title_dirty = true;
+            cx.notify();
+        });
+    });
+    svc.change_task(
+        "alpha",
+        &target.uid,
+        cadet_app::TaskChanges {
+            title: Some("Disk".into()),
+            body: Some("Disk body line 1\nDisk body line 2\nDisk body line 3".into()),
+            ..Default::default()
+        },
+        &Default::default(),
+        today(),
+    )
+    .unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |w, cx| w.request_refresh_project("alpha", cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor()
+            .and_then(|e| e.conflict.as_ref())
+            .and_then(|c| c.latest_detail.as_ref())
+            .is_some()
+            && w.active_requests() == 0
+    });
+
+    let body = bounds_of(&mut vcx, "detail-body");
+    let reload = bounds_of(&mut vcx, "detail-conflict-reload-btn");
+    assert!(
+        reload.top() >= body.top() && reload.bottom() <= viewport.height,
+        "conflict Reload button ({reload:?}) must be visible in 640x480"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-conflict-reload-btn", false);
+    resize_window(&mut vcx, gpui::size(px(1080.), px(720.)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-conflict-reload-btn")
+    );
+    resize_window(&mut vcx, gpui::size(px(640.), px(480.)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-conflict-reload-btn")
+    );
+
+    let _ = tab_until(&mut vcx, "detail-prop-state", false);
+    let body = bounds_of(&mut vcx, "detail-body");
+    let state_rect = bounds_of(&mut vcx, "detail-prop-state");
+    assert!(
+        state_rect.top() >= body.top() && state_rect.bottom() <= body.bottom(),
+        "Tab to detail-prop-state ({state_rect:?}) during conflict must scroll it into view inside body ({body:?})"
+    );
+    let _ = tab_until(&mut vcx, "detail-conflict-reload-btn", true);
+    let reload_rect = bounds_of(&mut vcx, "detail-conflict-reload-btn");
+    assert!(
+        reload_rect.top() >= body.top() && reload_rect.bottom() <= body.bottom(),
+        "Shift-Tab back to detail-conflict-reload-btn ({reload_rect:?}) must scroll it into view inside body ({body:?})"
+    );
+
+    let _ = tab_until(&mut vcx, "detail-prop-state", false);
+    let body = bounds_of(&mut vcx, "detail-body");
+    let copy_mine_off = bounds_of(&mut vcx, "detail-conflict-copy-mine");
+    let copy_other_off = bounds_of(&mut vcx, "detail-conflict-copy-other");
+    assert!(
+        copy_mine_off.bottom() <= body.top() && copy_other_off.bottom() <= body.top(),
+        "precondition: conflict Copy buttons ({copy_mine_off:?}, {copy_other_off:?}) must scroll above body ({body:?}) while focused on Properties"
+    );
+    let _ = tab_until(&mut vcx, "detail-conflict-copy-other", true);
+    let copy_other_rect = bounds_of(&mut vcx, "detail-conflict-copy-other");
+    assert!(
+        copy_other_rect.top() >= body.top() && copy_other_rect.bottom() <= body.bottom(),
+        "Shift-Tab back to detail-conflict-copy-other ({copy_other_rect:?}) must scroll it into view inside body ({body:?})"
+    );
+    let _ = tab_until(&mut vcx, "detail-conflict-copy-mine", true);
+    let copy_mine_rect = bounds_of(&mut vcx, "detail-conflict-copy-mine");
+    assert!(
+        copy_mine_rect.top() >= body.top() && copy_mine_rect.bottom() <= body.bottom(),
+        "Shift-Tab back to detail-conflict-copy-mine ({copy_mine_rect:?}) must scroll it into view inside body ({body:?})"
+    );
+
+    resize_window(&mut vcx, gpui::size(px(1080.), px(720.)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-conflict-copy-mine"),
+        "focus must remain on detail-conflict-copy-mine when resizing wider across breakpoint"
+    );
+    resize_window(&mut vcx, gpui::size(px(640.), px(480.)));
+    assert_eq!(
+        focused_node(&a11y_tree(&mut vcx)).and_then(element_name),
+        Some("detail-conflict-copy-mine"),
+        "focus must remain on detail-conflict-copy-mine when resizing narrower across breakpoint"
+    );
+    let body = bounds_of(&mut vcx, "detail-body");
+    let copy_mine_after = bounds_of(&mut vcx, "detail-conflict-copy-mine");
+    assert!(
+        copy_mine_after.top() >= body.top() && copy_mine_after.bottom() <= body.bottom(),
+        "focused detail-conflict-copy-mine ({copy_mine_after:?}) must remain visible inside body ({body:?}) after resize"
+    );
+}
+
+#[gpui::test]
+fn detail_narrow_tab_scrolls_prerequisites_and_subtasks_into_view(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let svc = CadetService::new(home.clone());
+    let tasks = svc.load_project("alpha", today()).unwrap().tasks;
+    let first_uid = tasks
+        .iter()
+        .find(|t| t.summary.key.to_string() == "ALP-1")
+        .unwrap()
+        .summary
+        .uid
+        .clone();
+    let prereq_uid = tasks
+        .iter()
+        .find(|t| t.summary.key.to_string() == "ALP-2")
+        .unwrap()
+        .summary
+        .uid
+        .clone();
+    let long_body = (1..=18)
+        .map(|i| format!("Line {i}: synthetic task description line for scroll testing."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    svc.change_task(
+        "alpha",
+        &first_uid,
+        cadet_app::TaskChanges {
+            body: Some(long_body),
+            ..Default::default()
+        },
+        &Default::default(),
+        today(),
+    )
+    .unwrap();
+    svc.add_dependency("alpha", &first_uid, &prereq_uid, today())
+        .unwrap();
+    let child_uid = svc
+        .create_task(
+            "alpha",
+            CreateDraft {
+                title: "Synthetic child task".into(),
+                parent: Some(cadet_core::TaskUid::parse(&first_uid).unwrap()),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap()
+        .created
+        .uid;
+
+    let viewport = gpui::size(px(640.), px(480.));
+    let (view, mut vcx) = open_sized_window(home, viewport, cx);
+    let target = view
+        .read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("alpha")
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.summary.uid == first_uid)
+                .map(cadet_desktop::state::AppModel::task_ref)
+        })
+        .expect("ALP-1");
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.push_detail(target.clone(), window, cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+
+    let prereq_nav = format!("detail-prereq-nav-0-{prereq_uid}");
+    let prereq_rm = format!("detail-remove-prereq-0-{prereq_uid}");
+    let child_link = format!("detail-link-{child_uid}");
+    let child_rm = format!("detail-remove-sub-task-{child_uid}");
+    let ids = [
+        "detail-add-prereq-btn".to_string(),
+        prereq_nav,
+        prereq_rm,
+        "detail-set-parent".to_string(),
+        "detail-add-sub-task".to_string(),
+        child_link,
+        child_rm,
+    ];
+
+    let body = bounds_of(&mut vcx, "detail-body");
+    for id in &ids {
+        let rect = bounds_of(&mut vcx, id);
+        assert!(
+            rect.top() >= body.bottom(),
+            "precondition: `{id}` ({rect:?}) must start below detail-body ({body:?})"
+        );
+    }
+
+    for id in &ids {
+        let _ = tab_until(&mut vcx, id, false);
+        let rect = bounds_of(&mut vcx, id);
+        assert!(
+            rect.top() >= body.top() && rect.bottom() <= body.bottom(),
+            "Tab to `{id}` ({rect:?}) must scroll it into view inside body ({body:?})"
+        );
+    }
+    let _ = tab_until(&mut vcx, "detail-add-prereq-btn", true);
+    let back_rect = bounds_of(&mut vcx, "detail-add-prereq-btn");
+    assert!(
+        back_rect.top() >= body.top() && back_rect.bottom() <= body.bottom(),
+        "Shift-Tab back to detail-add-prereq-btn ({back_rect:?}) must scroll it into view inside body ({body:?})"
+    );
+}
+
+#[gpui::test]
+fn detail_narrowest_toolbar_with_remote_waiting_badge_has_no_overlap(cx: &mut TestAppContext) {
+    use crate::support::Machines;
+    use crate::support::desk::{Desk, WORK};
+    use cadet_app::TaskChanges;
+    use cadet_desktop::service::TaskQueue;
+
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    desk.cx.simulate_accessibility_activation();
+    desk.wait("remote queue support", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| matches!(r.queue, TaskQueue::Ready(_)))
+    });
+
+    let server = CadetService::new(machines.studio());
+    server
+        .create_task(
+            "work",
+            CreateDraft {
+                title: "Remote narrow toolbar task".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    desk.act(|view, _, cx| view.request_refresh_workspace(cx));
+    let task = desk.wait_task(WORK, "Remote narrow toolbar task");
+
+    machines.stop();
+    desk.act(|view, _, cx| {
+        view.request_triage_update(
+            task.clone(),
+            TaskChanges {
+                title: Some("Remote narrow toolbar task (queued)".into()),
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    let waiting_id = format!("detail-sync-{}", task.uid);
+    desk.wait("waiting outbox item", |w| {
+        w.active_requests() == 0
+            && !cadet_app::outbox::Outbox::open(&machines.mac())
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+
+    desk.open_task(&task);
+    desk.wait_control(&waiting_id);
+    let viewport = gpui::size(px(640.), px(480.));
+    resize_window(&mut desk.cx, viewport);
+    let _ = tab_until(&mut desk.cx, "sidebar-resize-handle", false);
+    press_key(&mut desk.cx, "end");
+    assert_eq!(desk.read(|w| w.sidebar_width()), 280);
+
+    let toolbar = bounds_of(&mut desk.cx, "detail-breadcrumb");
+    let back = bounds_of(&mut desk.cx, "detail-back-btn");
+    let proj = bounds_of(&mut desk.cx, "detail-project-label");
+    let copy_key = bounds_of(&mut desk.cx, "detail-copy-key-btn");
+    let waiting = bounds_of(&mut desk.cx, &waiting_id);
+    let delete_btn = bounds_of(&mut desk.cx, "detail-delete-btn");
+    for (id, rect) in [
+        ("detail-back-btn", back),
+        ("detail-project-label", proj),
+        ("detail-copy-key-btn", copy_key),
+        (waiting_id.as_str(), waiting),
+        ("detail-delete-btn", delete_btn),
+    ] {
+        assert!(
+            rect.left() >= toolbar.left()
+                && rect.right() <= toolbar.right()
+                && rect.right() <= viewport.width
+                && rect.top() >= toolbar.top()
+                && rect.bottom() <= toolbar.bottom(),
+            "360px remote toolbar: `{id}` ({rect:?}) exceeded toolbar ({toolbar:?}) or viewport ({viewport:?})"
+        );
+    }
+    assert_no_overlap("detail-project-label", proj, &waiting_id, waiting);
+    assert_no_overlap("detail-copy-key-btn", copy_key, &waiting_id, waiting);
+    assert_no_overlap(&waiting_id, waiting, "detail-delete-btn", delete_btn);
+    assert_no_overlap(
+        "detail-project-label",
+        proj,
+        "detail-delete-btn",
+        delete_btn,
+    );
+}

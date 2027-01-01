@@ -11,7 +11,8 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::theme::CadetPalette;
 use crate::views::a11y::{
-    accessible_button, accessible_heading, accessible_label_node, live_alert, live_status,
+    FocusRevealCtx, accessible_button, accessible_button_with_focus, accessible_heading,
+    accessible_label_node, live_alert, live_status,
 };
 use crate::views::glyphs::svg_icon;
 use crate::window::CadetWindow;
@@ -120,6 +121,7 @@ pub struct ConflictComparisonProps<'a> {
     pub other_version: OtherVersion,
     pub available_width: f32,
     pub max_body_height: f32,
+    pub focus_reveal: Option<&'a FocusRevealCtx>,
     pub palette: &'a CadetPalette,
     pub weak: WeakEntity<CadetWindow>,
 }
@@ -580,6 +582,7 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
         other_version,
         available_width,
         max_body_height,
+        focus_reveal,
         palette,
         weak,
     } = props;
@@ -598,6 +601,7 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
         "Copy your version",
         "Copied your version",
         mine_copy,
+        focus_reveal,
         palette,
         weak.clone(),
     );
@@ -607,6 +611,7 @@ pub fn render_comparison(props: ConflictComparisonProps<'_>) -> AnyElement {
         other_source.copy_aria(),
         other_source.copy_notice(),
         other_copy,
+        focus_reveal,
         palette,
         weak,
     );
@@ -819,48 +824,70 @@ fn side_heading(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_button(
     id: String,
     label: &'static str,
     aria_label: &'static str,
     notice: &'static str,
     text: Option<String>,
+    focus_reveal: Option<&FocusRevealCtx>,
     palette: &CadetPalette,
     weak: WeakEntity<CadetWindow>,
 ) -> AnyElement {
     let enabled = text.is_some();
-    let selector = id.clone();
-    let hover = palette.surface_hover;
-    accessible_button(
-        h_flex().id(id),
-        aria_label,
-        enabled,
-        palette,
-        move |_, cx| {
-            if let Some(payload) = text.as_ref() {
-                cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
-                let _ = weak.update(cx, |view, cx| view.show_notice(notice, false, cx));
-            }
-        },
-    )
-    .debug_selector(move || selector)
-    .flex_shrink_0()
-    .h(px(22.))
-    .px(px(7.))
-    .gap(px(4.))
-    .items_center()
-    .rounded(px(5.))
-    .border_1()
-    .border_color(palette.border)
-    .bg(palette.surface)
-    .text_size(px(11.))
-    .font_weight(FontWeight::MEDIUM)
-    .text_color(palette.text_primary)
-    .when(enabled, |el| el.hover(move |s| s.bg(hover)))
-    .when(!enabled, |el| el.opacity(0.45))
-    .child(svg_icon("icons/copy.svg", 11., palette.text_muted))
-    .child(label)
-    .into_any_element()
+    let pool_key = id.clone();
+    let palette = *palette;
+    let build = move |focus: Option<&gpui::FocusHandle>| {
+        let selector = id.clone();
+        let hover = palette.surface_hover;
+        let base = h_flex().id(id);
+        let btn = if let Some(focus) = focus {
+            accessible_button_with_focus(
+                base,
+                focus,
+                aria_label,
+                enabled,
+                &palette,
+                move |_, cx| {
+                    if let Some(payload) = text.as_ref() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                        let _ = weak.update(cx, |view, cx| view.show_notice(notice, false, cx));
+                    }
+                },
+            )
+        } else {
+            accessible_button(base, aria_label, enabled, &palette, move |_, cx| {
+                if let Some(payload) = text.as_ref() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                    let _ = weak.update(cx, |view, cx| view.show_notice(notice, false, cx));
+                }
+            })
+        };
+        btn.debug_selector(move || selector)
+            .flex_shrink_0()
+            .h(px(22.))
+            .px(px(7.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text_primary)
+            .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+            .when(!enabled, |el| el.opacity(0.45))
+            .child(svg_icon("icons/copy.svg", 11., palette.text_muted))
+            .child(label)
+            .into_any_element()
+    };
+    if let Some(reveal) = focus_reveal {
+        reveal.control(pool_key, move |focus| build(Some(focus)))
+    } else {
+        build(None)
+    }
 }
 
 fn cell_aria_label(side: &str, field: &str, content: &FieldContent) -> String {

@@ -10,8 +10,8 @@ use gpui::{
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 
 use super::a11y::{
-    accessible_button, accessible_button_with_focus, accessible_disclosure, accessible_label_node,
-    accessible_primary_button,
+    FocusRevealCtx, accessible_button, accessible_button_with_focus,
+    accessible_disclosure_with_focus, accessible_label_node, accessible_primary_button,
 };
 use super::detail::section_label;
 use super::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
@@ -20,47 +20,46 @@ use crate::state::AppModel;
 use crate::theme::CadetPalette;
 use crate::window::CadetWindow;
 
-pub(super) fn button(
-    id: &'static str,
-    label: impl Into<String>,
-    enabled: bool,
-    palette: &CadetPalette,
-    action: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let label = label.into();
-    button_with_aria(id, label.clone(), label, enabled, palette, action)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn button_with_aria(
     id: &'static str,
     label: impl Into<String>,
     aria_label: impl Into<String>,
     enabled: bool,
+    reveal: Option<&FocusRevealCtx>,
     palette: &CadetPalette,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label = label.into();
-    let hover = palette.surface_hover;
-    accessible_button(
-        h_flex().id(id).debug_selector(move || id.into()),
-        aria_label.into(),
-        enabled,
-        palette,
-        action,
-    )
-    .rounded(px(4.))
-    .border_1()
-    .border_color(palette.border)
-    .bg(palette.surface_elevated)
-    .px(px(6.))
-    .h(px(23.))
-    .items_center()
-    .text_size(px(11.))
-    .text_color(palette.text_secondary)
-    .when(enabled, |el| el.hover(move |s| s.bg(hover)))
-    .when(!enabled, |el| el.opacity(0.45))
-    .child(label)
-    .into_any_element()
+    let aria_label = aria_label.into();
+    let palette = *palette;
+    let build = move |focus: Option<&gpui::FocusHandle>| {
+        let hover = palette.surface_hover;
+        let base = h_flex().id(id).debug_selector(move || id.into());
+        let btn = if let Some(focus) = focus {
+            accessible_button_with_focus(base, focus, aria_label, enabled, &palette, action)
+        } else {
+            accessible_button(base, aria_label, enabled, &palette, action)
+        };
+        btn.rounded(px(4.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface_elevated)
+            .px(px(6.))
+            .h(px(23.))
+            .items_center()
+            .text_size(px(11.))
+            .text_color(palette.text_secondary)
+            .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+            .when(!enabled, |el| el.opacity(0.45))
+            .child(label)
+            .into_any_element()
+    };
+    if let Some(reveal) = reveal {
+        reveal.control(id, move |focus| build(Some(focus)))
+    } else {
+        build(None)
+    }
 }
 
 pub(super) fn count(progress: &Progress, palette: &CadetPalette, uid: &str) -> AnyElement {
@@ -100,11 +99,13 @@ fn count_inner(
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn section(
     detail: &TaskDetailData,
     model: &AppModel,
     show_finished: bool,
     blocked: bool,
+    reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
@@ -148,16 +149,19 @@ pub(super) fn section(
         picker_label,
         picker_aria,
         !blocked,
+        Some(reveal),
         palette,
         move |window, cx| {
             let _ = weak_picker.update(cx, |w, cx| w.open_parent_picker(window, cx));
         },
     );
     let weak_add = weak.clone();
-    let add = button(
+    let add = button_with_aria(
         "detail-add-sub-task",
         "Add sub-task",
+        "Add sub-task",
         !blocked,
+        Some(reveal),
         palette,
         move |window, cx| {
             let _ = weak_add.update(cx, |w, cx| w.open_sub_task(window, cx));
@@ -188,6 +192,7 @@ pub(super) fn section(
             detail.task.parent.clone(),
             true,
             blocked,
+            reveal,
             palette,
             weak,
         );
@@ -202,6 +207,7 @@ pub(super) fn section(
                 parent.title.as_deref().unwrap_or(""),
                 None,
                 false,
+                reveal,
                 palette,
                 weak,
             ),
@@ -337,6 +343,7 @@ pub(super) fn section(
                 &item.title,
                 Some(&item.state),
                 item.is_terminal,
+                reveal,
                 palette,
                 weak,
             ))
@@ -345,6 +352,7 @@ pub(super) fn section(
                 detail.task.uid.clone().into(),
                 false,
                 blocked,
+                reveal,
                 palette,
                 weak,
             ))
@@ -370,15 +378,17 @@ pub(super) fn section(
                 format!("Show {finished} finished sub-tasks"),
             )
         };
-        list_items.push(
-            accessible_disclosure(
+        let palette_copy = *palette;
+        list_items.push(reveal.control("detail-show-finished", move |focus| {
+            accessible_disclosure_with_focus(
                 h_flex()
                     .id("detail-show-finished")
                     .debug_selector(|| "detail-show-finished".into()),
+                focus,
                 aria_label,
                 show_finished,
                 true,
-                palette,
+                &palette_copy,
                 move |_, cx| {
                     let _ = weak.update(cx, |w, cx| {
                         if let Some(editor) = w.detail_editor_mut() {
@@ -390,17 +400,17 @@ pub(super) fn section(
             )
             .rounded(px(4.))
             .border_1()
-            .border_color(palette.border)
-            .bg(palette.surface_elevated)
+            .border_color(palette_copy.border)
+            .bg(palette_copy.surface_elevated)
             .px(px(6.))
             .h(px(23.))
             .items_center()
             .text_size(px(11.))
-            .text_color(palette.text_secondary)
+            .text_color(palette_copy.text_secondary)
             .hover(move |s| s.bg(hover))
             .child(label)
-            .into_any_element(),
-        );
+            .into_any_element()
+        }));
     }
     if finished < 10 || show_finished {
         list_items.extend(
@@ -422,11 +432,13 @@ pub(super) fn section(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remove_link(
     target: &TaskRef,
     expected: Option<TaskUid>,
     parent: bool,
     blocked: bool,
+    reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
@@ -454,33 +466,38 @@ fn remove_link(
     let weak = weak.clone();
     let hover = palette.danger.alpha(0.16);
     let tooltip_label = label;
-    accessible_button(
-        div().id(id.clone()).debug_selector(move || id),
-        aria_label,
-        !blocked,
-        palette,
-        move |_, cx| {
-            let _ = weak.update(cx, |w, cx| {
-                w.request_parent_change(task.clone(), expected.clone(), None, cx)
-            });
-        },
-    )
-    .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
-    .size(px(21.))
-    .flex_shrink_0()
-    .flex()
-    .items_center()
-    .justify_center()
-    .rounded(px(4.))
-    .text_color(palette.text_muted)
-    .when(!blocked, |el| el.hover(move |s| s.bg(hover)))
-    .when(blocked, |el| el.opacity(0.45))
-    .child(super::glyphs::svg_icon(
-        "icons/x.svg",
-        12.,
-        palette.text_muted,
-    ))
-    .into_any_element()
+    let palette = *palette;
+    let key = id.clone();
+    reveal.control(key, move |focus| {
+        accessible_button_with_focus(
+            div().id(id.clone()).debug_selector(move || id),
+            focus,
+            aria_label,
+            !blocked,
+            &palette,
+            move |_, cx| {
+                let _ = weak.update(cx, |w, cx| {
+                    w.request_parent_change(task.clone(), expected.clone(), None, cx)
+                });
+            },
+        )
+        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+        .size(px(21.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_color(palette.text_muted)
+        .when(!blocked, |el| el.hover(move |s| s.bg(hover)))
+        .when(blocked, |el| el.opacity(0.45))
+        .child(super::glyphs::svg_icon(
+            "icons/x.svg",
+            12.,
+            palette.text_muted,
+        ))
+        .into_any_element()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +508,7 @@ fn link(
     title: &str,
     state: Option<&str>,
     finished: bool,
+    reveal: &FocusRevealCtx,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
@@ -523,59 +541,78 @@ fn link(
     let uid = target.uid.clone();
     let weak = weak.clone();
     let hover = palette.surface_hover;
-    let base = v_flex().id(id.clone()).debug_selector(move || id);
-    let container = if available {
-        accessible_button(base, label, true, palette, move |window, cx| {
-            let _ = weak.update(cx, |w, cx| {
-                w.navigate_to_prerequisite(target.clone(), window, cx)
-            });
-        })
-        .when_some(incomplete_desc, |el, desc| el.aria_description(desc))
-        .hover(move |s| s.bg(hover))
-    } else {
-        base.role(Role::Label)
-            .aria_value(format!("{aria_key}, Task cannot be read."))
+    let state_text = state.map(str::to_string);
+    let title_text = title.to_string();
+    let progress_copy = progress.cloned();
+    let palette = *palette;
+    let finish = move |container: gpui::Stateful<gpui::Div>| {
+        container
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .px(px(7.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(palette.border_subtle)
+            .bg(palette.surface)
+            .text_size(px(11.))
+            .text_color(if finished || !available {
+                palette.text_muted
+            } else {
+                palette.text_primary
+            })
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_color(palette.text_secondary)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(palette.mono_font)
+                            .child(key),
+                    )
+                    .when_some(state_text, |el, state| el.child(state))
+                    .when_some(progress_copy, |el, progress| {
+                        el.child(count_badge(&progress, &palette, &uid))
+                    }),
+            )
+            .child(div().truncate().child(if available {
+                title_text
+            } else {
+                "Task cannot be read.".into()
+            }))
+            .into_any_element()
     };
-
-    container
-        .flex_1()
-        .min_w_0()
-        .gap(px(2.))
-        .px(px(7.))
-        .py(px(5.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(palette.border_subtle)
-        .bg(palette.surface)
-        .text_size(px(11.))
-        .text_color(if finished || !available {
-            palette.text_muted
-        } else {
-            palette.text_primary
+    if available {
+        let pool_key = id.clone();
+        reveal.control(pool_key, move |focus| {
+            let base = v_flex().id(id.clone()).debug_selector(move || id);
+            let container = accessible_button_with_focus(
+                base,
+                focus,
+                label,
+                true,
+                &palette,
+                move |window, cx| {
+                    let _ = weak.update(cx, |w, cx| {
+                        w.navigate_to_prerequisite(target.clone(), window, cx)
+                    });
+                },
+            )
+            .when_some(incomplete_desc, |el, desc| el.aria_description(desc))
+            .hover(move |s| s.bg(hover));
+            finish(container)
         })
-        .child(
-            h_flex()
-                .gap(px(6.))
-                .items_center()
-                .text_color(palette.text_secondary)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(palette.mono_font)
-                        .child(key),
-                )
-                .when_some(state, |el, state| el.child(state.to_string()))
-                .when_some(progress, |el, progress| {
-                    el.child(count_badge(progress, palette, &uid))
-                }),
-        )
-        .child(div().truncate().child(if available {
-            title.to_string()
-        } else {
-            "Task cannot be read.".into()
-        }))
-        .into_any_element()
+    } else {
+        let base = v_flex().id(id.clone()).debug_selector(move || id);
+        let container = base
+            .role(Role::Label)
+            .aria_value(format!("{aria_key}, Task cannot be read."));
+        finish(container)
+    }
 }
 
 pub(crate) fn confirm_close(
