@@ -2,6 +2,9 @@ pub mod configured;
 pub mod sqlite;
 mod sqlite_schema;
 
+use cadet_app::{
+    RemoteUndoOutcome, RemoteUndoPreview, RemoteUndoRefusal, RemoteUndoStatus, WriteActor,
+};
 use cadet_core::{Priorities, Revision, Task, TaskKey, TaskUid, WriteOperation};
 use cadet_remote_protocol::{StorageKind, TransferLookupResponse};
 use std::collections::BTreeSet;
@@ -18,6 +21,7 @@ pub struct ProjectRecord {
     pub change_seq: i64,
     pub not_shared_reason: Option<String>,
     pub storage: Option<StorageKind>,
+    pub supports_remote_undo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +55,7 @@ pub enum ScanResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteIntent {
     pub command: Option<TaskUid>,
+    pub actor: Option<WriteActor>,
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
@@ -58,6 +63,16 @@ pub struct WriteIntent {
     pub priority_from_client_name: bool,
     pub parent_aware: bool,
     pub allow_open_sub_tasks: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteIntent {
+    pub expected: Option<Revision>,
+    pub expected_key: Option<TaskKey>,
+    pub strict_revision: bool,
+    pub parent_aware: bool,
+    pub command: Option<TaskUid>,
+    pub actor: Option<WriteActor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +218,76 @@ pub trait Storage: Send + Sync + 'static {
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.delete_task(project_id, uid, expected, command)
+    }
+    fn delete_task_with_intent(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        intent: DeleteIntent,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task_with_key(
+            project_id,
+            uid,
+            intent.expected,
+            intent.expected_key,
+            intent.strict_revision,
+            intent.parent_aware,
+            intent.command,
+        )
+    }
+    fn preview_remote_undo(
+        &self,
+        project_id: &str,
+        _actor_id: &str,
+    ) -> BoxFuture<'_, Result<RemoteUndoPreview, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            let exists = self.get_project(&project_id).await?;
+            if exists.is_none() {
+                return Err(StorageError::ProjectNotFound(project_id));
+            }
+            Err(StorageError::Conflict(
+                RemoteUndoRefusal::UnsupportedStorage.to_string(),
+            ))
+        })
+    }
+    fn execute_remote_undo(
+        &self,
+        project_id: &str,
+        _actor_id: &str,
+        _command_id: TaskUid,
+        _op_id: String,
+        _preview_token: String,
+    ) -> BoxFuture<'_, Result<RemoteUndoOutcome, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            let exists = self.get_project(&project_id).await?;
+            if exists.is_none() {
+                return Err(StorageError::ProjectNotFound(project_id));
+            }
+            Err(StorageError::Conflict(
+                RemoteUndoRefusal::UnsupportedStorage.to_string(),
+            ))
+        })
+    }
+    fn remote_undo_status(
+        &self,
+        project_id: &str,
+        _actor_id: &str,
+        _command_id: TaskUid,
+        _op_id: String,
+        _preview_token: String,
+    ) -> BoxFuture<'_, Result<RemoteUndoStatus, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            let exists = self.get_project(&project_id).await?;
+            if exists.is_none() {
+                return Err(StorageError::ProjectNotFound(project_id));
+            }
+            Err(StorageError::Conflict(
+                RemoteUndoRefusal::UnsupportedStorage.to_string(),
+            ))
+        })
     }
     fn scan(
         &self,

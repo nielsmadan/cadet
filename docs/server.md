@@ -200,6 +200,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Before individual identities | Configured projects with `[[identities]]` | Works for ordinary reads and writes. Under an individual or automated login, `GET …/config` without `?identity_bound=true` returns `checks_operations: false`, so legacy clients refuse to send unbound queued outbox writes (and `claim` with prerequisites prints its non-recheck warning); shared `CADET_SERVER_TOKEN` logins keep `checks_operations: true` |
 | Before field defaults | Current | Works. The client ignores `default` and keeps asking for a required field, or refusing a task without it. The server stores the default of an optional field the client left out. If the server's answer is lost, `cadet add` then reports that the change may have been saved instead of confirming it, so check with `cadet show` before adding the task again |
 | Current | Before field defaults | Works. The client sends the default as part of the new task; the server ignores `default` in `project.toml` |
+| Current | Before remote undo (`supports_remote_undo = false`) | Normal commands work. `RemoteBackend` treats absent `supports_remote_undo` as `false` for capability checks and maps `404` `not_found` from `/undo/*` to `Unsupported`; CLI and desktop gating and confirmation flows follow separately |
 
 ## Architecture
 
@@ -396,10 +397,21 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 - **One access scope, all served projects**: anyone with an active credential can read and write
   every project the server serves. Use `projects` and `exclude` to limit them. Responses leave out
   server paths; the log has them.
-- **Remote `undo` not yet enabled**: configured servers can authenticate individual and automated
-  identities, but Git safety-net commits do not yet record per-actor provenance and no remote undo
-  endpoints are exposed yet. Remote `undo` therefore stays refused rather than guessing from the
-  latest project commit ([limitations.md](limitations.md#backend-parity)).
+- **Remote `undo` (configured Markdown projects with individual identities)**: authenticated
+  writes and deletes on configured Markdown projects record `cadet-actor` and `cadet-actor-kind`
+  in the server's Git safety net from the verified bearer credential (never from client headers).
+  Individual identities (`kind = "individual"`) can preview, execute, and check lost-reply status
+  for only their own most recent recorded command through `POST …/undo/preview`, `POST …/undo`,
+  and `GET …/undo/status` (`ProjectConfigResponse.supports_remote_undo`); CLI (`cadet undo`) and
+  desktop confirmation flows are not wired yet. No lock is held between preview and execution;
+  execution re-verifies every affected task, active task-path filter, intervening edit, move/copy,
+  unrecorded change, workflow state/priority, hierarchy, and dependency under the project lock and
+  records a forward compensating commit rather than rewriting Git history. Unknown execute request
+  fields (such as `force`), legacy shared logins, automated identities, configured `local-db`
+  projects, and standalone SQLite servers are refused
+  ([limitations.md](limitations.md#backend-parity)). On an uncertain transport or `5xx` error
+  during execution, `RemoteBackend` checks read-only `GET …/undo/status` once and never resends
+  `POST …/undo`.
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
 - **Pass tokens via environment or file, not `--token`**: a `--token` flag is visible to other
@@ -428,6 +440,9 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 | `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` (required on configured projects) and `?expected_key=<key>` (`204`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
 | `GET /v1/projects/{project_id}/transfers/{key}` | Bearer | Resolves an old key recorded by a transfer (`200` `TransferLookupResponse`, `400`, `404`; unserved destinations return `hidden`) |
+| `POST /v1/projects/{project_id}/undo/preview` | Bearer (individual) | Previews the authenticated individual identity's most recent undoable remote Markdown change (`200` `RemoteUndoPreviewResponse`, `404`, `409`, `503`) with `Vary: Authorization` and `Cache-Control: no-store` |
+| `POST /v1/projects/{project_id}/undo` | Bearer (individual) | Executes a previewed remote Markdown undo under the project lock given `{ command_id, op_id, preview_token }` with unknown fields (such as `force`) rejected (`200` `RemoteUndoExecuteResponse`, `400`, `404`, `409`, `503`) with `Vary: Authorization` and `Cache-Control: no-store` |
+| `GET /v1/projects/{project_id}/undo/status` | Bearer (individual) | Read-only lost-reply confirmation given `?command_id=…&op_id=…&preview_token=…` (`200` `RemoteUndoStatusResponse`: `applied` or `not_applied`, `400`, `404`, `409`, `503`) with `Vary: Authorization` and `Cache-Control: no-store` |
 
 With configured projects, any project route can answer `503`, `PUT …/config` answers `409`,
 `POST /v1/projects` answers `409` unless `allow_project_creation` and `projects_dir` are enabled
@@ -436,7 +451,7 @@ in `server.toml`, and `GET /v1/projects` leaves out a project that is unavailabl
 sent with a task `PUT`, and `ProjectConfigResponse.supports_transfer` tells a client that the
 server handles `PutTaskRequest.transfer_from` (idempotent create ignoring key number, key
 reallocation if the reserved key was taken meanwhile, duplicate-UID rejection across projects,
-and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`. `ProjectConfigResponse.supports_parent` tells a client that the server stores and validates `parent` links (with `parent_aware` and `allow_open_sub_tasks` on `PUT`, and `parent_aware` on `DELETE`); a standalone database stores parent links in a `task_parents` side table so rolling back to an older server binary keeps parent rows intact on edits.
+and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`. `ProjectConfigResponse.supports_parent` tells a client that the server stores and validates `parent` links (with `parent_aware` and `allow_open_sub_tasks` on `PUT`, and `parent_aware` on `DELETE`); a standalone database stores parent links in a `task_parents` side table so rolling back to an older server binary keeps parent rows intact on edits. `ProjectConfigResponse.supports_remote_undo` is `true` only when the project is Markdown-backed on a configured server and the bearer token belongs to an `individual` identity.
 
 On a standalone database, a task `PUT` without `expected_revision` replaces an existing task, and a
 declared field it leaves out is cleared. Field defaults are added only while the UID does not exist

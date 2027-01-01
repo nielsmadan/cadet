@@ -131,6 +131,66 @@ pub struct ProjectConfigResponse {
     pub supports_custom_priorities: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_parent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_remote_undo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteUndoEffectDto {
+    Removed,
+    Restored,
+    Changed {
+        values: Vec<(String, String)>,
+        body: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUndoTaskDto {
+    pub key: String,
+    pub title: String,
+    pub effect: RemoteUndoEffectDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUndoPreviewResponse {
+    pub actor_id: String,
+    pub command_id: String,
+    pub op_id: String,
+    pub preview_token: String,
+    pub at: String,
+    pub changes: Vec<String>,
+    pub keys: Vec<String>,
+    pub tasks: Vec<RemoteUndoTaskDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUndoExecuteRequest {
+    pub command_id: String,
+    pub op_id: String,
+    pub preview_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUndoExecuteResponse {
+    pub actor_id: String,
+    pub command_id: String,
+    pub op_id: String,
+    pub undo_commit_id: String,
+    pub preview_token: String,
+    pub at: String,
+    pub changes: Vec<String>,
+    pub keys: Vec<String>,
+    pub tasks: Vec<RemoteUndoTaskDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RemoteUndoStatusResponse {
+    Applied { undo_commit_id: String },
+    NotApplied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +573,21 @@ pub enum TransferLookupResponse {
     },
 }
 
+pub fn validate_undo_token(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if value.len() > 256 {
+        return Err(format!("{field} must be at most 256 characters"));
+    }
+    if !value.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(format!(
+            "{field} must contain only printable ASCII characters without whitespace"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_actor_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("identity id must not be empty".into());
@@ -842,6 +917,7 @@ mod tests {
         assert!(!old_cfg.supports_transfer);
         assert!(!old_cfg.supports_custom_priorities);
         assert!(!old_cfg.supports_parent);
+        assert!(!old_cfg.supports_remote_undo);
 
         let new_cfg = ProjectConfigResponse {
             config_toml: "[project]".into(),
@@ -851,6 +927,7 @@ mod tests {
             supports_transfer: true,
             supports_custom_priorities: true,
             supports_parent: true,
+            supports_remote_undo: true,
         };
         let cfg_json = serde_json::to_string(&new_cfg).unwrap();
         assert_eq!(
@@ -1041,5 +1118,102 @@ mod tests {
             Some("a".repeat(128))
         );
         assert_eq!(normalize_server_version(&"a".repeat(129)), None);
+    }
+
+    #[test]
+    fn remote_undo_protocol_types_round_trip_and_reject_unknown_fields() {
+        let preview = RemoteUndoPreviewResponse {
+            actor_id: "alice".into(),
+            command_id: TaskUid::generate().as_str().to_string(),
+            op_id: "0123456789abcdef".into(),
+            preview_token: "fedcba9876543210".into(),
+            at: "2026-12-29T12:00:00Z".into(),
+            changes: vec!["update WRK-1".into()],
+            keys: vec!["WRK-1".into()],
+            tasks: vec![
+                RemoteUndoTaskDto {
+                    key: "WRK-1".into(),
+                    title: "Fix bug".into(),
+                    effect: RemoteUndoEffectDto::Changed {
+                        values: vec![("state".into(), "todo".into())],
+                        body: true,
+                    },
+                },
+                RemoteUndoTaskDto {
+                    key: "WRK-2".into(),
+                    title: "New".into(),
+                    effect: RemoteUndoEffectDto::Removed,
+                },
+                RemoteUndoTaskDto {
+                    key: "WRK-3".into(),
+                    title: "Old".into(),
+                    effect: RemoteUndoEffectDto::Restored,
+                },
+            ],
+        };
+        let preview_json = serde_json::to_string(&preview).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteUndoPreviewResponse>(&preview_json).unwrap(),
+            preview
+        );
+
+        let exec_req = RemoteUndoExecuteRequest {
+            command_id: preview.command_id.clone(),
+            op_id: preview.op_id.clone(),
+            preview_token: preview.preview_token.clone(),
+        };
+        let exec_req_json = serde_json::to_string(&exec_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteUndoExecuteRequest>(&exec_req_json).unwrap(),
+            exec_req
+        );
+
+        let with_force = serde_json::json!({
+            "command_id": exec_req.command_id,
+            "op_id": exec_req.op_id,
+            "preview_token": exec_req.preview_token,
+            "force": true,
+        })
+        .to_string();
+        assert!(serde_json::from_str::<RemoteUndoExecuteRequest>(&with_force).is_err());
+
+        let exec_resp = RemoteUndoExecuteResponse {
+            actor_id: preview.actor_id.clone(),
+            command_id: preview.command_id.clone(),
+            op_id: preview.op_id.clone(),
+            undo_commit_id: "abcdef0123456789".into(),
+            preview_token: preview.preview_token.clone(),
+            at: preview.at.clone(),
+            changes: preview.changes.clone(),
+            keys: preview.keys.clone(),
+            tasks: preview.tasks.clone(),
+        };
+        let exec_resp_json = serde_json::to_string(&exec_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteUndoExecuteResponse>(&exec_resp_json).unwrap(),
+            exec_resp
+        );
+
+        for status in [
+            RemoteUndoStatusResponse::Applied {
+                undo_commit_id: "abcdef0123456789".into(),
+            },
+            RemoteUndoStatusResponse::NotApplied,
+        ] {
+            let encoded = serde_json::to_string(&status).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RemoteUndoStatusResponse>(&encoded).unwrap(),
+                status
+            );
+        }
+
+        assert!(validate_undo_token("op_id", "abc123").is_ok());
+        assert!(validate_undo_token("op_id", "").is_err());
+        assert!(validate_undo_token("op_id", "abc 123").is_err());
+        assert!(validate_undo_token("op_id", "abc\n123").is_err());
+        assert!(validate_undo_token("op_id", "abc\u{202e}123").is_err());
+        assert!(validate_undo_token("op_id", "abc\u{2066}123").is_err());
+        assert!(validate_undo_token("op_id", "café").is_err());
+        assert!(validate_undo_token("op_id", &"a".repeat(257)).is_err());
     }
 }

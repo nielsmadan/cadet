@@ -1,9 +1,12 @@
 use super::{
-    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, TaskWithPriorities, WriteIntent,
-    Written,
+    BoxFuture, DeleteIntent, ProjectRecord, ScanResult, Storage, StorageError, TaskWithPriorities,
+    WriteIntent, Written,
 };
 use crate::config::ProjectCreation;
-use cadet_app::{App, AppError, ClientDelete, ClientWrite, TransferDestination};
+use cadet_app::{
+    App, AppError, ClientDelete, ClientWrite, RemoteUndoOutcome, RemoteUndoPreview,
+    RemoteUndoRefusal, RemoteUndoStatus, TransferDestination,
+};
 use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
 use cadet_registry::{BackendKind, FilterDecision, Project, ProjectFilter, Registry};
 use cadet_remote_protocol::{
@@ -263,6 +266,19 @@ fn unavailable(project: &str, message: &str, detail: impl std::fmt::Display) -> 
     StorageError::Unavailable(message.into())
 }
 
+fn remote_undo_error(project: &str, err: RemoteUndoRefusal) -> StorageError {
+    match err {
+        RemoteUndoRefusal::Unavailable(msg) => {
+            tracing::warn!(project, error = %msg, "remote undo unavailable");
+            StorageError::Unavailable(msg)
+        }
+        RemoteUndoRefusal::CommandNotFound => StorageError::Conflict(
+            "nothing to undo — no recorded change of yours was found in this project".into(),
+        ),
+        other => StorageError::Conflict(other.to_string()),
+    }
+}
+
 fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageError {
     match err {
         AppError::Refused(message)
@@ -487,6 +503,7 @@ impl Served<'_> {
             change_seq,
             not_shared_reason: None,
             storage: storage_kind(self.project.backend),
+            supports_remote_undo: self.project.backend == BackendKind::Markdown,
         })
     }
 }
@@ -924,6 +941,7 @@ impl ConfiguredStorage {
             change_seq: 0,
             not_shared_reason,
             storage: Some(StorageKind::Markdown),
+            supports_remote_undo: true,
         })
     }
 
@@ -1386,6 +1404,7 @@ impl Storage for ConfiguredStorage {
                 change_seq: 0,
                 not_shared_reason: None,
                 storage: storage_kind(served.project.backend),
+                supports_remote_undo: served.project.backend == BackendKind::Markdown,
             }))
         })
     }
@@ -1457,7 +1476,7 @@ impl Storage for ConfiguredStorage {
                     expected,
                     operation: intent.operation,
                     command: intent.command,
-                    actor: None,
+                    actor: intent.actor,
                     normalize_due_spelling: intent.normalize_due_spelling,
                     set: intent.set,
                     transfer_from: intent.transfer_from,
@@ -1490,19 +1509,123 @@ impl Storage for ConfiguredStorage {
         parent_aware: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task_with_intent(
+            project_id,
+            uid,
+            DeleteIntent {
+                expected,
+                expected_key,
+                strict_revision,
+                parent_aware,
+                command,
+                actor: None,
+            },
+        )
+    }
+
+    fn delete_task_with_intent(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        intent: DeleteIntent,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
                 app.delete_for_client(ClientDelete {
                     uid: &uid,
-                    expected,
-                    expected_key,
-                    strict_revision,
-                    parent_aware,
-                    command,
-                    actor: None,
+                    expected: intent.expected,
+                    expected_key: intent.expected_key,
+                    strict_revision: intent.strict_revision,
+                    parent_aware: intent.parent_aware,
+                    command: intent.command,
+                    actor: intent.actor,
                 })?;
                 Ok(served.written(app))
             })
+        })
+    }
+
+    fn preview_remote_undo(
+        &self,
+        project_id: &str,
+        actor_id: &str,
+    ) -> BoxFuture<'_, Result<RemoteUndoPreview, StorageError>> {
+        let actor_id = actor_id.to_string();
+        self.on_project(project_id, move |served| {
+            if served.project.backend != BackendKind::Markdown {
+                return Err(remote_undo_error(
+                    &served.project.id,
+                    RemoteUndoRefusal::UnsupportedStorage,
+                ));
+            }
+            let preview = served
+                .with_reconciled(None, |app| Ok(app.preview_remote_undo_for_actor(&actor_id)))?;
+            preview.map_err(|err| remote_undo_error(&served.project.id, err))
+        })
+    }
+
+    fn execute_remote_undo(
+        &self,
+        project_id: &str,
+        actor_id: &str,
+        command_id: TaskUid,
+        op_id: String,
+        preview_token: String,
+    ) -> BoxFuture<'_, Result<RemoteUndoOutcome, StorageError>> {
+        let actor_id = actor_id.to_string();
+        self.on_project_write(project_id, move |served| {
+            if served.project.backend != BackendKind::Markdown {
+                return Err(remote_undo_error(
+                    &served.project.id,
+                    RemoteUndoRefusal::UnsupportedStorage,
+                ));
+            }
+            let outcome = served.with_reconciled(None, |app| {
+                let res = app.execute_remote_undo_for_actor(
+                    &actor_id,
+                    &command_id,
+                    &op_id,
+                    &preview_token,
+                    jiff::Timestamp::now().as_millisecond(),
+                );
+                if res.is_ok()
+                    && let Err(err) = served.snapshot(app)
+                {
+                    tracing::warn!(
+                        project = %served.project.id,
+                        error = %err,
+                        "undo snapshot not recorded"
+                    );
+                }
+                Ok(res)
+            })?;
+            outcome.map_err(|err| remote_undo_error(&served.project.id, err))
+        })
+    }
+
+    fn remote_undo_status(
+        &self,
+        project_id: &str,
+        actor_id: &str,
+        command_id: TaskUid,
+        op_id: String,
+        preview_token: String,
+    ) -> BoxFuture<'_, Result<RemoteUndoStatus, StorageError>> {
+        let actor_id = actor_id.to_string();
+        self.on_project(project_id, move |served| {
+            if served.project.backend != BackendKind::Markdown {
+                return Err(remote_undo_error(
+                    &served.project.id,
+                    RemoteUndoRefusal::UnsupportedStorage,
+                ));
+            }
+            let app = served.open()?;
+            let res =
+                app.remote_undo_status_for_actor(&actor_id, &command_id, &op_id, &preview_token);
+            for warning in app.drain_warnings() {
+                tracing::warn!(project = %served.project.id, "{warning}");
+            }
+            res.map_err(|err| remote_undo_error(&served.project.id, err))
         })
     }
 

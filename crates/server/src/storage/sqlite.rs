@@ -310,6 +310,7 @@ impl Storage for SqliteStorage {
                             change_seq: r.get(3)?,
                             not_shared_reason: None,
                             storage: Some(StorageKind::Sqlite),
+                            supports_remote_undo: false,
                         })
                     })
                     .map_err(internal_err)?;
@@ -367,6 +368,7 @@ impl Storage for SqliteStorage {
                     change_seq: 0,
                     not_shared_reason: None,
                     storage: Some(StorageKind::Sqlite),
+                    supports_remote_undo: false,
                 })
             })
             .await
@@ -393,6 +395,7 @@ impl Storage for SqliteStorage {
                             change_seq: r.get(3)?,
                             not_shared_reason: None,
                             storage: Some(StorageKind::Sqlite),
+                            supports_remote_undo: false,
                         })
                     },
                 )
@@ -569,6 +572,7 @@ impl Storage for SqliteStorage {
                     change_seq: new_seq,
                     not_shared_reason: None,
                     storage: Some(StorageKind::Sqlite),
+                    supports_remote_undo: false,
                 })
             })
             .await
