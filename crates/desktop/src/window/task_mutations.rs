@@ -495,7 +495,15 @@ impl CadetWindow {
                     .changed_task()
                     .is_some_and(|(project, uid)| editor.matches(&project, &uid)),
             });
+        let unread_target = self
+            .detail_editor
+            .as_ref()
+            .filter(|_| editor_matches)
+            .zip(self.model.project_snapshot(&project_id))
+            .and_then(|(editor, current)| editor.detail.unread_target(current))
+            .cloned();
         if editor_matches
+            && unread_target.is_none()
             && let Some(editor) = &self.detail_editor
             && (self.is_remote(&project_id)
                 || editor.detail.project.backend == cadet_registry::BackendKind::Remote)
@@ -529,7 +537,7 @@ impl CadetWindow {
             })
             .flatten();
         if !queued && self.is_remote(&project_id) {
-            return self.send_worker(bound_direct_change(command, direct_target));
+            return self.send_worker(bound_direct_change(command, direct_target, unread_target));
         }
         let editor_base = if queued
             && let WorkerCommand::UpdateTask {
@@ -574,7 +582,7 @@ impl CadetWindow {
         ) {
             Ok(Some(change)) => change,
             Ok(None) if !queued => {
-                return self.send_worker(bound_direct_change(command, direct_target));
+                return self.send_worker(bound_direct_change(command, direct_target, None));
             }
             Ok(None) => return self.rejected_change(&command, ServiceError::TaskGone, cx),
             Err(error) => return self.rejected_change(&command, error, cx),
@@ -666,7 +674,7 @@ impl CadetWindow {
                 today,
             }))
         } else {
-            bound_direct_change(command, direct_target)
+            bound_direct_change(command, direct_target, None)
         };
         let status = self.send_worker(command);
         if status == WorkerEnqueue::Shutdown {
@@ -772,6 +780,7 @@ fn bound_direct_change(
         Option<String>,
         Option<cadet_sources::TokenFingerprint>,
     )>,
+    expected_outbox: Option<OutboxProject>,
 ) -> WorkerCommand {
     match target {
         Some((project, expected_binding, expected_token_fingerprint)) => {
@@ -780,6 +789,7 @@ fn bound_direct_change(
                 project: Box::new(project),
                 expected_binding,
                 expected_token_fingerprint,
+                expected_outbox,
             }
         }
         None => command,

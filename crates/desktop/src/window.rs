@@ -2493,7 +2493,7 @@ impl CadetWindow {
     fn send_detail_update(
         &mut self,
         changes: TaskChanges,
-        pending: PendingDetailSave,
+        mut pending: PendingDetailSave,
         expected_revision: cadet_core::Revision,
         cx: &mut Context<Self>,
     ) {
@@ -2520,7 +2520,10 @@ impl CadetWindow {
         {
             return;
         }
-        if !self.queue_enabled(&task_ref.project_id) && self.awaits_change_of_page() {
+        // The queue may become known while a save is still on its way past it.
+        let direct = !self.queue_enabled(&task_ref.project_id)
+            || self.pending_detail_saves.values().any(|save| save.direct);
+        if direct && self.awaits_change_of_page() {
             match self.queued_detail_save.as_mut() {
                 Some((queued_changes, queued_pending)) => {
                     if changes.title.is_some() {
@@ -2545,6 +2548,7 @@ impl CadetWindow {
         self.detail_force_reload = None;
         self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
+        pending.direct = direct;
         self.pending_detail_saves.insert(detail_generation, pending);
         self.send_task_change(
             WorkerCommand::UpdateTask {

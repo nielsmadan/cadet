@@ -1,20 +1,22 @@
-use crate::support::desk::{BASE, Desk, WORK, draft, find, today};
+use crate::support::desk::{BASE, Desk, WORK, draft, find, form, today};
 use crate::support::{Machines, Mode, TOKEN};
 use cadet_app::{
     TaskChanges,
     outbox::{Outbox, ProblemResolution},
 };
 use cadet_core::{FieldValue, Priority, TaskUid};
-use cadet_desktop::service::{CadetService, TagChange, TaskQueue};
+use cadet_desktop::service::{CadetService, CreateOutcome, ProjectSnapshot, TagChange, TaskQueue};
 use cadet_desktop::state::{NavTarget, Route};
 use cadet_desktop::views::leave::Leave;
 use cadet_registry::{BackendKind, Project, Registry};
+use cadet_store_sqlite::TaskSummary;
 use gpui::TestAppContext;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -2256,4 +2258,239 @@ fn cli_credential_changes_clear_active_target_before_offline_desktop_startup(
         }),
         cadet_desktop::service::TaskQueue::Unknown
     );
+}
+
+struct DirectSave {
+    _machines: Machines,
+    service: CadetService,
+    created: CreateOutcome,
+}
+
+fn direct_save() -> DirectSave {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    service.load_project(WORK, today()).unwrap();
+    let mut input = draft("Draw a map");
+    input.tags = vec!["paper".into()];
+    let created = service.create_task(WORK, input, today()).unwrap();
+    DirectSave {
+        _machines: machines,
+        service,
+        created,
+    }
+}
+
+fn saved_row<'a>(snapshot: &'a ProjectSnapshot, uid: &str) -> &'a TaskSummary {
+    &snapshot
+        .tasks
+        .iter()
+        .find(|row| row.summary.uid == uid)
+        .unwrap()
+        .summary
+}
+
+#[test]
+fn a_direct_save_returns_the_recorded_queue_with_the_saved_task() {
+    let saved = direct_save();
+    let (snapshot, uid) = (&saved.created.snapshot, &saved.created.created.uid);
+    let detail = saved.service.load_cached_detail(WORK, uid).unwrap();
+    assert!(detail.outbox_target.is_some());
+    assert_eq!(snapshot.outbox_target(), detail.outbox_target);
+    assert!(detail.matches_snapshot(snapshot));
+    let row = saved_row(snapshot, uid);
+    assert_eq!(row.title, "Draw a map");
+    assert_eq!(row.tags, ["paper"]);
+}
+
+#[test]
+fn a_direct_edit_after_a_direct_save_returns_the_edited_task() {
+    let saved = direct_save();
+    let uid = &saved.created.created.uid;
+    let queued = |snapshot: &ProjectSnapshot| {
+        snapshot
+            .remote
+            .as_ref()
+            .unwrap()
+            .queue
+            .task(&TaskUid::parse(uid).unwrap())
+            .unwrap()
+            .clone()
+    };
+    let changes = TaskChanges {
+        title: Some("Draw a large map".into()),
+        ..Default::default()
+    };
+    let edited = saved
+        .service
+        .update_task(
+            WORK,
+            uid,
+            &cadet_core::revision(&queued(&saved.created.snapshot)),
+            changes,
+            today(),
+        )
+        .unwrap();
+    assert!(edited.detail.matches_snapshot(&edited.snapshot));
+    assert_eq!(saved_row(&edited.snapshot, uid).title, "Draw a large map");
+    assert_eq!(
+        cadet_core::revision(&queued(&edited.snapshot)),
+        edited.detail.revision
+    );
+}
+
+#[test]
+fn direct_changes_return_the_recorded_queue() {
+    let saved = direct_save();
+    let service = &saved.service;
+    let uid = &saved.created.created.uid;
+    let target = saved.created.snapshot.outbox_target();
+    assert!(target.is_some());
+    let other = service
+        .create_task(WORK, draft("Buy paper"), today())
+        .unwrap()
+        .created;
+    let depends = service
+        .add_dependency(WORK, uid, &other.key.to_string(), today())
+        .unwrap();
+    assert!(depends.detail.matches_snapshot(&depends.snapshot));
+    assert_eq!(depends.snapshot.outbox_target(), target, "dependency");
+    let moved = service
+        .move_task(WORK, &other.uid, "doing", today())
+        .unwrap();
+    assert!(moved.detail.unwrap().matches_snapshot(&moved.snapshot));
+    assert_eq!(moved.snapshot.outbox_target(), target, "state");
+    let left = service.delete_task(WORK, uid, today()).unwrap();
+    assert_eq!(left.outbox_target(), target, "delete");
+}
+
+struct UnreadQueue {
+    machines: Machines,
+    desk: Desk,
+    queue: Outbox,
+    page: cadet_desktop::service::TaskRef,
+    target: cadet_app::outbox::OutboxProject,
+}
+
+impl UnreadQueue {
+    // The page knows where its changes go. The refresh that tells the window is held.
+    fn open(cx: &mut TestAppContext) -> Self {
+        let machines = Machines::new();
+        let service = CadetService::new(machines.mac());
+        service.save_source(form(&machines), &|_| {}).unwrap();
+        let page = service
+            .create_task(WORK, draft("Draw a map"), today())
+            .unwrap()
+            .created;
+        let target = service
+            .load_project(WORK, today())
+            .unwrap()
+            .outbox_target()
+            .unwrap();
+        let queue = Outbox::open(&machines.mac()).unwrap();
+        queue.clear_active_targets_for_source("studio").unwrap();
+        machines.set_mode(Mode::Held);
+        let mut desk = Desk::open(&machines, cx);
+        desk.wait_task(WORK, "Draw a map");
+        queue.record_project_target(&target, true).unwrap();
+        desk.open_task(&page);
+        let unread = Self {
+            machines,
+            desk,
+            queue,
+            page,
+            target,
+        };
+        assert_eq!(unread.shown_target(), None);
+        assert_eq!(
+            unread
+                .desk
+                .read(|w| w.detail_editor().unwrap().detail.outbox_target.clone()),
+            Some(unread.target.clone())
+        );
+        unread
+    }
+
+    fn shown_target(&self) -> Option<cadet_app::outbox::OutboxProject> {
+        self.desk
+            .read(|w| w.model().project_snapshot(WORK).unwrap().outbox_target())
+    }
+
+    fn save_title(&mut self, title: &str) {
+        self.desk.type_title(title);
+        self.desk
+            .act(|w, window, cx| w.commit_detail_title(window, cx));
+    }
+
+    fn wait_queue_read(&mut self) {
+        let target = self.target.clone();
+        self.desk.wait("the queue to be read", |w| {
+            w.active_requests() == 0
+                && w.model().project_snapshot(WORK).unwrap().outbox_target() == Some(target.clone())
+        });
+    }
+}
+
+#[gpui::test]
+fn a_change_is_saved_before_the_window_has_read_the_queue(cx: &mut TestAppContext) {
+    let mut unread = UnreadQueue::open(cx);
+    let page = unread.page.clone();
+    unread
+        .desk
+        .act(|w, _, cx| w.request_move_task(page, "done".into(), cx));
+    unread.machines.set_mode(Mode::Serve);
+    unread.wait_queue_read();
+    assert!(unread.machines.work_files()[0].contains("done"));
+}
+
+#[gpui::test]
+fn a_second_edit_follows_a_save_the_queue_did_not_know_of(cx: &mut TestAppContext) {
+    let mut unread = UnreadQueue::open(cx);
+    let puts = Arc::clone(&unread.machines.faults);
+    let before = puts.task_puts_arrived.load(Ordering::SeqCst);
+    unread.save_title("Draw a large map");
+    unread.machines.set_mode(Mode::WorkPutHeld);
+    unread.desk.wait("the first save to arrive", |_| {
+        puts.task_puts_arrived.load(Ordering::SeqCst) > before
+    });
+    unread.save_title("Draw a small map");
+    unread.machines.set_mode(Mode::Serve);
+    let machines = &unread.machines;
+    unread.desk.wait("the second title to be saved", |w| {
+        w.active_requests() == 0 && machines.work_files()[0].contains("Draw a small map")
+    });
+    assert!(unread.queue.problems().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn a_change_refused_for_a_waiting_one_keeps_its_text_and_can_be_sent_again(
+    cx: &mut TestAppContext,
+) {
+    let mut unread = UnreadQueue::open(cx);
+    let mut other = unread
+        .desk
+        .read(|w| w.detail_editor().unwrap().detail.task.clone());
+    other.uid = TaskUid::generate();
+    other.title = "Buy paper".into();
+    unread.desk.type_title("Draw a large map");
+    let (queue, target) = (&unread.queue, &unread.target);
+    // In one step, as the window reads the queue by itself once it hears of the waiting change.
+    unread.desk.act(|w, window, cx| {
+        queue
+            .enqueue(target, cadet_app::outbox::TaskChange::create(other))
+            .unwrap();
+        w.commit_detail_title(window, cx);
+    });
+    unread.machines.set_mode(Mode::WorkBusy);
+    unread.wait_queue_read();
+    assert!(
+        unread.desk.toast().contains("still waiting to be sent"),
+        "{}",
+        unread.desk.toast()
+    );
+    assert_eq!(unread.desk.typed_title(), "Draw a large map");
+    unread
+        .desk
+        .act(|w, window, cx| w.commit_detail_title(window, cx));
+    wait_saved(&mut unread.desk, &unread.machines, 2);
 }

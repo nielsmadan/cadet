@@ -350,6 +350,24 @@ impl TaskDetailData {
                 snapshot.token_fingerprint(),
             )
     }
+
+    // The target this page knows, where the project was shown before its queue was read.
+    pub(crate) fn unread_target(
+        &self,
+        snapshot: &ProjectSnapshot,
+    ) -> Option<&cadet_app::outbox::OutboxProject> {
+        let unread = snapshot
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.queue == TaskQueue::Unknown);
+        self.outbox_target.as_ref().filter(|_| {
+            unread
+                && self.project.backend == snapshot.project.backend
+                && self.project.location() == snapshot.project.location()
+                && self.binding.as_deref() == snapshot.binding()
+                && self.token_fingerprint == snapshot.token_fingerprint()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1160,6 +1178,19 @@ impl Opened {
         snapshot.reconciled_clean = is_clean(report);
         snapshot
     }
+
+    fn written_snapshot(
+        self,
+        config: ProjectConfig,
+        report: &ReconcileReport,
+        today: jiff::civil::Date,
+    ) -> ProjectSnapshot {
+        if !self.is_remote() {
+            return self.snapshot(config, report, today);
+        }
+        let (reg, adapters) = (self.reg.clone(), self.adapters.clone());
+        task_queue::decorate(&reg, self.snapshot(config, report, today), &adapters, today)
+    }
 }
 
 fn remote_undone_change(
@@ -1798,7 +1829,7 @@ impl CadetService {
             uid: task.uid.as_str().to_string(),
             key: opened.names.client_key(&task.key).into_owned(),
         };
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let snapshot = opened.written_snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
         Ok(CreateOutcome {
@@ -2096,7 +2127,7 @@ impl CadetService {
             .map(|task| opened.names.client_key(&task.key).into_owned())
             .collect();
         let detail = opened.written_detail(cfg.clone(), &task_uid, written).ok();
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let snapshot = opened.written_snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
         Ok(MoveOutcome {
@@ -2145,7 +2176,7 @@ impl CadetService {
             .map_err(|err| opened.error(Step::Write, err))?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let snapshot = opened.written_snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
         Ok(snapshot)
@@ -2262,7 +2293,7 @@ impl CadetService {
             });
         opened.names.display_task(&mut written);
         let can_undo_known = opened.can_undo_known().is_some();
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let snapshot = opened.written_snapshot(cfg, &report, today);
         Ok(UpdateOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
@@ -2356,7 +2387,7 @@ impl CadetService {
         let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written.clone()))?;
         opened.names.display_task(&mut written);
         let can_undo_known = opened.can_undo_known().is_some();
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let snapshot = opened.written_snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
         Ok(UpdateOutcome {
@@ -2645,12 +2676,7 @@ impl CadetService {
             .and_then(|mut opened| {
                 let report = opened.reconcile()?;
                 let config = opened.config()?;
-                Ok(task_queue::decorate(
-                    reg,
-                    opened.snapshot(config, &report, today),
-                    &self.adapters,
-                    today,
-                ))
+                Ok(opened.written_snapshot(config, &report, today))
             });
         let (snapshot, not_refreshed) = match refreshed {
             Ok(snapshot) => (snapshot, None),
@@ -3086,7 +3112,7 @@ impl CadetService {
         let (snapshot, detail) = match opened.reconcile().and_then(|report| {
             let cfg = opened.config()?;
             let detail = opened.written_detail(cfg.clone(), &task_uid, None)?;
-            let snapshot = opened.snapshot(cfg, &report, today);
+            let snapshot = opened.written_snapshot(cfg, &report, today);
             Ok((snapshot, detail))
         }) {
             Ok((snapshot, detail)) => (Some(snapshot), Some(detail)),
@@ -3271,7 +3297,7 @@ impl Opened {
                         self.detail_of(cfg.clone(), written.clone())
                     }
                 };
-                (detail, self.snapshot(cfg, &report, today))
+                (detail, self.written_snapshot(cfg, &report, today))
             }
             Err(err) => {
                 let detail = self
@@ -3963,6 +3989,7 @@ pub enum WorkerCommand {
         project: Box<Project>,
         expected_binding: Option<String>,
         expected_token_fingerprint: Option<TokenFingerprint>,
+        expected_outbox: Option<cadet_app::outbox::OutboxProject>,
     },
     ReadQueuedProject {
         project_id: String,
@@ -4228,7 +4255,15 @@ pub(crate) fn execute_command_with_wait(
             project,
             expected_binding,
             expected_token_fingerprint,
+            expected_outbox,
         } => {
+            if let Some(expected) = expected_outbox
+                && let Err(error) = task_queue::check_direct_save(service, &project.id, &expected)
+            {
+                return crate::worker::CommandReply::from_command(&command)
+                    .into_service_error(error)
+                    .expect("a task change has a reply");
+            }
             let mut service = service.clone();
             service.task_target = Some(TaskTarget {
                 project: *project,

@@ -600,15 +600,43 @@ pub(super) fn cached_target(
     project: &Project,
     adapters: &AdapterRegistry,
 ) -> Option<OutboxProject> {
+    recorded_target(reg, project, adapters).ok().flatten()
+}
+
+fn recorded_target(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<Option<OutboxProject>, OutboxError> {
     if project.backend != BackendKind::Remote {
-        return None;
+        return Ok(None);
     }
-    let base = resolve_base_target(reg, project, adapters).ok().flatten()?;
-    let queue = Outbox::open(&reg.root).ok()?;
-    match queue.project_target_state(&base).ok()? {
-        Some((target, true)) => Some(target),
-        _ => None,
+    let Some(base) = resolve_base_target(reg, project, adapters)? else {
+        return Ok(None);
+    };
+    let state = Outbox::open(&reg.root)?.project_target_state(&base)?;
+    Ok(state.and_then(|(target, supported)| supported.then_some(target)))
+}
+
+pub(super) fn check_direct_save(
+    service: &CadetService,
+    project_id: &str,
+    expected: &OutboxProject,
+) -> Result<(), ServiceError> {
+    let (reg, project) = service.find_project(project_id)?;
+    let recorded = recorded_target(&reg, &project, service.adapters()).map_err(queue_error)?;
+    if recorded.as_ref() != Some(expected) {
+        return Err(ServiceError::TaskTargetChanged);
     }
+    let pending = Outbox::open(&reg.root)
+        .and_then(|queue| queue.pending_for_project(expected))
+        .map_err(queue_error)?;
+    if pending.waiting {
+        return Err(ServiceError::Message(
+            "Earlier changes to this project are still waiting to be sent. Try again.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn detail(
@@ -838,6 +866,117 @@ mod tests {
         assert_eq!(
             queue.project_target_state(&explicit_base).unwrap(),
             Some((explicit_bob, true))
+        );
+    }
+
+    struct DirectSave {
+        dir: tempfile::TempDir,
+        project: Project,
+        alice: OutboxProject,
+        queue: Outbox,
+    }
+
+    impl DirectSave {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let url = "http://127.0.0.1:1";
+            let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+            reg.update(|reg| {
+                reg.put_source("team", &CadetSource::cadet(url), false)?;
+                credentials::save_source_token(&reg.root, "team", url, "tok")
+            })
+            .unwrap();
+            let project = reg.source_project("team", "work").unwrap();
+            let alice = outbox::target_for_identity(&project, Some("alice")).unwrap();
+            let queue = Outbox::open(dir.path()).unwrap();
+            queue.record_project_target(&alice, true).unwrap();
+            Self {
+                dir,
+                project,
+                alice,
+                queue,
+            }
+        }
+
+        fn refusal(&self) -> ServiceError {
+            let reg = Registry::load_from(self.dir.path().to_path_buf()).unwrap();
+            let command = WorkerCommand::SaveTaskChange {
+                command: Box::new(WorkerCommand::MoveTask {
+                    project_id: self.project.id.clone(),
+                    uid: "01MB9GDEMXKQVMRCFZ93RBFNGM".into(),
+                    force: false,
+                    require_terminal: false,
+                    target_state: "done".into(),
+                    generation: 1,
+                    today: jiff::civil::date(2026, 8, 1),
+                }),
+                project: Box::new(self.project.clone()),
+                expected_binding: Some(reg.project_location(&self.project)),
+                expected_token_fingerprint: token_fingerprint(&reg, &self.project).ok(),
+                expected_outbox: Some(self.alice.clone()),
+            };
+            let service = CadetService::new(self.dir.path().to_path_buf());
+            super::super::execute_command_with_wait(&service, command, &|_, _| {}, &|_| {})
+                .task_write_error()
+                .expect("no server answers here")
+                .clone()
+        }
+    }
+
+    #[test]
+    fn a_direct_save_for_the_recorded_account_goes_to_the_server() {
+        let refusal = DirectSave::new().refusal();
+        assert!(
+            matches!(refusal, ServiceError::Remote { .. }),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_direct_save_is_refused_once_the_recorded_account_is_cleared() {
+        let save = DirectSave::new();
+        save.queue.clear_active_targets_for_source("team").unwrap();
+        assert_eq!(save.refusal(), ServiceError::TaskTargetChanged);
+    }
+
+    #[test]
+    fn a_direct_save_is_refused_for_another_account_behind_the_same_token() {
+        let save = DirectSave::new();
+        let bob = outbox::target_for_identity(&save.project, Some("bob")).unwrap();
+        save.queue.record_project_target(&bob, true).unwrap();
+        assert_eq!(save.refusal(), ServiceError::TaskTargetChanged);
+    }
+
+    #[test]
+    fn a_direct_save_does_not_overtake_a_waiting_change() {
+        let save = DirectSave::new();
+        let task = Task {
+            uid: TaskUid::generate(),
+            key: cadet_core::TaskKey {
+                prefix: "WRK".into(),
+                number: 1,
+            },
+            title: "Draw a map".into(),
+            state: "todo".into(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: cadet_core::Priority::new("normal"),
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            parent: None,
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        save.queue
+            .enqueue(&save.alice, TaskChange::create(task))
+            .unwrap();
+        assert!(
+            save.refusal()
+                .to_string()
+                .contains("still waiting to be sent")
         );
     }
 }

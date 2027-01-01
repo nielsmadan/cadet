@@ -53,6 +53,7 @@ pub struct ExternalConflict {
 
 #[derive(Debug, Clone, Default)]
 pub struct PendingDetailSave {
+    pub(crate) direct: bool,
     pub title: Option<String>,
     pub body: Option<String>,
     pub exit_body_edit: bool,
