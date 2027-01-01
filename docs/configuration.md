@@ -424,8 +424,8 @@ list_fields = ["review_ready", "points"]
 
 A field is shown as `name: value` with the name from `project.toml`. A task without a value, or
 in a project without that field, shows nothing for it. Long names and values are shortened. When
-the list is too narrow for the number of chosen fields, they move to a line below the title. The
-row's accessible name has the same parts as the row.
+the list is too narrow for the chosen fields that loaded projects declare, they move to a line
+below the title. The row's accessible name has the same parts as the row.
 
 Both keys are absent by default, and then the list shows every built-in part and no custom field.
 Edit them by hand while the app is closed: it reads the file when it starts, and a later choice in

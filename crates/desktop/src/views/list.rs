@@ -105,7 +105,7 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
     } else if groups.is_empty() {
         render_empty_tasks(model, palette, &weak)
     } else {
-        let fields_beside_title = items.fields_fit_beside_title(width);
+        let fields_beside_title = items.fields_fit_beside_title(width, &model.snapshot.projects);
         let mut children: Vec<AnyElement> = Vec::new();
         for group in &groups {
             let collapsed = model.collapsed_groups.contains(&group.id);

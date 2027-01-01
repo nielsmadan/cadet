@@ -108,9 +108,28 @@ impl ListItems {
             .collect()
     }
 
-    pub fn fields_fit_beside_title(&self, list_width: f32) -> bool {
-        let fields_width = (FIELD_CHIP_MAX_WIDTH + ROW_GAP) * self.fields.len() as f32;
+    pub fn fields_fit_beside_title(&self, list_width: f32, projects: &[ProjectSnapshot]) -> bool {
+        let fields_width =
+            (FIELD_CHIP_MAX_WIDTH + ROW_GAP) * self.declared_field_count(projects) as f32;
         list_width >= ONE_LINE_BASE_WIDTH + fields_width
+    }
+
+    fn declared_field_count(&self, projects: &[ProjectSnapshot]) -> usize {
+        if self.fields.is_empty() {
+            return 0;
+        }
+        let mut remaining: BTreeSet<&str> = self.fields.iter().map(String::as_str).collect();
+        let total = remaining.len();
+        for field in projects
+            .iter()
+            .flat_map(|project| project.config.iter().flat_map(|config| &config.fields))
+        {
+            remaining.remove(field.name.as_str());
+            if remaining.is_empty() {
+                return total;
+            }
+        }
+        total - remaining.len()
     }
 }
 
@@ -258,10 +277,76 @@ mod tests {
         assert_eq!(shown, ListItems::default());
     }
 
+    fn project_declaring(id: &str, fields: &[&str]) -> ProjectSnapshot {
+        let mut toml = format!(
+            "[project]\nid = \"{id}\"\nprefix = \"PRJ\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n"
+        );
+        for name in fields {
+            toml.push_str(&format!(
+                "\n[[fields]]\nname = \"{name}\"\ntype = \"str\"\n"
+            ));
+        }
+        ProjectSnapshot {
+            project: cadet_registry::Project {
+                id: id.into(),
+                path: None,
+                place: None,
+                backend: BackendKind::Markdown,
+                url: None,
+                remote_project: None,
+                token_env: None,
+                source: None,
+                dirs: Vec::new(),
+            },
+            config: Some(cadet_core::ProjectConfig::parse(&toml).unwrap()),
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: None,
+        }
+    }
+
     #[test]
     fn each_chosen_field_needs_more_width_to_stay_beside_the_title() {
-        assert!(choosing(&["a"]).fields_fit_beside_title(800.));
-        assert!(!choosing(&["a", "b"]).fields_fit_beside_title(800.));
-        assert!(choosing(&["a", "b"]).fields_fit_beside_title(1020.));
+        let projects = [project_declaring("p", &["a", "b"])];
+        assert!(choosing(&["a"]).fields_fit_beside_title(800., &projects));
+        assert!(!choosing(&["a", "b"]).fields_fit_beside_title(800., &projects));
+        assert!(choosing(&["a", "b"]).fields_fit_beside_title(1020., &projects));
+    }
+
+    #[test]
+    fn unavailable_saved_fields_do_not_consume_width() {
+        let mut unloaded = project_declaring("unloaded", &[]);
+        unloaded.config = None;
+        let projects = [project_declaring("p", &["a"]), unloaded];
+        assert!(choosing(&["a", "gone"]).fields_fit_beside_title(800., &projects));
+        assert!(choosing(&["gone"]).fields_fit_beside_title(560., &projects));
+    }
+
+    #[test]
+    fn duplicate_chosen_fields_are_counted_once() {
+        let projects = [
+            project_declaring("p1", &["a"]),
+            project_declaring("p2", &["a"]),
+        ];
+        assert!(choosing(&["a", "a"]).fields_fit_beside_title(800., &projects));
+    }
+
+    #[test]
+    fn declared_fields_across_projects_keep_their_width_without_tasks() {
+        let projects = [
+            project_declaring("p1", &["a"]),
+            project_declaring("p2", &["b"]),
+        ];
+        assert!(!choosing(&["a", "b", "gone"]).fields_fit_beside_title(800., &projects));
+        assert!(choosing(&["a", "b", "gone"]).fields_fit_beside_title(1020., &projects));
     }
 }
