@@ -255,6 +255,18 @@ impl ProjectSnapshot {
         }
         state.queue.target().cloned()
     }
+
+    pub fn binding(&self) -> Option<&str> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.binding.as_deref())
+    }
+
+    pub fn token_fingerprint(&self) -> Option<TokenFingerprint> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.token_fingerprint)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -280,12 +292,63 @@ pub struct TaskDetailData {
     pub hierarchy: cadet_app::TaskHierarchy,
     pub parent_support: Option<bool>,
     pub project: Project,
+    pub binding: Option<String>,
+    pub token_fingerprint: Option<TokenFingerprint>,
+    pub outbox_target: Option<cadet_app::outbox::OutboxProject>,
     pub config: ProjectConfig,
     pub task: Task,
     pub dependencies: Vec<Dependency>,
     pub file_path: Option<String>,
     pub revision: Revision,
     pub can_undo: bool,
+}
+
+fn targets_compatible(
+    seen_outbox: Option<&cadet_app::outbox::OutboxProject>,
+    current_outbox: Option<&cadet_app::outbox::OutboxProject>,
+    seen_token: Option<TokenFingerprint>,
+    current_token: Option<TokenFingerprint>,
+) -> bool {
+    match (seen_outbox, current_outbox) {
+        (Some(a), Some(b)) => {
+            if a != b {
+                return false;
+            }
+            if !a.is_legacy_endpoint() {
+                return true;
+            }
+            seen_token == current_token
+        }
+        (Some(_), None) => false,
+        (None, _) => seen_token == current_token,
+    }
+}
+
+impl TaskDetailData {
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.project.backend == other.project.backend
+            && self.project.location() == other.project.location()
+            && self.binding == other.binding
+            && targets_compatible(
+                self.outbox_target.as_ref(),
+                other.outbox_target.as_ref(),
+                self.token_fingerprint,
+                other.token_fingerprint,
+            )
+    }
+
+    pub fn matches_snapshot(&self, snapshot: &ProjectSnapshot) -> bool {
+        let current_outbox = snapshot.outbox_target();
+        self.project.backend == snapshot.project.backend
+            && self.project.location() == snapshot.project.location()
+            && self.binding.as_deref() == snapshot.binding()
+            && targets_compatible(
+                self.outbox_target.as_ref(),
+                current_outbox.as_ref(),
+                self.token_fingerprint,
+                snapshot.token_fingerprint(),
+            )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,13 +790,20 @@ pub fn default_adapters() -> AdapterRegistry {
 }
 
 #[derive(Debug, Clone)]
+struct TaskTarget {
+    project: Project,
+    binding: Option<String>,
+    token_fingerprint: Option<TokenFingerprint>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
     adapters: AdapterRegistry,
     own_writes: OwnWrites,
     lock_wait_limit: Option<Duration>,
     index_init: Arc<Mutex<bool>>,
-    task_target: Option<Project>,
+    task_target: Option<TaskTarget>,
     #[cfg(test)]
     crash_plan: Arc<Mutex<Option<CrashPlan>>>,
     #[cfg(test)]
@@ -762,6 +832,7 @@ struct Opened {
     project: Project,
     binding: Option<String>,
     reg: Registry,
+    adapters: AdapterRegistry,
     local_config: Option<ProjectConfig>,
     md_filter: TaskPathFilter,
     stamp_before_cfg: Option<DbStamp>,
@@ -920,10 +991,17 @@ impl Opened {
             self.app().task_dependencies(&task)
         }
         .unwrap_or_default();
+        let outbox_target = self
+            .is_remote()
+            .then(|| task_queue::cached_target(&self.reg, &self.project, &self.adapters))
+            .flatten();
         detail_data(
             self.app(),
             &self.names,
             &self.project,
+            self.is_remote().then(|| self.binding.clone()).flatten(),
+            self.token_fingerprint,
+            outbox_target,
             config,
             task,
             dependencies,
@@ -978,6 +1056,7 @@ impl Opened {
                 ProjectAccess::Listed,
                 self.capabilities,
                 self.binding.clone(),
+                self.token_fingerprint,
                 today,
             ),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
@@ -1543,10 +1622,18 @@ impl CadetService {
         let cached = app
             .cached_detail(&task_uid)
             .map_err(|err| service_error(&project, Step::Read, err))?;
+        let is_remote = project.backend == BackendKind::Remote;
         Ok(detail_data(
             &app,
             &ProjectNames::new(&reg, &project.id),
             &project,
+            is_remote.then(|| reg.project_location(&project)),
+            is_remote
+                .then(|| cadet_sources::token_fingerprint(&reg, &project).ok())
+                .flatten(),
+            is_remote
+                .then(|| task_queue::cached_target(&reg, &project, &self.adapters))
+                .flatten(),
             cached.config,
             cached.task,
             cached.dependencies,
@@ -2348,8 +2435,15 @@ impl CadetService {
             })
             .ok_or_else(|| ServiceError::Message(format!("unknown project `{project_id}`")))?;
         if let Some(target) = &self.task_target
-            && target.id == project_id
-            && !target.is_at(&project)
+            && target.project.id == project_id
+            && (!target.project.is_at(&project)
+                || target
+                    .binding
+                    .as_deref()
+                    .is_some_and(|expected| reg.project_location(&project) != expected)
+                || target.token_fingerprint.is_some_and(|expected| {
+                    cadet_sources::token_fingerprint(&reg, &project).ok() != Some(expected)
+                }))
         {
             return Err(ServiceError::TaskTargetChanged);
         }
@@ -2427,6 +2521,7 @@ impl CadetService {
             project: project.clone(),
             binding: Some(reg.project_location(project)),
             reg: reg.clone(),
+            adapters: self.adapters.clone(),
             local_config,
             md_filter,
             stamp_before_cfg,
@@ -2945,6 +3040,9 @@ fn cached_snapshot(
             .then(|| cached_project_storage(reg, project))
             .flatten()
     });
+    let token_fp = (project.backend == BackendKind::Remote)
+        .then(|| cadet_sources::token_fingerprint(reg, project).ok())
+        .flatten();
     let names = ProjectNames::new(reg, &project.id);
     let cached = open_cached_with_adapters(reg, project, adapters)
         .map_err(|err| err.to_string())
@@ -2962,6 +3060,7 @@ fn cached_snapshot(
                     access,
                     capabilities,
                     binding.clone(),
+                    token_fp,
                     today,
                 ))),
                 Err(err) => Err(err.to_string()),
@@ -2981,6 +3080,7 @@ fn cached_snapshot(
         remote.access = access;
         remote.capabilities = capabilities;
         remote.binding = binding;
+        remote.token_fingerprint = token_fp;
         remote.names = names;
     }
     if project.source.is_none() {
@@ -3003,6 +3103,7 @@ fn cached_rows(
     access: ProjectAccess,
     capabilities: SourceCapabilities,
     binding: Option<String>,
+    token_fingerprint: Option<TokenFingerprint>,
     today: jiff::civil::Date,
 ) -> ProjectSnapshot {
     let CachedList {
@@ -3045,6 +3146,7 @@ fn cached_rows(
             access,
             capabilities,
             binding,
+            token_fingerprint,
             problem: None,
         }),
         ..error_snapshot(project, Some(config), String::new())
@@ -3160,10 +3262,14 @@ fn resolve_canonical_key(app: &App, uid: &TaskUid) -> Result<TaskKey, ServiceErr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail_data(
     app: &App,
     names: &ProjectNames,
     project: &Project,
+    binding: Option<String>,
+    token_fingerprint: Option<TokenFingerprint>,
+    outbox_target: Option<cadet_app::outbox::OutboxProject>,
     mut config: ProjectConfig,
     mut task: Task,
     mut dependencies: Vec<Dependency>,
@@ -3202,6 +3308,9 @@ fn detail_data(
         hierarchy,
         parent_support,
         project: project.clone(),
+        binding,
+        token_fingerprint,
+        outbox_target,
         config,
         revision,
         task,
@@ -3231,6 +3340,9 @@ fn build_detail(
             app,
             names,
             project,
+            None,
+            None,
+            None,
             config,
             task,
             dependencies,
@@ -3278,6 +3390,7 @@ pub(crate) fn error_snapshot(
             access: ProjectAccess::Listed,
             capabilities: SourceCapabilities::read_only(),
             binding: None,
+            token_fingerprint: None,
             problem: None,
         }),
     }
@@ -3477,6 +3590,8 @@ pub enum WorkerCommand {
     SaveTaskChange {
         command: Box<WorkerCommand>,
         project: Box<Project>,
+        expected_binding: Option<String>,
+        expected_token_fingerprint: Option<TokenFingerprint>,
     },
     ReadQueuedProject {
         project_id: String,
@@ -3737,9 +3852,18 @@ pub(crate) fn execute_command_with_wait(
 ) -> WorkerEvent {
     match cmd {
         WorkerCommand::StoreTaskChange(mutation) => task_queue::store(service, *mutation),
-        WorkerCommand::SaveTaskChange { command, project } => {
+        WorkerCommand::SaveTaskChange {
+            command,
+            project,
+            expected_binding,
+            expected_token_fingerprint,
+        } => {
             let mut service = service.clone();
-            service.task_target = Some(*project);
+            service.task_target = Some(TaskTarget {
+                project: *project,
+                binding: expected_binding,
+                token_fingerprint: expected_token_fingerprint,
+            });
             execute_command_with_wait(&service, *command, warn, on_lock_wait)
         }
         WorkerCommand::ReadQueuedProject { project_id, today } => WorkerEvent::QueuedProjectRead {

@@ -1024,3 +1024,859 @@ fn desktop_recovers_legacy_empty_capabilities_and_refuses_writes_offline() {
         assert!(ob.waiting_changes().unwrap().is_empty());
     }
 }
+
+mod shared_account_switch {
+    use super::*;
+    use cadet_core::{
+        Backend, BackendError, ChangeSet, Cursor, Observed, Priority, ProjectConfig, PutOptions,
+        Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, Workflow, revision,
+    };
+    use cadet_registry::SourceConfig;
+    use cadet_sources::{
+        AdapterDescriptor, ConnectContext, DiscoveredProject, OpenProjectOptions, ProjectAccess,
+        SourceAdapter, SourceBackend, SourceConnection, SourceDiscovery, SourceError,
+    };
+    use std::collections::BTreeMap;
+
+    pub const SHARED_URL: &str = "http://127.0.0.1:49152";
+    pub const TOKEN_A: &str = "synthetic-acct-a-token";
+    pub const TOKEN_B: &str = "synthetic-acct-b-token";
+
+    struct AccountState {
+        title: String,
+        body: String,
+        writes: Vec<(String, String)>,
+    }
+
+    pub struct SharedAccounts {
+        uid: TaskUid,
+        accounts: Mutex<BTreeMap<String, AccountState>>,
+    }
+
+    impl SharedAccounts {
+        pub fn new() -> Self {
+            let accounts = ["acct-a", "acct-b"]
+                .into_iter()
+                .map(|acct| {
+                    (
+                        acct.to_string(),
+                        AccountState {
+                            title: "Shared title".to_string(),
+                            body: "Shared body".to_string(),
+                            writes: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+            Self {
+                uid: TaskUid::derived(&["synthetic-shared-task", "alpha", "ext-1"]),
+                accounts: Mutex::new(accounts),
+            }
+        }
+
+        fn config() -> ProjectConfig {
+            ProjectConfig {
+                id: "alpha".into(),
+                name: "Alpha".into(),
+                prefix: "SHR".into(),
+                prefix_aliases: Vec::new(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+                workflow: Workflow {
+                    states: vec!["todo".into(), "done".into()],
+                    initial: "todo".into(),
+                    terminal: vec!["done".into()],
+                    transitions: BTreeMap::new(),
+                },
+                priorities: Default::default(),
+                defaults: Default::default(),
+                fields: Vec::new(),
+                require_hold_reason: false,
+            }
+        }
+
+        fn task_for(&self, account: &str) -> Task {
+            let guard = self.accounts.lock().unwrap();
+            let state = &guard[account];
+            let ts: jiff::Timestamp = "2026-08-01T10:00:00Z".parse().unwrap();
+            Task {
+                uid: self.uid.clone(),
+                key: TaskKey::new("SHR", 1),
+                title: state.title.clone(),
+                state: "todo".into(),
+                created: ts,
+                updated: ts,
+                due: None,
+                priority: Priority::Normal,
+                tags: Vec::new(),
+                renumbered_from: None,
+                possible_duplicate_of: None,
+                depends_on: Vec::new(),
+                parent: None,
+                fields: BTreeMap::new(),
+                body: state.body.clone(),
+            }
+        }
+
+        pub fn title_writes(&self, account: &str) -> Vec<String> {
+            self.accounts.lock().unwrap()[account]
+                .writes
+                .iter()
+                .map(|(title, _)| title.clone())
+                .collect()
+        }
+
+        pub fn writes(&self, account: &str) -> Vec<(String, String)> {
+            self.accounts.lock().unwrap()[account].writes.clone()
+        }
+    }
+
+    pub struct SameIdAccountAdapter {
+        shared: Arc<SharedAccounts>,
+        allow_outbox: bool,
+    }
+
+    impl SameIdAccountAdapter {
+        pub fn new(shared: Arc<SharedAccounts>, allow_outbox: bool) -> Self {
+            Self {
+                shared,
+                allow_outbox,
+            }
+        }
+
+        fn caps(allow_outbox: bool) -> SourceCapabilities {
+            SourceCapabilities {
+                edit: true,
+                outbox: allow_outbox,
+                ..SourceCapabilities::read_only()
+            }
+        }
+    }
+
+    impl SourceAdapter for SameIdAccountAdapter {
+        fn descriptor(&self) -> AdapterDescriptor {
+            AdapterDescriptor {
+                kind: "accttest".into(),
+                label: "Account Switch Test".into(),
+                requires_url: true,
+                default_url: None,
+                requires_explicit_account: true,
+                capabilities: Self::caps(self.allow_outbox),
+            }
+        }
+
+        fn validate_config(&self, _name: &str, _config: &SourceConfig) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn connect(
+            &self,
+            ctx: ConnectContext<'_>,
+            _warn: &dyn Fn(&str),
+        ) -> Result<Arc<dyn SourceConnection>, SourceError> {
+            let account = ctx
+                .config
+                .account
+                .as_deref()
+                .filter(|acct| matches!(*acct, "acct-a" | "acct-b"))
+                .ok_or_else(|| SourceError::TokenRejected("bad account".into()))?;
+            Ok(Arc::new(SameIdAccountConn {
+                shared: Arc::clone(&self.shared),
+                account: account.into(),
+                endpoint: ctx.config.endpoint().to_string(),
+                allow_outbox: self.allow_outbox,
+            }))
+        }
+    }
+
+    #[derive(Clone)]
+    struct SameIdAccountConn {
+        shared: Arc<SharedAccounts>,
+        account: String,
+        endpoint: String,
+        allow_outbox: bool,
+    }
+
+    impl SourceConnection for SameIdAccountConn {
+        fn kind(&self) -> &str {
+            "accttest"
+        }
+
+        fn endpoint(&self) -> &str {
+            &self.endpoint
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            SameIdAccountAdapter::caps(self.allow_outbox)
+        }
+
+        fn account_id(&self) -> Result<Option<String>, SourceError> {
+            Ok(Some(self.account.clone()))
+        }
+
+        fn discover(&self, _checkpoint: Option<&[u8]>) -> Result<SourceDiscovery, SourceError> {
+            let caps = SameIdAccountAdapter::caps(self.allow_outbox);
+            Ok(SourceDiscovery {
+                account: Some(self.account.clone()),
+                server_version: None,
+                projects: vec![DiscoveredProject {
+                    id: "alpha".into(),
+                    provider_id: "alpha".into(),
+                    display_name: Some("Alpha".into()),
+                    storage: None,
+                    access: ProjectAccess::Listed,
+                    capabilities: caps,
+                }],
+                completeness: ListingCompleteness::Complete,
+                checkpoint: None,
+                capabilities: caps,
+                is_stored: false,
+            })
+        }
+
+        fn open_project(
+            &self,
+            _project_id: &str,
+            _options: OpenProjectOptions,
+        ) -> Result<Box<dyn SourceBackend>, SourceError> {
+            Ok(Box::new(SameIdAccountBackend { conn: self.clone() }))
+        }
+    }
+
+    #[derive(Clone)]
+    struct SameIdAccountBackend {
+        conn: SameIdAccountConn,
+    }
+
+    impl SourceBackend for SameIdAccountBackend {
+        fn source_capabilities(&self) -> SourceCapabilities {
+            SameIdAccountAdapter::caps(self.conn.allow_outbox)
+        }
+
+        fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_queued_errors(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_cached_read_timeout(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn clone_backend(&self) -> Option<Box<dyn SourceBackend>> {
+            Some(Box::new(self.clone()))
+        }
+
+        fn connection(&self) -> Option<Arc<dyn SourceConnection>> {
+            Some(Arc::new(self.conn.clone()))
+        }
+
+        fn into_backend(self: Box<Self>) -> Box<dyn Backend> {
+            self
+        }
+    }
+
+    impl Backend for SameIdAccountBackend {
+        fn capabilities(&self) -> SourceCapabilities {
+            SameIdAccountAdapter::caps(self.conn.allow_outbox)
+        }
+
+        fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+            Ok(SharedAccounts::config())
+        }
+
+        fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported {
+                capability: "updating project configuration".into(),
+            })
+        }
+
+        fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            let task = self.conn.shared.task_for(&self.conn.account);
+            Ok((task.uid == uid).then_some(task))
+        }
+
+        fn put(
+            &self,
+            task: Task,
+            expected: Option<Revision>,
+            _options: PutOptions,
+        ) -> Result<Revision, BackendError> {
+            let current = self.conn.shared.task_for(&self.conn.account);
+            if expected.as_ref() != Some(&revision(&current)) {
+                return Err(BackendError::RevisionMismatch);
+            }
+            let mut accounts = self.conn.shared.accounts.lock().unwrap();
+            let state = accounts.get_mut(&self.conn.account).unwrap();
+            state.title = task.title.clone();
+            state.body = task.body.clone();
+            state.writes.push((task.title.clone(), task.body.clone()));
+            drop(accounts);
+            let updated = self.conn.shared.task_for(&self.conn.account);
+            Ok(revision(&updated))
+        }
+
+        fn delete(&self, _uid: TaskUid, _expected: Option<Revision>) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported {
+                capability: "deleting tasks".into(),
+            })
+        }
+
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _key: TaskKey,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Task, BackendError> {
+            Err(BackendError::Unsupported {
+                capability: "adopting tasks".into(),
+            })
+        }
+
+        fn scan(&self, _since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+            let task = self.conn.shared.task_for(&self.conn.account);
+            let observed = vec![Observed {
+                path: task.uid.as_str().to_string(),
+                uid: Some(task.uid.clone()),
+                revision: revision(&task),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            }];
+            let tasks = [(task.uid.as_str().to_string(), task)]
+                .into_iter()
+                .collect();
+            Ok(ChangeSet::Snapshot {
+                snapshot: Snapshot {
+                    observed,
+                    complete: true,
+                    unreadable: Vec::new(),
+                    non_tasks: Vec::new(),
+                    unmaterialised: Vec::new(),
+                    unreadable_keys: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: Default::default(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
+                    path_filter: None,
+                },
+                tasks,
+                cursor: None,
+            })
+        }
+
+        fn has_authoritative_snapshots(&self) -> bool {
+            true
+        }
+
+        fn snapshots_are_complete_truth(&self) -> bool {
+            true
+        }
+
+        fn is_remote(&self) -> bool {
+            true
+        }
+    }
+
+    pub fn source_form(account: &str, token: &str, replace: bool) -> SourceForm {
+        SourceForm {
+            name: "acctsrc".into(),
+            kind: "accttest".into(),
+            url: SHARED_URL.into(),
+            account: Some(account.into()),
+            token: Some(Secret::new(token)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace,
+        }
+    }
+}
+
+#[gpui::test]
+fn desktop_refuses_open_editor_save_after_account_switch_with_same_endpoint_project_task_and_revision(
+    cx: &mut TestAppContext,
+) {
+    use shared_account_switch::{
+        SameIdAccountAdapter, SharedAccounts, TOKEN_A, TOKEN_B, source_form,
+    };
+
+    let shared = Arc::new(SharedAccounts::new());
+    let mut adapters = AdapterRegistry::default();
+    adapters.register(Arc::new(SameIdAccountAdapter::new(
+        Arc::clone(&shared),
+        false,
+    )));
+
+    let machines = Machines::new();
+    let service = CadetService::with_adapters(machines.mac(), adapters.clone());
+    service
+        .save_source(source_form("acct-a", TOKEN_A, false), &|_| {})
+        .unwrap();
+
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters.clone(), cx);
+    desk.wait("account A task loaded", |w| {
+        w.model()
+            .project_snapshot("acctsrc/alpha")
+            .is_some_and(|p| p.tasks.iter().any(|t| t.summary.title == "Shared title"))
+            && w.active_requests() == 0
+    });
+
+    let task_a = desk.task("acctsrc/alpha", "Shared title");
+    desk.open_task(&task_a);
+    desk.wait("detail editor loaded for A", |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+    let binding_a = desk
+        .read(|w| w.detail_editor().unwrap().detail.binding.clone())
+        .expect("detail editor carries account A binding");
+    assert!(binding_a.contains("acct-a"), "{binding_a}");
+
+    desk.type_title("Old edit from A");
+    assert!(desk.read(|w| w.detail_editor().unwrap().title_dirty));
+
+    service
+        .save_source(source_form("acct-b", TOKEN_B, true), &|_| {})
+        .unwrap();
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("worker refusal settled", |w| w.active_requests() == 0);
+    let toast1 = desk
+        .read(|w| w.model().transient_toast.clone())
+        .expect("visible refusal toast");
+    assert!(toast1.contains("changed its target"), "{toast1}");
+    assert!(shared.title_writes("acct-a").is_empty());
+    assert!(shared.title_writes("acct-b").is_empty());
+
+    desk.act(|w, _, cx| w.dismiss_toast(cx));
+    assert!(desk.read(|w| w.model().transient_toast.is_none()));
+
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("workspace reloaded to B", |w| {
+        w.model()
+            .project_snapshot("acctsrc/alpha")
+            .and_then(|p| p.binding())
+            .is_some_and(|b| b.contains("acct-b"))
+            && w.active_requests() == 0
+    });
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.binding.clone()),
+        Some(binding_a),
+        "background reload must not rebind a dirty open editor to account B"
+    );
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("UI refusal settled", |w| w.active_requests() == 0);
+    let toast2 = desk
+        .read(|w| w.model().transient_toast.clone())
+        .expect("visible refusal toast after reload");
+    assert!(toast2.contains("changed its target"), "{toast2}");
+    assert!(shared.title_writes("acct-a").is_empty());
+    assert!(shared.title_writes("acct-b").is_empty());
+
+    desk.act(|w, window, cx| {
+        w.discard_detail_title(window, cx);
+        w.pop_detail(window, cx);
+    });
+    let task_b = desk.task("acctsrc/alpha", "Shared title");
+    desk.open_task(&task_b);
+    desk.wait("detail editor loaded fresh for B", |w| {
+        w.detail_editor()
+            .and_then(|e| e.detail.binding.as_deref())
+            .is_some_and(|b| b.contains("acct-b"))
+            && w.active_requests() == 0
+    });
+    desk.type_title("Fresh edit for B");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("fresh edit for B saved", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.title == "Fresh edit for B" && !e.title_dirty)
+    });
+    assert!(shared.title_writes("acct-a").is_empty());
+    assert_eq!(shared.title_writes("acct-b"), vec!["Fresh edit for B"]);
+}
+
+#[gpui::test]
+fn desktop_refuses_queued_open_editor_save_after_account_switch_with_zero_outbox_changes(
+    cx: &mut TestAppContext,
+) {
+    use shared_account_switch::{
+        SameIdAccountAdapter, SharedAccounts, TOKEN_A, TOKEN_B, source_form,
+    };
+
+    let shared = Arc::new(SharedAccounts::new());
+    let mut adapters = AdapterRegistry::default();
+    adapters.register(Arc::new(SameIdAccountAdapter::new(
+        Arc::clone(&shared),
+        true,
+    )));
+
+    let machines = Machines::new();
+    let service = CadetService::with_adapters(machines.mac(), adapters.clone());
+    service
+        .save_source(source_form("acct-a", TOKEN_A, false), &|_| {})
+        .unwrap();
+
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters.clone(), cx);
+    desk.wait("outbox ready for account A", |w| {
+        w.model()
+            .project_snapshot("acctsrc/alpha")
+            .and_then(|p| p.outbox_target())
+            .is_some()
+            && w.active_requests() == 0
+    });
+
+    let task_a = desk.task("acctsrc/alpha", "Shared title");
+    desk.open_task(&task_a);
+    desk.wait("queued detail editor loaded for A", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.outbox_target.is_some())
+            && w.active_requests() == 0
+    });
+    desk.type_title("Old queued edit from A");
+
+    service
+        .save_source(source_form("acct-b", TOKEN_B, true), &|_| {})
+        .unwrap();
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("queued pre-refresh refusal settled", |w| {
+        w.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    assert!(shared.writes("acct-a").is_empty());
+    assert!(shared.writes("acct-b").is_empty());
+    let ob = cadet_app::outbox::Outbox::open(&machines.mac()).unwrap();
+    assert!(ob.waiting_changes().unwrap().is_empty());
+
+    desk.act(|w, _, cx| w.dismiss_toast(cx));
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("workspace refreshed with outbox target for B", |w| {
+        w.model()
+            .project_snapshot("acctsrc/alpha")
+            .and_then(|p| p.binding())
+            .is_some_and(|b| b.contains("acct-b"))
+            && w.model()
+                .project_snapshot("acctsrc/alpha")
+                .and_then(|p| p.outbox_target())
+                .is_some()
+            && w.active_requests() == 0
+    });
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("queued post-refresh UI refusal settled", |w| {
+        w.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    assert!(shared.writes("acct-a").is_empty());
+    assert!(shared.writes("acct-b").is_empty());
+    assert!(ob.waiting_changes().unwrap().is_empty());
+
+    desk.act(|w, window, cx| {
+        w.discard_detail_title(window, cx);
+        w.pop_detail(window, cx);
+    });
+    let task_b = desk.task("acctsrc/alpha", "Shared title");
+    desk.open_task(&task_b);
+    desk.wait("detail editor reopened for B", |w| {
+        w.detail_editor()
+            .and_then(|e| e.detail.binding.as_deref())
+            .is_some_and(|b| b.contains("acct-b"))
+            && w.active_requests() == 0
+    });
+    desk.type_title("Fresh queued edit for B");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("fresh queued edit for B saved", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.title == "Fresh queued edit for B" && !e.title_dirty)
+    });
+    assert!(shared.writes("acct-a").is_empty());
+    assert!(
+        shared.title_writes("acct-b") == vec!["Fresh queued edit for B"]
+            || !ob.waiting_changes().unwrap().is_empty()
+    );
+}
+
+#[gpui::test]
+fn desktop_does_not_rebind_clean_open_editor_on_account_switch_refresh(cx: &mut TestAppContext) {
+    use shared_account_switch::{
+        SameIdAccountAdapter, SharedAccounts, TOKEN_A, TOKEN_B, source_form,
+    };
+
+    let shared = Arc::new(SharedAccounts::new());
+    let mut adapters = AdapterRegistry::default();
+    adapters.register(Arc::new(SameIdAccountAdapter::new(
+        Arc::clone(&shared),
+        false,
+    )));
+
+    let machines = Machines::new();
+    let service = CadetService::with_adapters(machines.mac(), adapters.clone());
+    service
+        .save_source(source_form("acct-a", TOKEN_A, false), &|_| {})
+        .unwrap();
+
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters.clone(), cx);
+    desk.wait("account A task loaded", |w| {
+        w.model()
+            .project_snapshot("acctsrc/alpha")
+            .is_some_and(|p| p.tasks.iter().any(|t| t.summary.title == "Shared title"))
+            && w.active_requests() == 0
+    });
+
+    let task_a = desk.task("acctsrc/alpha", "Shared title");
+    desk.open_task(&task_a);
+    desk.wait("clean detail editor loaded for A", |w| {
+        w.detail_editor().is_some() && w.active_requests() == 0
+    });
+    desk.act(|w, window, cx| w.set_detail_body_editing(true, window, cx));
+    let binding_a = desk
+        .read(|w| w.detail_editor().unwrap().detail.binding.clone())
+        .expect("clean editor binding for A");
+    assert!(desk.read(|w| !w.detail_editor().unwrap().is_dirty()));
+    assert!(desk.read(|w| w.detail_editor().unwrap().body_editing()));
+
+    service
+        .save_source(source_form("acct-b", TOKEN_B, true), &|_| {})
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait(
+        "workspace refreshed to B while clean editor stays open",
+        |w| {
+            w.model()
+                .project_snapshot("acctsrc/alpha")
+                .and_then(|p| p.binding())
+                .is_some_and(|b| b.contains("acct-b"))
+                && w.active_requests() == 0
+        },
+    );
+
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.binding.clone()),
+        Some(binding_a),
+        "clean open editor must not silently rebind to account B"
+    );
+
+    desk.type_title("Typed into un-rebound editor");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("save from clean-turned-dirty editor refused", |w| {
+        w.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    assert!(shared.writes("acct-a").is_empty());
+    assert!(shared.writes("acct-b").is_empty());
+}
+
+#[gpui::test]
+fn desktop_refuses_open_editor_save_after_cadet_server_identity_switch(cx: &mut TestAppContext) {
+    use crate::support::{TOKEN, write_project};
+    use cadet_registry::BackendKind;
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use std::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "synthetic-cadet-alice-tok";
+    const BOB_TOK: &str = "synthetic-cadet-bob-tok";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let studio = root.join("studio");
+    write_project(
+        &studio,
+        "work",
+        "WRK",
+        BackendKind::LocalDb,
+        &root.join("work.db"),
+    );
+
+    let policy = IdentitiesPolicy {
+        retired: Vec::new(),
+        identities: vec![
+            IdentityRule {
+                id: "alice".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["ALICE_TOK".into()],
+            },
+            IdentityRule {
+                id: "bob".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["BOB_TOK".into()],
+            },
+        ],
+    };
+    let auth = AuthRegistry::from_policy(Some(TOKEN), &policy, |key| match key {
+        "ALICE_TOK" => Some(ALICE_TOK.into()),
+        "BOB_TOK" => Some(BOB_TOK.into()),
+        _ => None,
+    })
+    .unwrap();
+    let storage = Arc::new(ConfiguredStorage::open(studio.clone(), None).unwrap());
+    let server_service = CadetService::new(studio);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    listener.set_nonblocking(true).unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20));
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            ready_tx.send(()).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = stop_rx => {}
+            }
+        });
+    });
+    ready_rx.recv().unwrap();
+
+    let machines = Machines::new();
+    let client = machines.mac();
+    let source_for = |token: &str, replace: bool| SourceForm {
+        name: "idstudio".into(),
+        kind: "cadet".into(),
+        url: url.clone(),
+        account: None,
+        token: Some(Secret::new(token)),
+        token_env: None,
+        projects: None,
+        exclude: Vec::new(),
+        replace,
+    };
+    let alice_target =
+        cadet_app::outbox::OutboxProject::for_identity("idstudio", &url, Some("alice"), "work")
+            .unwrap();
+    let bob_target =
+        cadet_app::outbox::OutboxProject::for_identity("idstudio", &url, Some("bob"), "work")
+            .unwrap();
+
+    let service = CadetService::new(client.clone());
+    service
+        .save_source(source_for(ALICE_TOK, false), &|_| {})
+        .unwrap();
+    service
+        .create_task("idstudio/work", draft("Identity shared title"), today())
+        .unwrap();
+
+    let mut desk = Desk::open_home(client.clone(), cx);
+    desk.wait("alice task and outbox target ready", |w| {
+        w.model()
+            .project_snapshot("idstudio/work")
+            .is_some_and(|p| {
+                p.outbox_target().as_ref() == Some(&alice_target)
+                    && p.tasks
+                        .iter()
+                        .any(|t| t.summary.title == "Identity shared title")
+            })
+            && w.active_requests() == 0
+    });
+
+    let task = desk.task("idstudio/work", "Identity shared title");
+    desk.open_task(&task);
+    desk.wait("detail editor loaded for alice", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.outbox_target.as_ref() == Some(&alice_target))
+            && w.active_requests() == 0
+    });
+    desk.type_title("Stale alice edit");
+
+    service
+        .save_source(source_for(BOB_TOK, true), &|_| {})
+        .unwrap();
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("pre-refresh refusal for alice->bob", |w| {
+        w.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    let ob = cadet_app::outbox::Outbox::open(&client).unwrap();
+    assert!(ob.waiting_changes().unwrap().is_empty());
+    assert_eq!(
+        server_service
+            .load_task_detail("work", &task.uid)
+            .unwrap()
+            .task
+            .title,
+        "Identity shared title"
+    );
+
+    desk.act(|w, _, cx| w.dismiss_toast(cx));
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("workspace refreshed to bob identity", |w| {
+        w.model()
+            .project_snapshot("idstudio/work")
+            .and_then(|p| p.outbox_target())
+            .as_ref()
+            == Some(&bob_target)
+            && w.active_requests() == 0
+    });
+
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("post-refresh refusal for alice->bob", |w| {
+        w.active_requests() == 0
+    });
+    assert!(
+        desk.toast().contains("changed its target"),
+        "{}",
+        desk.toast()
+    );
+    assert!(ob.waiting_changes().unwrap().is_empty());
+    assert_eq!(
+        server_service
+            .load_task_detail("work", &task.uid)
+            .unwrap()
+            .task
+            .title,
+        "Identity shared title"
+    );
+
+    desk.act(|w, window, cx| {
+        w.discard_detail_title(window, cx);
+        w.pop_detail(window, cx);
+    });
+    let task_bob = desk.task("idstudio/work", "Identity shared title");
+    desk.open_task(&task_bob);
+    desk.wait("detail editor reopened for bob", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.outbox_target.as_ref() == Some(&bob_target))
+            && w.active_requests() == 0
+    });
+    desk.type_title("Fresh bob edit");
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait("fresh bob edit synced", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.title == "Fresh bob edit" && !e.title_dirty)
+    });
+
+    let _ = stop_tx.send(());
+    handle.join().unwrap();
+}
