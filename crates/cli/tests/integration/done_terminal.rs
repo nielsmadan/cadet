@@ -236,6 +236,30 @@ fn done_preserves_transitions_batch_subtasks_and_force_with_custom_terminal() {
 }
 
 #[cfg(unix)]
+const TERMINAL_PROMPT_READY: &str = "  state › ";
+
+#[cfg(unix)]
+fn wait_for_prompt_ready(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stderr_bytes: &mut Vec<u8>,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    while !String::from_utf8_lossy(stderr_bytes).contains(TERMINAL_PROMPT_READY) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => stderr_bytes.extend(chunk),
+            Err(_) => {
+                return Err(format!(
+                    "prompt never appeared; stderr so far: {}",
+                    String::from_utf8_lossy(stderr_bytes)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn run_in_pty_with_hook(
     home: &Path,
     args: &[&str],
@@ -287,19 +311,10 @@ fn run_in_pty_with_hook(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut stderr_bytes = Vec::new();
-    while !String::from_utf8_lossy(&stderr_bytes).contains("Choose a terminal state:") {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(chunk) => stderr_bytes.extend(chunk),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "prompt never appeared; stderr so far: {}",
-                    String::from_utf8_lossy(&stderr_bytes)
-                );
-            }
-        }
+    if let Err(msg) = wait_for_prompt_ready(&rx, &mut stderr_bytes, deadline) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{msg}");
     }
 
     if let Some(hook) = while_prompting {
@@ -338,6 +353,38 @@ fn run_in_pty_with_hook(
 #[cfg(unix)]
 fn run_in_pty(home: &Path, args: &[&str], input: &[u8]) -> (i32, String, String) {
     run_in_pty_with_hook(home, args, input, None)
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_for_prompt_ready_waits_past_partial_menu_and_split_marker() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (tx, rx) = mpsc::channel();
+    tx.send(b"Choose a terminal state:\n  1".to_vec()).unwrap();
+    drop(tx);
+    let mut partial = Vec::new();
+    let err = wait_for_prompt_ready(&rx, &mut partial, Instant::now() + Duration::from_secs(2))
+        .unwrap_err();
+    assert!(err.contains("Choose a terminal state:\n  1"), "{err}");
+
+    let (tx, rx) = mpsc::channel();
+    tx.send(b"Choose a terminal state:\n  1".to_vec()).unwrap();
+    tx.send(b") shipped\n  2) wontfix\n  state \xe2\x80".to_vec())
+        .unwrap();
+    tx.send(b"\xba ".to_vec()).unwrap();
+    drop(tx);
+    let mut full = Vec::new();
+    wait_for_prompt_ready(&rx, &mut full, Instant::now() + Duration::from_secs(2)).unwrap();
+
+    let rendered = String::from_utf8(full).unwrap();
+    assert!(
+        rendered.contains("1) shipped")
+            && rendered.contains("2) wontfix")
+            && rendered.ends_with(TERMINAL_PROMPT_READY),
+        "{rendered:?}"
+    );
 }
 
 #[cfg(unix)]
