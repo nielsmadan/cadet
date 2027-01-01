@@ -1,0 +1,59 @@
+# Todoist
+
+Cadet can read the projects and active tasks of a Todoist account, in the CLI and in `cadet-desktop`. It never changes anything there. Cadet is not made by, affiliated with or supported by Doist.
+
+## Setup
+
+Copy the API token from Todoist's integration settings, then:
+
+```bash
+cadet source add todo --type todoist                        # asks for the token, not shown
+cadet source add todo --type todoist --token-stdin < token-file
+cadet source add todo --type todoist --token-env TODOIST_TOKEN
+```
+
+The token gives full access to the account, although Cadet only reads with it. It is stored like any other source token ([configuration.md](configuration.md#sources)) and sent only to `https://api.todoist.com`. Another address is refused.
+
+`source add` asks Todoist which account the token belongs to and saves that id as `account`. A token for a different account is refused from then on, and the cached tasks of one account are never shown for another. To switch, run `cadet source add todo --type todoist --account <id> --force`.
+
+Each project is `todo/<Todoist's project id>`. `cadet source ls` shows the names. `--only` and `--exclude` select projects as for any source.
+
+## What is shown
+
+| Todoist | Cadet |
+|---|---|
+| Active, completed | `open`, `done` |
+| No longer reported, reason unknown | `unlisted` |
+| Priority 1 to 4 as shown in Todoist | `p1` to `p4` |
+| Due date | `due`, as the day in the task's own time zone |
+| Due time, recurrence, deadline, duration, section, assignee | fields `due_at`, `repeats`, `deadline`, `duration`, `section`, `assignee` |
+| Labels, description | tags, body |
+| Sub-task | sub-task of the same parent |
+
+Task keys such as `HOME-3` are Cadet's own. The prefix comes from the project's name when Cadet first sees it and stays when the project is renamed. A task keeps its identity and its parent when it moves to another project, but gets a key of that project.
+
+- **Completing** a task marks it `done`. Tasks completed before the source was added are not imported.
+- **Completing one occurrence** of a recurring task moves the same task to its next date.
+- **Deleting** a task removes it.
+- **Deleting or archiving** a project keeps its last known tasks readable and marks the project, until you run `cadet project rm`.
+- **Losing access** to a project, or a task that is missing from an answer, deletes nothing. The last known tasks stay readable and are marked.
+
+## Staying current
+
+Cadet keeps one checkpoint per account and asks only for what has changed since. All projects and the checkpoint are saved together, so an interrupted refresh leaves the previous state as it was and the next one repeats it. Without a connection both clients show the last saved state.
+
+A command that opens a project within 10 seconds of the last refresh uses the saved state. `cadet source ls` and the refresh button in `cadet-desktop` always ask.
+
+If Todoist asks Cadet to slow down, no process sends a request for that account until that time has passed. If it no longer accepts the checkpoint, Cadet reads everything once, checks that the answer is for the same account, and matches the tasks by their Todoist ids.
+
+What is missing or uncertain is in [limitations.md](limitations.md#todoist).
+
+## Checking against a real account
+
+`just check` uses only synthetic data. To see whether the real service still answers as Cadet expects:
+
+```bash
+CADET_TODOIST_TEST_TOKEN=… just test-todoist-live
+```
+
+It reads the account twice into a temporary folder, removes the folder, and prints counts of projects, active tasks, sub-tasks and recurring tasks, never their content. It also sends a checkpoint that Todoist never gave out and prints how that is refused. The token is not written to disk. Without the variable it stops with exit code 2.

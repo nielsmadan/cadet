@@ -762,14 +762,16 @@ fn cli_preserves_cache_on_partial_or_failed_refresh_and_shows_distinct_states() 
     let distinct_src = run_cli(home.path(), &["source", "ls"], adapters.clone());
     assert!(distinct_src.ok, "{}", distinct_src.stderr);
     assert!(
-        distinct_src.stdout.contains("readonly/alpha  access lost"),
+        distinct_src
+            .stdout
+            .contains("readonly/alpha  name `Alpha`  access lost"),
         "{}",
         distinct_src.stdout
     );
     assert!(
         distinct_src
             .stdout
-            .contains("readonly/beta  deleted on source"),
+            .contains("readonly/beta  name `Beta`  deleted on source"),
         "{}",
         distinct_src.stdout
     );

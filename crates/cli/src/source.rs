@@ -7,16 +7,16 @@ use std::io::Read;
 
 #[derive(Subcommand)]
 pub enum SourceCmd {
-    /// Add another machine's cadet-server. Asks for its token without showing it.
+    /// Add another machine's cadet-server or an account elsewhere. Asks for its token without showing it.
     Add {
         /// Local name for this source (projects appear as `<name>/<project>`)
         name: String,
-        /// Source provider type (default: `cadet`)
+        /// Source provider type: `cadet` or `todoist` (read-only)
         #[arg(long = "type", default_value = CADET_SOURCE)]
         kind: String,
-        /// Base URL of the source
+        /// Base URL of the source. Needed unless its type has a fixed one
         #[arg(long)]
-        url: String,
+        url: Option<String>,
         /// Account identity for providers that scope sources to an account
         #[arg(long)]
         account: Option<String>,
@@ -112,9 +112,15 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             token_env,
             force,
         } => {
+            let default_url = crate::adapters()
+                .get(&kind)
+                .and_then(|adapter| adapter.descriptor().default_url);
+            if url.is_none() && default_url.is_none() && kind == CADET_SOURCE {
+                return Err("--url is required for a source of type `cadet`".into());
+            }
             let config = SourceConfig {
                 kind,
-                url: Some(url),
+                url: url.or(default_url),
                 account,
                 projects: (!only.is_empty()).then_some(only),
                 exclude,
@@ -254,6 +260,19 @@ pub(crate) fn rename_details(rename: &ProjectRename) -> String {
     details
 }
 
+// The name the source gives a project, unless it only repeats the id or this client renamed it.
+pub(crate) fn project_details(
+    id: &str,
+    given_name: Option<&str>,
+    rename: Option<&ProjectRename>,
+) -> String {
+    let given = given_name
+        .filter(|given| *given != id && rename.is_none_or(|rename| rename.name.is_none()))
+        .map(|given| format!("  name `{}`", terminal_safe(given)))
+        .unwrap_or_default();
+    format!("{}{given}", rename.map(rename_details).unwrap_or_default())
+}
+
 fn rejected_new_token(name: &str, err: SourceError) -> String {
     match err {
         SourceError::TokenRejected(_) => {
@@ -314,8 +333,10 @@ fn add(
     let filter = config.filter()?;
     let is_cadet = config.kind == CADET_SOURCE;
     let ids: Vec<String> = checked
-        .listed_projects()
+        .discovery()
+        .projects
         .iter()
+        .filter(|project| project.access == cadet_sources::ProjectAccess::Listed)
         .filter(|project| filter.matches(&project.id))
         .map(|project| {
             let storage = if is_cadet {
@@ -329,11 +350,11 @@ fn add(
                     .map(|kind| format!("  {}", kind.as_str()))
                     .unwrap_or_default()
             };
-            let details = config
-                .renames
-                .get(&project.id)
-                .map(rename_details)
-                .unwrap_or_default();
+            let details = project_details(
+                &project.id,
+                project.display_name.as_deref(),
+                config.renames.get(&project.id),
+            );
             format!("{name}/{}{storage}{details}", project.id)
         })
         .collect();
@@ -395,6 +416,12 @@ fn add(
     crate::output::write_stdout(&out)
         .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;
     Ok(())
+}
+
+pub(crate) fn known_project_details(reg: &Registry, known: &cadet_sources::KnownProject) -> String {
+    let id = known.project.id.as_str();
+    let bare = id.split_once('/').map_or(id, |(_, bare)| bare);
+    project_details(bare, known.display_name.as_deref(), reg.project_rename(id))
 }
 
 fn list(reg: &Registry) -> Result<(), String> {
@@ -490,10 +517,7 @@ fn list(reg: &Registry) -> Result<(), String> {
                     .map(|kind| format!("  {}", kind.as_str()))
                     .unwrap_or_default()
             };
-            let details = reg
-                .project_rename(&known.project.id)
-                .map(rename_details)
-                .unwrap_or_default();
+            let details = known_project_details(reg, known);
             let status = known
                 .access
                 .status_label()

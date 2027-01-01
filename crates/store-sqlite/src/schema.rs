@@ -181,6 +181,27 @@ CREATE TABLE IF NOT EXISTS syncs (
     project   TEXT PRIMARY KEY,
     synced_ms INTEGER NOT NULL
 );
+-- `checkpoint` is written only together with the records and task rows it stands for.
+CREATE TABLE IF NOT EXISTS source_streams (
+    source     TEXT PRIMARY KEY,
+    binding    TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    checkpoint BLOB,
+    synced_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_stream_records (
+    source      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    project     TEXT,
+    payload     TEXT NOT NULL,
+    PRIMARY KEY (source, kind, provider_id)
+);
+-- Until when a provider asked not to be contacted again for an account.
+CREATE TABLE IF NOT EXISTS source_waits (
+    binding  TEXT PRIMARY KEY,
+    until_ms INTEGER NOT NULL
+);
 -- Key numbers handed to a client that has not created its task yet.
 CREATE TABLE IF NOT EXISTS key_reservations (
     project TEXT NOT NULL,

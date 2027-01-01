@@ -464,7 +464,11 @@ pub fn default_adapters() -> AdapterRegistry {
 }
 
 pub(crate) fn adapters() -> AdapterRegistry {
-    ACTIVE_ADAPTERS.with(|cell| cell.borrow().clone().unwrap_or_else(default_adapters))
+    // Shared by the whole process, so an adapter can reuse what it learned earlier in a command.
+    static DEFAULT: std::sync::OnceLock<AdapterRegistry> = std::sync::OnceLock::new();
+    ACTIVE_ADAPTERS
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| DEFAULT.get_or_init(default_adapters).clone())
 }
 
 pub struct CliRunResult {

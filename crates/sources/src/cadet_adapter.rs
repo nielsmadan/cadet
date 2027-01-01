@@ -21,6 +21,7 @@ impl SourceAdapter for CadetAdapter {
             kind: CADET_SOURCE.to_string(),
             label: "Cadet server".to_string(),
             requires_url: true,
+            default_url: None,
             requires_explicit_account: false,
             capabilities: SourceCapabilities::full(),
         }
@@ -111,6 +112,7 @@ impl SourceConnection for CadetConnection {
             completeness: ListingCompleteness::Complete,
             checkpoint: None,
             capabilities: SourceCapabilities::full(),
+            is_stored: false,
         })
     }
 

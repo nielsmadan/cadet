@@ -1,0 +1,878 @@
+mod api;
+#[cfg(feature = "fixture-adapter")]
+pub mod check;
+#[cfg(feature = "fixture-adapter")]
+pub mod fake;
+mod mirror;
+mod projection;
+
+use crate::adapter::{
+    AccountBinding, AdapterDescriptor, ConnectContext, DiscoveredProject, ListingCompleteness,
+    OpenProjectOptions, SourceAdapter, SourceBackend, SourceBinding, SourceConnection,
+    SourceDiscovery,
+};
+use crate::identity::map_provider_tasks;
+use crate::{SourceError, credentials};
+use api::{ApiError, Client, SyncAnswer};
+use cadet_core::{
+    Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions, Revision,
+    Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, revision,
+};
+use cadet_registry::{Registry, SourceConfig};
+use cadet_store_sqlite::{
+    DiscoveredProjectRecord, DiscoveryRecord, IndexError, ProjectProjection,
+    SavedListingCompleteness, SavedProjectStatus, SqliteIndex, StreamCommit, StreamCommitOutcome,
+    StreamRecord,
+};
+use mirror::{Access, Mirror};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+pub const TODOIST_SOURCE: &str = "todoist";
+pub const TODOIST_URL: &str = "https://api.todoist.com";
+
+const FRESH_MS: i64 = 10_000;
+const MAX_WAIT_MS: i64 = 24 * 60 * 60 * 1000;
+const COMMIT_ATTEMPTS: usize = 3;
+const LOOKUP_OVERLAP_MS: i64 = 60 * 60 * 1000;
+const LOOKUP_WINDOW_MS: i64 = 89 * 24 * 60 * 60 * 1000;
+const LOOKUP_REQUESTS: usize = 40;
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+struct Engine {
+    endpoint: String,
+    fresh_ms: i64,
+    now: Clock,
+    before_commit: Option<Hook>,
+    // Which account each token belongs to, asked once per process and never stored.
+    accounts: Mutex<BTreeMap<String, String>>,
+    // One per account, so a slow one holds up no other.
+    pulling: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+}
+
+pub struct TodoistAdapter {
+    engine: Arc<Engine>,
+}
+
+impl Default for TodoistAdapter {
+    fn default() -> Self {
+        Self::new(
+            TODOIST_URL.into(),
+            FRESH_MS,
+            Arc::new(|| jiff::Timestamp::now().as_millisecond()),
+            None,
+        )
+    }
+}
+
+#[cfg(feature = "fixture-adapter")]
+pub struct TestOptions {
+    pub url: String,
+    pub fresh_ms: i64,
+    pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl TodoistAdapter {
+    #[cfg(feature = "fixture-adapter")]
+    pub fn for_test(options: TestOptions) -> Self {
+        Self::new(
+            options.url,
+            options.fresh_ms,
+            options.now,
+            options.before_commit,
+        )
+    }
+
+    fn new(endpoint: String, fresh_ms: i64, now: Clock, before_commit: Option<Hook>) -> Self {
+        Self {
+            engine: Arc::new(Engine {
+                endpoint,
+                fresh_ms,
+                now,
+                before_commit,
+                accounts: Mutex::default(),
+                pulling: Mutex::default(),
+            }),
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn index_error(err: IndexError) -> BackendError {
+    BackendError::Io(format!("could not use the local index: {err}"))
+}
+
+impl SourceAdapter for TodoistAdapter {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            kind: TODOIST_SOURCE.to_string(),
+            label: "Todoist".to_string(),
+            requires_url: false,
+            default_url: Some(self.engine.endpoint.clone()),
+            requires_explicit_account: true,
+            capabilities: SourceCapabilities::read_only(),
+        }
+    }
+
+    fn validate_config(&self, name: &str, config: &SourceConfig) -> Result<(), SourceError> {
+        let endpoint = &self.engine.endpoint;
+        if config.url.as_deref() == Some(endpoint) {
+            return Ok(());
+        }
+        Err(SourceError::Config(format!(
+            "source `{name}`: `url` must be `{endpoint}` for type `{TODOIST_SOURCE}`"
+        )))
+    }
+
+    fn connect(
+        &self,
+        ctx: ConnectContext<'_>,
+        warn: &dyn Fn(&str),
+    ) -> Result<Arc<dyn SourceConnection>, SourceError> {
+        let insecure = credentials::insecure_url_warning(&self.engine.endpoint);
+        for warning in ctx.token.warnings.iter().chain(&insecure) {
+            warn(warning);
+        }
+        Ok(Arc::new(TodoistConnection {
+            engine: Arc::clone(&self.engine),
+            client: Client::new(self.engine.endpoint.clone(), ctx.token.value),
+            registry: ctx.registry.clone(),
+            source: ctx.source_name.to_string(),
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct TodoistConnection {
+    engine: Arc<Engine>,
+    client: Client,
+    registry: Registry,
+    source: String,
+}
+
+struct Advance {
+    mirror: Mirror,
+    checkpoint: String,
+}
+
+impl TodoistConnection {
+    fn now(&self) -> i64 {
+        (self.engine.now)()
+    }
+
+    fn binding_key(&self, account: &str) -> String {
+        SourceBinding {
+            source: self.source.clone(),
+            provider: TODOIST_SOURCE.to_string(),
+            endpoint: self.engine.endpoint.clone(),
+            account: AccountBinding::Explicit(account.to_string()),
+        }
+        .key()
+    }
+
+    // The entry in config.toml, once it names the account this binding belongs to.
+    fn saved_config(&self) -> Option<&SourceConfig> {
+        self.registry.source(&self.source).ok().filter(|config| {
+            config.kind == TODOIST_SOURCE
+                && config.endpoint() == self.engine.endpoint
+                && config.account.is_some()
+        })
+    }
+
+    fn index(&self) -> Result<SqliteIndex, BackendError> {
+        SqliteIndex::open(&self.registry.index_path()).map_err(index_error)
+    }
+
+    // Runs one request, or none while Todoist still asks to be left alone.
+    fn ask<T>(&self, request: impl FnOnce(&Client) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        let known = locked(&self.engine.accounts)
+            .get(self.client.token())
+            .cloned();
+        let account = known.or_else(|| self.saved_config()?.account.clone());
+        let Some(key) = account.map(|account| self.binding_key(&account)) else {
+            return request(&self.client);
+        };
+        let index = self.index()?;
+        let now = self.now();
+        let left = index
+            .source_wait(&key)
+            .map_err(index_error)?
+            .map(|until| until - now)
+            .filter(|left| (1..=MAX_WAIT_MS).contains(left));
+        if let Some(left) = left {
+            return Err(BackendError::RateLimited {
+                reason: format!(
+                    "Todoist asked to wait another {} seconds",
+                    (left + 999) / 1000
+                ),
+                retry_after_ms: Some(left as u64),
+            }
+            .into());
+        }
+        let answer = request(&self.client);
+        if let Err(ApiError {
+            wait_ms: Some(wait_ms),
+            ..
+        }) = &answer
+        {
+            let wait_ms = i64::try_from(*wait_ms).map_or(MAX_WAIT_MS, |ms| ms.min(MAX_WAIT_MS));
+            let now = self.now();
+            index
+                .extend_source_wait(&key, now + wait_ms, now + MAX_WAIT_MS)
+                .map_err(index_error)?;
+        }
+        answer
+    }
+
+    fn account(&self) -> Result<String, BackendError> {
+        if let Some(account) = locked(&self.engine.accounts).get(self.client.token()) {
+            return Ok(account.clone());
+        }
+        let account = self.ask(Client::user_id).map_err(|err| err.error)?;
+        let account = AccountBinding::parse_explicit(&account)
+            .ok()
+            .and_then(|binding| binding.as_id().map(str::to_string))
+            .ok_or_else(|| BackendError::Refused("Todoist reported no usable account id".into()))?;
+        locked(&self.engine.accounts).insert(self.client.token().to_string(), account.clone());
+        Ok(account)
+    }
+
+    fn check_owner(&self, account: &str, answer: &SyncAnswer) -> Result<(), BackendError> {
+        match &answer.user {
+            Some(user) if user.id == account => Ok(()),
+            Some(user) => Err(BackendError::Refused(format!(
+                "Todoist answered for account `{}` instead of `{account}`",
+                user.id
+            ))),
+            None if answer.full_sync => Err(BackendError::Refused(
+                "Todoist did not say which account its full answer belongs to".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn sync(&self, account: &str, checkpoint: Option<&str>) -> Result<SyncAnswer, ApiError> {
+        let answer = self.ask(|client| client.sync(checkpoint))?;
+        self.check_owner(account, &answer)?;
+        if checkpoint.is_none() && !answer.full_sync {
+            return Err(BackendError::Io(
+                "Todoist answered a request for everything with changes only".into(),
+            )
+            .into());
+        }
+        Ok(answer)
+    }
+
+    fn advance(
+        &self,
+        account: &str,
+        before: &Mirror,
+        checkpoint: Option<&str>,
+        synced_ms: Option<i64>,
+    ) -> Result<Advance, BackendError> {
+        let last_sync = synced_ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+        let answer = match self.sync(account, checkpoint) {
+            Err(err) if err.stale_checkpoint && checkpoint.is_some() => self.sync(account, None),
+            answer => answer,
+        }
+        .map_err(|err| err.error)?;
+        let mut next = before.apply(&answer, account, last_sync)?;
+        let mut checkpoint = answer.sync_token;
+        if answer.full_sync {
+            // A full answer may be older than the account; the changes since then follow at once.
+            let changes = self
+                .sync(account, Some(&checkpoint))
+                .map_err(|err| err.error)?;
+            next = next.apply(&changes, account, last_sync)?;
+            checkpoint = changes.sync_token;
+            if let Some(synced_ms) = synced_ms {
+                self.find_completed(before, &mut next, synced_ms)?;
+            }
+        }
+        Ok(Advance {
+            mirror: next,
+            checkpoint,
+        })
+    }
+
+    // Looks only for tasks Cadet already had, among those completed since the last good sync.
+    fn find_completed(
+        &self,
+        before: &Mirror,
+        next: &mut Mirror,
+        synced_ms: i64,
+    ) -> Result<(), BackendError> {
+        let mut wanted = before.newly_unlisted(next);
+        let now = self.now();
+        let mut since = synced_ms.saturating_sub(LOOKUP_OVERLAP_MS);
+        let mut cursor: Option<String> = None;
+        for _ in 0..LOOKUP_REQUESTS {
+            if wanted.is_empty() || since >= now {
+                break;
+            }
+            let until = since.saturating_add(LOOKUP_WINDOW_MS).min(now);
+            let (from, to) = (utc_second(since)?, utc_second(until)?);
+            let page = match self.ask(|client| client.completed(&from, &to, cursor.as_deref())) {
+                // The lookup only explains why a task is missing; the refresh is good without it.
+                Err(err) if err.is_refusal => return Ok(()),
+                page => page.map_err(|err| err.error)?,
+            };
+            for item in page.items.iter().filter(|item| wanted.remove(&item.id)) {
+                next.complete(item);
+            }
+            cursor = page.next_cursor.filter(|cursor| !cursor.is_empty());
+            if cursor.is_none() {
+                since = until;
+            }
+        }
+        Ok(())
+    }
+
+    // Whether config.toml still has this source for this account.
+    fn is_configured(&self, account: &str) -> bool {
+        Registry::load_from(self.registry.root.clone()).is_ok_and(|reg| {
+            reg.source(&self.source).is_ok_and(|config| {
+                config.kind == TODOIST_SOURCE
+                    && config.endpoint() == self.engine.endpoint
+                    && config.account.as_deref() == Some(account)
+            })
+        })
+    }
+
+    // With `only`, a copy that is recent enough is reused and just that project is made sure of.
+    fn pull(&self, account: &str, only: Option<&str>) -> Result<Mirror, BackendError> {
+        let key = self.binding_key(account);
+        let pulling = Arc::clone(locked(&self.engine.pulling).entry(key.clone()).or_default());
+        let _one_at_a_time = locked(&pulling);
+        let changed = || {
+            BackendError::Unavailable(format!(
+                "source `{}` was changed or removed meanwhile — try again",
+                self.source
+            ))
+        };
+        let index = self.index()?;
+        let mut had_stream = false;
+        for _ in 0..COMMIT_ATTEMPTS {
+            let stream = index.source_stream(&self.source).map_err(index_error)?;
+            let seen = stream.as_ref().map(|stream| stream.generation.clone());
+            let own = stream.filter(|stream| stream.binding == key);
+            // A removal empties the index before it takes the source out of config.toml.
+            if had_stream && own.is_none() {
+                return Err(changed());
+            }
+            had_stream = seen.is_some();
+            let old = own
+                .as_ref()
+                .map(|stream| stream.records.as_slice())
+                .unwrap_or_default();
+            let (before, is_complete) = Mirror::from_records(old);
+            let saved_ms = own.as_ref().map(|stream| stream.synced_ms);
+            let checkpoint = own
+                .as_ref()
+                .filter(|_| is_complete)
+                .and_then(|stream| stream.checkpoint.as_deref())
+                .and_then(|checkpoint| std::str::from_utf8(checkpoint).ok());
+            let now = self.now();
+            let recent = checkpoint.zip(saved_ms).filter(|(_, saved_ms)| {
+                only.is_some() && (0..self.engine.fresh_ms).contains(&(now - saved_ms))
+            });
+            let (advance, synced_ms, only, moved_into) = match recent {
+                Some((checkpoint, saved_ms)) => {
+                    let unchanged = Advance {
+                        mirror: before,
+                        checkpoint: checkpoint.to_string(),
+                    };
+                    (unchanged, saved_ms, only, BTreeSet::new())
+                }
+                None => {
+                    let advance = self.advance(account, &before, checkpoint, saved_ms)?;
+                    let moved_into = before.moved_into(&advance.mirror);
+                    (advance, now, None, moved_into)
+                }
+            };
+            let (projections, confirmed) =
+                self.projections(&index, account, &key, &advance.mirror, only, &moved_into)?;
+            if recent.is_some() && projections.is_empty() {
+                return Ok(advance.mirror);
+            }
+            let new = advance.mirror.to_records()?;
+            let (upserts, deletes) = record_changes(old, &new);
+            let listed: Vec<_> = discovered(&advance.mirror)
+                .iter()
+                .map(listing_record)
+                .collect();
+            if let Some(before_commit) = &self.engine.before_commit {
+                before_commit();
+            }
+            let outcome = index
+                .commit_source_stream(StreamCommit {
+                    binding: &key,
+                    seen: seen.as_deref(),
+                    checkpoint: advance.checkpoint.as_bytes(),
+                    upserts: &upserts,
+                    deletes: &deletes,
+                    listing: DiscoveryRecord {
+                        source: &self.source,
+                        provider: TODOIST_SOURCE,
+                        url: &self.engine.endpoint,
+                        account_id: Some(account),
+                        server_version: None,
+                        capabilities: SourceCapabilities::read_only(),
+                        completeness: SavedListingCompleteness::Complete,
+                        checkpoint: None,
+                        projects: &listed,
+                        now_ms: synced_ms,
+                    },
+                    projections: &projections,
+                    confirmed: &confirmed,
+                    is_wanted: &|| self.is_configured(account),
+                })
+                .map_err(index_error)?;
+            match outcome {
+                StreamCommitOutcome::Committed => return Ok(advance.mirror),
+                StreamCommitOutcome::Unwanted => return Err(changed()),
+                StreamCommitOutcome::Superseded => {}
+            }
+        }
+        Err(BackendError::Unavailable(
+            "other Cadet processes kept refreshing this source at the same time — try again".into(),
+        ))
+    }
+
+    // The projects whose rows have to be written, and the ones that already are as they should be.
+    fn projections(
+        &self,
+        index: &SqliteIndex,
+        account: &str,
+        key: &str,
+        mirror: &Mirror,
+        only: Option<&str>,
+        moved_into: &BTreeSet<String>,
+    ) -> Result<(Vec<ProjectProjection>, Vec<String>), BackendError> {
+        let mut changed = Vec::new();
+        let mut confirmed = Vec::new();
+        let offered = mirror
+            .projects
+            .iter()
+            .map(|(id, project)| (id.as_str(), project.access == Access::Listed))
+            .filter(|(id, _)| only.is_none_or(|only| only == *id))
+            .filter(|(id, _)| {
+                self.registry
+                    .source(&self.source)
+                    .is_ok_and(|config| config.offers(id))
+            });
+        for (id, is_served) in offered {
+            let project = self
+                .registry
+                .source_project(&self.source, id)
+                .map_err(BackendError::Io)?;
+            if self.registry.find(&project.id).is_some() {
+                continue;
+            }
+            let location = self.registry.project_location(&project);
+            let is_bound = index
+                .is_bound_to(&project.id, &location)
+                .map_err(index_error)?;
+            // An archived project Cadet never showed only matters once a shown task moves there.
+            if !is_served && !is_bound && !moved_into.contains(id) {
+                continue;
+            }
+            let (config_toml, tasks) = self.rows(account, key, mirror, id)?;
+            let cursor = projection::fingerprint(&config_toml, &tasks);
+            let saved = index.cursor(&project.id).map_err(index_error)?;
+            if is_bound && saved.as_ref() == Some(&cursor) {
+                if is_served {
+                    confirmed.push(project.id);
+                }
+                continue;
+            }
+            changed.push(ProjectProjection {
+                project: project.id,
+                location,
+                store_id: Some(key.to_string()),
+                config_toml,
+                tasks,
+                cursor,
+                is_served,
+            });
+        }
+        Ok((changed, confirmed))
+    }
+
+    fn rows(
+        &self,
+        account: &str,
+        key: &str,
+        mirror: &Mirror,
+        id: &str,
+    ) -> Result<(String, Vec<Task>), BackendError> {
+        let config = projection::project_config(mirror, id).ok_or(BackendError::NotFound)?;
+        let tasks = map_provider_tasks(
+            Some(&self.registry.index_path()),
+            key,
+            id,
+            &config.prefix,
+            projection::project_tasks(mirror, id, account)?,
+        )?;
+        Ok((config.render_toml(), tasks))
+    }
+
+    fn source_error(&self, err: &BackendError) -> SourceError {
+        match err {
+            BackendError::Refused(reason) => {
+                SourceError::AccountMismatch(format!("source `{}`: {reason}", self.source))
+            }
+            err => SourceError::from_backend(&self.source, err),
+        }
+    }
+
+    // A source that is only being tried out leaves no projects or tasks in the index.
+    fn preview(&self, account: &str) -> Result<Mirror, BackendError> {
+        let answer = self.ask(Client::list_projects).map_err(|err| err.error)?;
+        self.check_owner(account, &answer)?;
+        Mirror::default().apply(&answer, account, None)
+    }
+}
+
+fn utc_second(ms: i64) -> Result<String, BackendError> {
+    jiff::Timestamp::from_second(ms.div_euclid(1000))
+        .map(|at| at.to_string())
+        .map_err(|err| BackendError::Io(err.to_string()))
+}
+
+fn record_changes(
+    old: &[StreamRecord],
+    new: &[StreamRecord],
+) -> (Vec<StreamRecord>, Vec<(String, String)>) {
+    let key = |record: &StreamRecord| (record.kind.clone(), record.provider_id.clone());
+    let before: BTreeMap<_, _> = old.iter().map(|record| (key(record), record)).collect();
+    let after: BTreeSet<_> = new.iter().map(key).collect();
+    let upserts = new
+        .iter()
+        .filter(|record| before.get(&key(record)) != Some(record))
+        .cloned()
+        .collect();
+    let deletes = before
+        .into_keys()
+        .filter(|key| !after.contains(key))
+        .collect();
+    (upserts, deletes)
+}
+
+fn discovered(mirror: &Mirror) -> Vec<DiscoveredProject> {
+    mirror
+        .projects
+        .iter()
+        .map(|(id, project)| DiscoveredProject {
+            id: id.clone(),
+            provider_id: id.clone(),
+            display_name: Some(project.name.clone()),
+            storage: None,
+            access: project.access.into(),
+            capabilities: SourceCapabilities::read_only(),
+        })
+        .collect()
+}
+
+fn listing_record(project: &DiscoveredProject) -> DiscoveredProjectRecord {
+    DiscoveredProjectRecord {
+        id: project.id.clone(),
+        storage: None,
+        status: SavedProjectStatus::from(project.access),
+        provider_id: Some(project.provider_id.clone()),
+        display_name: project.display_name.clone(),
+        capabilities: project.capabilities,
+    }
+}
+
+impl SourceConnection for TodoistConnection {
+    fn kind(&self) -> &str {
+        TODOIST_SOURCE
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.engine.endpoint
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::read_only()
+    }
+
+    fn account_id(&self) -> Result<Option<String>, SourceError> {
+        self.account()
+            .map(Some)
+            .map_err(|err| self.source_error(&err))
+    }
+
+    fn discover(&self, _checkpoint: Option<&[u8]>) -> Result<SourceDiscovery, SourceError> {
+        let account = self.account().map_err(|err| self.source_error(&err))?;
+        let configured = self
+            .saved_config()
+            .and_then(|config| config.account.as_deref());
+        let is_stored = configured == Some(account.as_str());
+        let mirror = if is_stored {
+            self.pull(&account, None)
+        } else {
+            self.preview(&account)
+        }
+        .map_err(|err| self.source_error(&err))?;
+        Ok(SourceDiscovery {
+            projects: discovered(&mirror),
+            account: Some(account),
+            server_version: None,
+            completeness: ListingCompleteness::Complete,
+            checkpoint: None,
+            capabilities: SourceCapabilities::read_only(),
+            is_stored,
+        })
+    }
+
+    fn open_project(
+        &self,
+        project_id: &str,
+        options: OpenProjectOptions,
+    ) -> Result<Box<dyn SourceBackend>, SourceError> {
+        let account = self.account().map_err(|err| self.source_error(&err))?;
+        Ok(Box::new(TodoistProject {
+            key: options
+                .source_binding_key
+                .unwrap_or_else(|| self.binding_key(&account)),
+            conn: self.clone(),
+            account,
+            project_id: project_id.to_string(),
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct TodoistProject {
+    conn: TodoistConnection,
+    account: String,
+    key: String,
+    project_id: String,
+}
+
+impl TodoistProject {
+    fn unsupported(capability: &str) -> BackendError {
+        BackendError::Unsupported {
+            capability: capability.to_string(),
+        }
+    }
+
+    fn pull(&self) -> Result<Mirror, BackendError> {
+        let mirror = self.conn.pull(&self.account, Some(&self.project_id))?;
+        match mirror.projects.get(&self.project_id) {
+            Some(project) => match project.access {
+                Access::Listed => Ok(mirror),
+                Access::Unlisted => Err(BackendError::ProjectUnavailable(format!(
+                    "Todoist does not list project `{}` now — it may be archived",
+                    project.name
+                ))),
+                Access::Lost => Err(BackendError::AccessLost(
+                    "this account left the shared project".into(),
+                )),
+                Access::Deleted => Err(BackendError::ProjectDeleted(
+                    "Todoist reported it as deleted".into(),
+                )),
+            },
+            None => Err(BackendError::NotFound),
+        }
+    }
+
+    fn rows(&self) -> Result<(ProjectConfig, Vec<Task>), BackendError> {
+        let mirror = self.pull()?;
+        let config =
+            projection::project_config(&mirror, &self.project_id).ok_or(BackendError::NotFound)?;
+        let (_, tasks) = self
+            .conn
+            .rows(&self.account, &self.key, &mirror, &self.project_id)?;
+        Ok((config, tasks))
+    }
+}
+
+impl SourceBackend for TodoistProject {
+    fn source_capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::read_only()
+    }
+
+    fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
+        self
+    }
+
+    fn with_queued_errors(self: Box<Self>) -> Box<dyn SourceBackend> {
+        self
+    }
+
+    fn with_cached_read_timeout(self: Box<Self>) -> Box<dyn SourceBackend> {
+        self
+    }
+
+    fn clone_backend(&self) -> Option<Box<dyn SourceBackend>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn connection(&self) -> Option<Arc<dyn SourceConnection>> {
+        Some(Arc::new(self.conn.clone()))
+    }
+
+    fn into_backend(self: Box<Self>) -> Box<dyn Backend> {
+        self
+    }
+}
+
+impl Backend for TodoistProject {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::read_only()
+    }
+
+    fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+        let saved = self
+            .conn
+            .index()?
+            .source_stream(&self.conn.source)
+            .map_err(index_error)?
+            .filter(|stream| stream.binding == self.key)
+            .and_then(|stream| {
+                let (mirror, _) = Mirror::from_records(&stream.records);
+                projection::project_config(&mirror, &self.project_id)
+            });
+        match saved {
+            Some(config) => Ok(config),
+            None => Ok(self.rows()?.0),
+        }
+    }
+
+    fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+        Err(Self::unsupported("updating project configuration"))
+    }
+
+    fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+        Ok(self.rows()?.1.into_iter().find(|task| task.uid == uid))
+    }
+
+    fn put(
+        &self,
+        _task: Task,
+        _expected: Option<Revision>,
+        _options: PutOptions,
+    ) -> Result<Revision, BackendError> {
+        Err(Self::unsupported("writing tasks"))
+    }
+
+    fn delete(&self, _uid: TaskUid, _expected: Option<Revision>) -> Result<(), BackendError> {
+        Err(Self::unsupported("deleting tasks"))
+    }
+
+    fn adopt(
+        &self,
+        _path: String,
+        _uid: TaskUid,
+        _key: TaskKey,
+        _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Task, BackendError> {
+        Err(Self::unsupported("adopting tasks"))
+    }
+
+    fn adopt_reserving_key(
+        &self,
+        _path: String,
+        _uid: TaskUid,
+        _prefix: String,
+        _floor: u32,
+        _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Option<Task>, BackendError> {
+        Err(Self::unsupported("adopting tasks"))
+    }
+
+    fn allocate_key_number(&self, _prefix: String) -> Result<Option<u32>, BackendError> {
+        Err(Self::unsupported("allocating key numbers"))
+    }
+
+    fn persist_high_water(&self, _min_value: u32) -> Result<(), BackendError> {
+        Err(Self::unsupported("persisting key high-water mark"))
+    }
+
+    fn reserve_next_key_number(&self, _floor: u32) -> Result<Option<u32>, BackendError> {
+        Err(Self::unsupported("reserving key numbers"))
+    }
+
+    fn remove_transfer(&self, _from_key: TaskKey, _uid: TaskUid) -> Result<(), BackendError> {
+        Err(Self::unsupported("removing transfer records"))
+    }
+
+    // The pull has already written this project's rows, together with every other project's.
+    fn scan_for_reconcile(
+        &self,
+        _since: Option<Cursor>,
+    ) -> Result<Option<ChangeSet>, BackendError> {
+        self.pull()?;
+        Ok(None)
+    }
+
+    fn scan(&self, _since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+        let (config, tasks) = self.rows()?;
+        let cursor = projection::fingerprint(&config.render_toml(), &tasks);
+        let observed = tasks
+            .iter()
+            .map(|task| Observed {
+                path: task.uid.as_str().to_string(),
+                uid: Some(task.uid.clone()),
+                revision: revision(task),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            })
+            .collect();
+        Ok(ChangeSet::Snapshot {
+            snapshot: Snapshot {
+                observed,
+                complete: true,
+                unreadable: Vec::new(),
+                non_tasks: Vec::new(),
+                unmaterialised: Vec::new(),
+                unreadable_keys: Vec::new(),
+                unidentified_parents: Vec::new(),
+                hidden_sub_task_uids: Default::default(),
+                sub_tasks_incomplete: false,
+                sub_task_projects: Vec::new(),
+                path_filter: None,
+            },
+            tasks: tasks
+                .into_iter()
+                .map(|task| (task.uid.as_str().to_string(), task))
+                .collect(),
+            cursor: Some(cursor),
+        })
+    }
+
+    fn has_authoritative_snapshots(&self) -> bool {
+        true
+    }
+
+    fn snapshots_are_complete_truth(&self) -> bool {
+        true
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn store_id(&self) -> Result<Option<String>, BackendError> {
+        Ok(Some(self.key.clone()))
+    }
+
+    fn supports_custom_priorities(&self) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+
+    fn supports_parent(&self) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+}

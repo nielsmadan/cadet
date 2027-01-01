@@ -25,6 +25,7 @@ mod remote_create;
 mod sources;
 mod sub_tasks;
 mod task_filters;
+mod todoist;
 mod tokens;
 mod transfer;
 mod undo;

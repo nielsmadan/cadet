@@ -194,14 +194,14 @@ fn create_local_db_project(home: &Path, id: &str, prefix: &str) {
 }
 
 #[test]
-fn default_registry_contains_only_cadet_and_fails_closed_for_unknown_adapters() {
+fn default_registry_contains_the_built_in_adapters_and_fails_closed_for_unknown_adapters() {
     let default_adapters = AdapterRegistry::default();
     let kinds: Vec<String> = default_adapters
         .descriptors()
         .into_iter()
         .map(|d| d.kind)
         .collect();
-    assert_eq!(kinds, vec!["cadet".to_string()]);
+    assert_eq!(kinds, vec!["cadet".to_string(), "todoist".to_string()]);
 
     let fixture_cfg = fixture_source("http://127.0.0.1:9", Some("acct-1"));
     assert_eq!(
@@ -800,6 +800,7 @@ impl SourceAdapter for PartialWritableAdapter {
             kind: "multi".into(),
             label: "Multi-account test".into(),
             requires_url: true,
+            default_url: None,
             requires_explicit_account: true,
             capabilities: self.caps,
         }
@@ -869,6 +870,7 @@ impl SourceConnection for PartialWritableConnection {
             completeness: ListingCompleteness::Complete,
             checkpoint: Some(b"m-1".to_vec()),
             capabilities: self.caps,
+            is_stored: false,
         })
     }
 
@@ -2071,6 +2073,7 @@ fn legacy_outbox_entries_never_replay_after_account_identity_is_enabled() {
                 kind: "cadet".into(),
                 label: "Cadet optional-account test".into(),
                 requires_url: true,
+                default_url: None,
                 requires_explicit_account: false,
                 capabilities: SourceCapabilities::full(),
             }
@@ -2135,6 +2138,7 @@ fn legacy_outbox_entries_never_replay_after_account_identity_is_enabled() {
                 completeness: ListingCompleteness::Complete,
                 checkpoint: Some(b"c1".to_vec()),
                 capabilities: SourceCapabilities::full(),
+                is_stored: false,
             })
         }
 

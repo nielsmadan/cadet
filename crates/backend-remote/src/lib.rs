@@ -132,6 +132,10 @@ pub fn uses_proxy(url: &str) -> bool {
     proxy_for(url).is_some_and(|proxy| uri.is_ok_and(|uri| !proxy.is_no_proxy(&uri)))
 }
 
+pub fn https_agent(base_url: &str) -> Agent {
+    RemoteServer::agent(base_url, || {})
+}
+
 impl RemoteServer {
     pub fn new(base_url: impl AsRef<str>, token: impl Into<String>) -> Result<Self, BackendError> {
         let base_url = normalize_base_url(base_url.as_ref()).map_err(BackendError::Io)?;

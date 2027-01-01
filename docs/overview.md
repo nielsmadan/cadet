@@ -9,6 +9,7 @@ Current gaps in the code are listed in [limitations.md](limitations.md).
 | The Markdown task file and its read and write contract, the git safety net, local-db, remote and index schemas | [storage.md](storage.md) |
 | The `cadet-server` HTTP server: deployment, config, WAL backups, security, API and `Storage` trait | [server.md](server.md) |
 | The source adapter contract, capabilities, account bindings, and minimal steps to add a provider | [source-adapters.md](source-adapters.md) |
+| Reading a Todoist account: setup, what is shown and how it stays current | [todoist.md](todoist.md) |
 | The Cadet home, the registry, sources, `credentials.toml`, desktop preferences and shortcuts, project selection, `project.toml`, due dates | [configuration.md](configuration.md) |
 | What the code does not handle yet | [limitations.md](limitations.md) |
 | Why the core design choices were made | [decisions/](#decisions) |

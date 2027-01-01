@@ -1,4 +1,9 @@
 pub mod schema;
+mod stream;
+
+pub use stream::{
+    ProjectProjection, SourceStream, StreamCommit, StreamCommitOutcome, StreamRecord,
+};
 
 use cadet_core::{
     Cursor, FieldValue, IndexEntry, IndexView, Priorities, Priority, ProjectConfig, Revision,
@@ -1056,16 +1061,25 @@ impl SqliteIndex {
             return Ok(());
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        match source_change(Self::source_in(&tx, project)?.as_ref(), &current) {
+        Self::bind_source_in(&tx, project, &current)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn bind_source_in(
+        conn: &Connection,
+        project: &str,
+        current: &Source,
+    ) -> Result<(), IndexError> {
+        match source_change(Self::source_in(conn, project)?.as_ref(), current) {
             SourceChange::None => return Ok(()),
             SourceChange::Record => {}
-            SourceChange::Replace => Self::clear_in(&tx, project)?,
+            SourceChange::Replace => Self::clear_in(conn, project)?,
         }
-        tx.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO sources (project, location, store_id) VALUES (?1, ?2, ?3)",
             params![project, current.location, current.store_id],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1101,7 +1115,11 @@ impl SqliteIndex {
     }
 
     pub fn record_sync(&self, project: &str, now_ms: i64) -> Result<(), IndexError> {
-        self.conn.execute(
+        Self::record_sync_in(&self.conn, project, now_ms)
+    }
+
+    fn record_sync_in(conn: &Connection, project: &str, now_ms: i64) -> Result<(), IndexError> {
+        conn.execute(
             "INSERT OR REPLACE INTO syncs (project, synced_ms) VALUES (?1, ?2)",
             params![project, now_ms],
         )?;
@@ -1165,6 +1183,20 @@ impl SqliteIndex {
     }
 
     pub fn record_discovery(&self, record: DiscoveryRecord<'_>) -> Result<(), IndexError> {
+        let tx = begin_immediate(&self.conn)?;
+        let source = record.source;
+        if !Self::record_discovery_in(&tx, record)? {
+            Self::forget_stream_in(&tx, source)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Returns whether the listing on record came from the same provider, address and account.
+    fn record_discovery_in(
+        tx: &Connection,
+        record: DiscoveryRecord<'_>,
+    ) -> Result<bool, IndexError> {
         struct ExistingListing {
             provider: String,
             url: String,
@@ -1173,7 +1205,6 @@ impl SqliteIndex {
             server_version: Option<String>,
             checkpoint: Option<Vec<u8>>,
         }
-        let tx = begin_immediate(&self.conn)?;
         let existing: Option<ExistingListing> = tx
             .query_row(
                 "SELECT provider, url, account_id, synced_ms, server_version, checkpoint FROM source_listings WHERE source = ?1",
@@ -1312,8 +1343,7 @@ impl SqliteIndex {
                 caps_token,
             ],
         )?;
-        tx.commit()?;
-        Ok(())
+        Ok(same_binding)
     }
 
     pub fn listing(&self, source: &str, url: &str) -> Result<Option<SavedListing>, IndexError> {
@@ -1659,10 +1689,13 @@ impl SqliteIndex {
     }
 
     pub fn forget_listed(&self, source: &str, project: &str) -> Result<(), IndexError> {
-        self.conn.execute(
+        let tx = begin_immediate(&self.conn)?;
+        tx.execute(
             "DELETE FROM source_projects WHERE source = ?1 AND project = ?2",
             params![source, project],
         )?;
+        Self::forget_stream_project_in(&tx, source, project)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1674,6 +1707,7 @@ impl SqliteIndex {
                 params![source],
             )?;
         }
+        Self::forget_stream_in(&tx, source)?;
         tx.commit()?;
         Ok(())
     }

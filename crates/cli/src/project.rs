@@ -2378,10 +2378,7 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
     for source in &sources {
         for known in &source.projects {
             let url = known.project.url.as_deref().unwrap_or_default();
-            let details = reg
-                .project_rename(&known.project.id)
-                .map(crate::source::rename_details)
-                .unwrap_or_default();
+            let details = crate::source::known_project_details(reg, known);
             let note = match known.access {
                 cadet_sources::ProjectAccess::Listed => "",
                 cadet_sources::ProjectAccess::Unlisted => "  (no longer listed)",

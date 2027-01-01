@@ -68,6 +68,10 @@ build:
 test:
     @cargo test --workspace
 
+# Read a real Todoist account once, given its token in CADET_TODOIST_TEST_TOKEN. Never part of `check`.
+test-todoist-live:
+    @cargo run -q -p cadet-sources --example todoist_live --features fixture-adapter
+
 lint:
     @cargo clippy --workspace --all-targets -- -D warnings
 

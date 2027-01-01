@@ -239,7 +239,7 @@ fn failures_are_told_apart() {
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            "{config}\n[sources.odd]\ntype = \"todoist\"\n\n[sources.web]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.broken]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.gone]\ntype = \"cadet\"\nurl = \"{gone_url}\"\n\n[sources.untold]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\n",
+            "{config}\n[sources.odd]\ntype = \"unheard-of\"\n\n[sources.web]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.broken]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.gone]\ntype = \"cadet\"\nurl = \"{gone_url}\"\n\n[sources.untold]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\n",
             web.url(),
             broken.url()
         ),

@@ -2,8 +2,9 @@ use super::{Machines, TOKEN};
 use cadet_desktop::DesktopConfig;
 use cadet_desktop::menus::wire_menus;
 use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
-use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
+use cadet_desktop::service::{CadetService, CadetWorker, CreateDraft, TaskRef};
 use cadet_desktop::window::{CadetWindow, MainWindowController};
+use cadet_sources::AdapterRegistry;
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext,
     VisualTestContext,
@@ -67,8 +68,17 @@ impl Desk {
     }
 
     pub fn open_home(cadet_home: std::path::PathBuf, cx: &mut TestAppContext) -> Self {
+        Self::open_with_adapters(cadet_home, AdapterRegistry::default(), cx)
+    }
+
+    pub fn open_with_adapters(
+        cadet_home: std::path::PathBuf,
+        adapters: AdapterRegistry,
+        cx: &mut TestAppContext,
+    ) -> Self {
         cx.executor().allow_parking();
         cx.update(gpui_component::init);
+        let worker = CadetWorker::with_adapters(cadet_home.clone(), adapters);
         let config = DesktopConfig {
             cadet_home,
             enable_global_hotkeys: false,
@@ -78,7 +88,7 @@ impl Desk {
         let mut slot = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| {
-                let mut win = CadetWindow::new(config, window, cx);
+                let mut win = CadetWindow::new_with_worker(config, Some(worker), window, cx);
                 win.set_today_override(Some(today()));
                 win
             });

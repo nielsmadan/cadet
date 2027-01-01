@@ -16,6 +16,7 @@ only Cadet writes.
 | `just run-app-debug` | Run `cadet-desktop` from the unoptimised debug build, for debugging. |
 | `just check` | Run the full workspace test, clippy, and formatting checks (macOS / GUI). |
 | `just check-cli` | Run CLI/core checks excluding `cadet-desktop` (Linux CI). |
+| `just test-todoist-live` | Read a real Todoist account; needs `CADET_TODOIST_TEST_TOKEN`. Never part of `just check` or CI. |
 
 `just check` is the gate: tests, clippy with `-D warnings`, and `cargo fmt --check`. Run
 it before calling any change done. `just test`, `just lint`, and `just format` run the parts.

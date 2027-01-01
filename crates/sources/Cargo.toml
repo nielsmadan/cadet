@@ -5,7 +5,7 @@ version.workspace = true
 
 [features]
 default = []
-fixture-adapter = ["dep:serde", "dep:serde_json", "dep:ureq"]
+fixture-adapter = []
 
 [dependencies]
 blake3.workspace = true
@@ -16,11 +16,15 @@ cadet-registry = { path = "../registry" }
 cadet-store-sqlite = { path = "../store-sqlite" }
 jiff.workspace = true
 rusqlite.workspace = true
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml_edit.workspace = true
-ureq = { workspace = true, optional = true }
+ureq.workspace = true
+
+[[example]]
+name = "todoist_live"
+required-features = ["fixture-adapter"]
 
 [dev-dependencies]
 axum.workspace = true

@@ -285,7 +285,7 @@ fn projects_of_a_source_are_not_served_onward() {
     std::fs::write(
         &config,
         format!(
-            "default = \"studio/fleet\"\n{local}\n[sources.studio]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\nprojects = [\"fleet\"]\n\n[sources.later]\ntype = \"todoist\"\n"
+            "default = \"studio/fleet\"\n{local}\n[sources.studio]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\nprojects = [\"fleet\"]\n\n[sources.later]\ntype = \"unheard-of\"\n"
         ),
     )
     .unwrap();
