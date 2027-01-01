@@ -704,7 +704,12 @@ impl CadetWindow {
         WorkerEnqueue::Enqueued
     }
 
-    pub(super) fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+    pub(super) fn handle_sync_event(
+        &mut self,
+        event: SyncEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             SyncEvent::Error(error) => self.show_toast(error, true, cx),
             SyncEvent::Warning(project, message) => {
@@ -713,6 +718,7 @@ impl CadetWindow {
             }
             SyncEvent::Status { status, projects } => {
                 self.model.sync_status = status;
+                self.invalidate_stale_remote_undo_dialog(window, cx);
                 let ids: Vec<_> = self
                     .model
                     .projects()

@@ -503,6 +503,18 @@ pub struct WaitingChange {
     pub can_take_back: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingProjectChanges {
+    pub waiting: bool,
+    pub problems: bool,
+}
+
+impl PendingProjectChanges {
+    pub fn is_empty(self) -> bool {
+        !self.waiting && !self.problems
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemResolution {
     Retry,

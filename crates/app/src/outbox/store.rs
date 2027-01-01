@@ -1,6 +1,6 @@
 use super::{
-    ChangeId, Outbox, OutboxError, OutboxProblem, OutboxProject, ProblemResolution, TaskChange,
-    WaitingChange,
+    ChangeId, Outbox, OutboxError, OutboxProblem, OutboxProject, PendingProjectChanges,
+    ProblemResolution, TaskChange, WaitingChange,
 };
 use cadet_core::merge::TaskField;
 use cadet_core::{Task, TaskKey, TaskUid};
@@ -417,6 +417,20 @@ impl Outbox {
         Ok(stmt
             .query_map([], |row| project_at(row, 0))?
             .collect::<Result<_, _>>()?)
+    }
+
+    pub fn pending_for_project(
+        &self,
+        project: &OutboxProject,
+    ) -> Result<PendingProjectChanges, OutboxError> {
+        let (waiting, problems): (bool, bool) = self.db.query_row(
+            "SELECT
+                EXISTS(SELECT 1 FROM changes WHERE source = ?1 AND endpoint = ?2 AND project = ?3 AND problem = 0),
+                EXISTS(SELECT 1 FROM changes WHERE source = ?1 AND endpoint = ?2 AND project = ?3 AND problem = 1)",
+            params![project.source, project.endpoint, project.project],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(PendingProjectChanges { waiting, problems })
     }
 
     pub fn waiting_changes(&self) -> Result<Vec<WaitingChange>, OutboxError> {

@@ -858,6 +858,13 @@ impl WorkerEvent {
             }
             Self::TaskMoved { result, .. } => result.as_mut().err()?,
             Self::TaskDeleted { result, .. } => result.as_mut().err()?,
+            Self::ProjectUndone { result, .. } => match result {
+                Ok(UndoAnswer::Done(outcome)) => {
+                    return outcome.snapshot.remote.as_mut()?.problem.as_mut();
+                }
+                Ok(UndoAnswer::Ask(_)) => return None,
+                Err(err) => err,
+            },
             _ => return None,
         };
         match err {

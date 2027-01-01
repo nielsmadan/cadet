@@ -599,7 +599,7 @@ for server configuration, deployment, HTTP API, and backup/restore.
   epoch triggers a complete snapshot resync.
 - `put` sends its operation, whether to rewrite the `due` spelling and the names of the fields the
   command sets (`set`); a standalone server ignores all three. Undeclared custom fields survive writes
-  on the server. `adopt`, `edit` with an editor, and `undo` report that the backend does not support them.
+  on the server. `adopt` and `edit` with an editor report that the backend does not support them; `undo` works only for Markdown-backed projects on configured servers when authenticated with an individual server identity (and refuses `--force`, legacy shared logins, automated identities, `local-db`, and standalone SQLite servers).
 - File-based description edits use the server's existing `expected_revision` check. A conditional
   replacement refuses on any revision conflict. An append retries definite revision conflicts a
   bounded number of times, reading the latest body for each attempt. If Cadet cannot confirm

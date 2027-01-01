@@ -5,7 +5,8 @@ use crate::discover::recover_empty_capabilities_for_binding;
 use crate::{SourceError, open_remote_with_adapters, project_capabilities_with_adapters};
 use cadet_app::AppError;
 use cadet_app::outbox::{
-    ChangeId, Outbox, OutboxError, OutboxProject, ProjectedTask, SyncStep, TaskChange,
+    ChangeId, Outbox, OutboxError, OutboxProject, PendingProjectChanges, ProjectedTask, SyncStep,
+    TaskChange,
 };
 use cadet_core::{Backend, BackendError, Capability, ProjectConfig, Task, TaskUid};
 use cadet_registry::{BackendKind, CADET_SOURCE, Project, Registry, parse_project_config};
@@ -15,6 +16,10 @@ use std::path::Path;
 use std::time::Duration;
 
 const EXPLICIT_PROJECT_PREFIX: char = '@';
+
+pub const WAITING_UNDO_REFUSAL: &str = "Wait for queued changes to finish syncing (or use Take back in Task sync) before undoing on the server.";
+pub const PROBLEMS_UNDO_REFUSAL: &str =
+    "Resolve or drop pending changes in Task sync before undoing on the server.";
 
 /// The server's configuration and task keys, before display through `ProjectNames`.
 pub struct QueuedProject {
@@ -261,6 +266,36 @@ fn load_cached_task(
             Ok((index.get_cached_task(&project.id, uid)?, config))
         })
         .map_err(cache_error)
+}
+
+pub fn pending_for_identity(
+    home: &Path,
+    project: &Project,
+    identity: Option<&str>,
+) -> Result<PendingProjectChanges, OutboxError> {
+    let target = target_for_identity(project, identity)?;
+    let path = home.join("outbox/changes.sqlite3");
+    if !path.try_exists()? {
+        return Ok(PendingProjectChanges::default());
+    }
+    let queue = Outbox::open(home)?;
+    queue.pending_for_project(&target)
+}
+
+pub fn check_remote_undo_outbox(
+    home: &Path,
+    project: &Project,
+    actor_id: &str,
+) -> Result<(), String> {
+    let pending =
+        pending_for_identity(home, project, Some(actor_id)).map_err(|err| err.to_string())?;
+    if pending.waiting {
+        return Err(WAITING_UNDO_REFUSAL.into());
+    }
+    if pending.problems {
+        return Err(PROBLEMS_UNDO_REFUSAL.into());
+    }
+    Ok(())
 }
 
 pub fn read_project(outbox: &Outbox, project: &Project) -> Result<QueuedProject, OutboxError> {

@@ -7,7 +7,10 @@ use crate::discover::{
     ask_discovery, connect_with_adapters, recover_empty_capabilities_for_binding, save_discovery,
     saved_listing_state,
 };
-use crate::{OpenError, ProjectNames, ServerKeys, SourceError, StorageKind, credentials};
+use crate::{
+    OpenError, ProjectNames, RemoteIdentity, RemoteUndoOutcome, RemoteUndoPreview, ServerKeys,
+    SourceError, StorageKind, credentials,
+};
 use cadet_app::{App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot};
 use cadet_core::{
     Backend, BackendError, Capability, ChangeSet, DependencyAuthority, ProjectConfig,
@@ -66,6 +69,10 @@ impl RemoteMetadata {
 
     pub fn server_identity(&self) -> Result<Option<String>, BackendError> {
         self.backend.server_identity()
+    }
+
+    pub fn cached_supports_remote_undo(&self) -> Option<bool> {
+        self.backend.cached_supports_remote_undo()
     }
 }
 
@@ -215,6 +222,26 @@ fn check_saved_project_access(
     Ok(())
 }
 
+pub fn check_project_access(reg: &Registry, project: &Project) -> Result<(), SourceError> {
+    check_project_access_with_adapters(reg, project, &AdapterRegistry::default())
+}
+
+pub fn check_project_access_with_adapters(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<(), SourceError> {
+    if project.backend != BackendKind::Remote {
+        return Ok(());
+    }
+    let Some(source_name) = project.source.as_deref() else {
+        return Ok(());
+    };
+    let config = reg.source(source_name).map_err(SourceError::Config)?;
+    adapters.resolve_configured(source_name, config)?;
+    check_saved_project_access(reg, source_name, config, project)
+}
+
 pub fn require_project_capability_with_adapters(
     reg: &Registry,
     project: &Project,
@@ -256,6 +283,57 @@ pub fn require_project_capability_with_adapters(
             "project `{}` does not support {}",
             project.id,
             capability.label()
+        )));
+    }
+    Ok(())
+}
+
+pub fn require_remote_undo_capabilities_with_adapters(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<(), SourceError> {
+    if project.backend == BackendKind::Remote
+        && let Some(source_name) = project.source.as_deref()
+    {
+        let config = reg.source(source_name).map_err(SourceError::Config)?;
+        let descriptor = adapters
+            .resolve_configured(source_name, config)?
+            .descriptor();
+        check_saved_project_access(reg, source_name, config, project)?;
+        if !supports_remote_undo_capabilities(descriptor.capabilities) {
+            return Err(SourceError::Unsupported(format!(
+                "project `{}` does not support remote undo",
+                project.id,
+            )));
+        }
+        let mut caps = project_capabilities_with_adapters(reg, project, adapters)?;
+        if !supports_remote_undo_capabilities(caps)
+            && recover_empty_capabilities_for_binding(
+                reg,
+                source_name,
+                Some(project.remote_id()),
+                None,
+                adapters,
+                &|_| {},
+            )?
+        {
+            check_saved_project_access(reg, source_name, config, project)?;
+            caps = project_capabilities_with_adapters(reg, project, adapters)?;
+        }
+        if !supports_remote_undo_capabilities(caps) {
+            return Err(SourceError::Unsupported(format!(
+                "project `{}` does not support remote undo",
+                project.id,
+            )));
+        }
+        return Ok(());
+    }
+    let caps = project_capabilities_with_adapters(reg, project, adapters)?;
+    if !supports_remote_undo_capabilities(caps) {
+        return Err(SourceError::Unsupported(format!(
+            "project `{}` does not support remote undo",
+            project.id,
         )));
     }
     Ok(())
@@ -458,6 +536,16 @@ pub fn open_remote_with_adapters(
     })
 }
 
+pub fn supports_remote_undo_capabilities(caps: SourceCapabilities) -> bool {
+    caps.create
+        && caps.edit
+        && caps.delete
+        && caps.change_state
+        && caps.change_parent
+        && caps.change_dependencies
+        && caps.claim
+}
+
 struct ScopedCapabilitiesBackend {
     inner: Box<dyn SourceBackend>,
     capabilities: SourceCapabilities,
@@ -489,6 +577,38 @@ impl SourceBackend for ScopedCapabilitiesBackend {
 
     fn server_identity(&self) -> Result<Option<String>, BackendError> {
         self.inner.server_identity()
+    }
+
+    fn remote_identity(&self) -> Result<Option<RemoteIdentity>, BackendError> {
+        self.inner.remote_identity()
+    }
+
+    fn cached_supports_remote_undo(&self) -> Option<bool> {
+        if !supports_remote_undo_capabilities(self.capabilities()) {
+            return Some(false);
+        }
+        self.inner.cached_supports_remote_undo()
+    }
+
+    fn preview_remote_undo(&self) -> Result<RemoteUndoPreview, BackendError> {
+        if !supports_remote_undo_capabilities(self.capabilities()) {
+            return Err(BackendError::Unsupported {
+                capability: "remote undo".into(),
+            });
+        }
+        self.inner.preview_remote_undo()
+    }
+
+    fn execute_remote_undo(
+        &self,
+        preview: &RemoteUndoPreview,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        if !supports_remote_undo_capabilities(self.capabilities()) {
+            return Err(BackendError::Unsupported {
+                capability: "remote undo".into(),
+            });
+        }
+        self.inner.execute_remote_undo(preview)
     }
 
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
@@ -2366,5 +2486,387 @@ impl ForeignProjectReader for ClientLocalForeignReader {
     fn drain_warnings(&self) -> Vec<String> {
         let mut guard = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct DefaultSourceBackendStub;
+
+    impl Backend for DefaultSourceBackendStub {
+        fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+            unimplemented!()
+        }
+
+        fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+            unimplemented!()
+        }
+
+        fn get(&self, _uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            unimplemented!()
+        }
+
+        fn put(
+            &self,
+            _task: Task,
+            _expected: Option<cadet_core::Revision>,
+            _options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, BackendError> {
+            unimplemented!()
+        }
+
+        fn delete(
+            &self,
+            _uid: TaskUid,
+            _expected: Option<cadet_core::Revision>,
+        ) -> Result<(), BackendError> {
+            unimplemented!()
+        }
+
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _key: TaskKey,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Task, BackendError> {
+            unimplemented!()
+        }
+
+        fn scan(&self, _since: Option<cadet_core::Cursor>) -> Result<ChangeSet, BackendError> {
+            unimplemented!()
+        }
+    }
+
+    impl SourceBackend for DefaultSourceBackendStub {
+        fn source_capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::full()
+        }
+
+        fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_queued_errors(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_cached_read_timeout(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn into_backend(self: Box<Self>) -> Box<dyn Backend> {
+            self
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct UndoCapableStub {
+        cached_calls: Arc<AtomicUsize>,
+        preview_calls: Arc<AtomicUsize>,
+        execute_calls: Arc<AtomicUsize>,
+    }
+
+    fn sample_preview() -> RemoteUndoPreview {
+        RemoteUndoPreview {
+            actor_id: "alice".into(),
+            command_id: TaskUid::generate(),
+            op_id: "0123456789abcdef".into(),
+            preview_token: "fedcba9876543210".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            changes: vec!["add WRK-1".into()],
+            keys: vec![TaskKey::new("WRK", 1)],
+            tasks: Vec::new(),
+        }
+    }
+
+    impl Backend for UndoCapableStub {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::full()
+        }
+
+        fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+            unimplemented!()
+        }
+
+        fn save_project(&self, _cfg: ProjectConfig) -> Result<(), BackendError> {
+            unimplemented!()
+        }
+
+        fn get(&self, _uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            unimplemented!()
+        }
+
+        fn put(
+            &self,
+            _task: Task,
+            _expected: Option<cadet_core::Revision>,
+            _options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, BackendError> {
+            unimplemented!()
+        }
+
+        fn delete(
+            &self,
+            _uid: TaskUid,
+            _expected: Option<cadet_core::Revision>,
+        ) -> Result<(), BackendError> {
+            unimplemented!()
+        }
+
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: TaskUid,
+            _key: TaskKey,
+            _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<TaskUid>,
+        ) -> Result<Task, BackendError> {
+            unimplemented!()
+        }
+
+        fn scan(&self, _since: Option<cadet_core::Cursor>) -> Result<ChangeSet, BackendError> {
+            unimplemented!()
+        }
+    }
+
+    impl SourceBackend for UndoCapableStub {
+        fn source_capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::full()
+        }
+
+        fn cached_supports_remote_undo(&self) -> Option<bool> {
+            self.cached_calls.fetch_add(1, Ordering::SeqCst);
+            Some(true)
+        }
+
+        fn preview_remote_undo(&self) -> Result<RemoteUndoPreview, BackendError> {
+            self.preview_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sample_preview())
+        }
+
+        fn execute_remote_undo(
+            &self,
+            preview: &RemoteUndoPreview,
+        ) -> Result<RemoteUndoOutcome, BackendError> {
+            self.execute_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RemoteUndoOutcome {
+                actor_id: preview.actor_id.clone(),
+                command_id: preview.command_id.clone(),
+                op_id: preview.op_id.clone(),
+                undo_commit_id: "1111111111111111".into(),
+                preview_token: preview.preview_token.clone(),
+                at: preview.at,
+                changes: preview.changes.clone(),
+                keys: preview.keys.clone(),
+                tasks: preview.tasks.clone(),
+                confirmed_after_lost_reply: false,
+            })
+        }
+
+        fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_queued_errors(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn with_cached_read_timeout(self: Box<Self>) -> Box<dyn SourceBackend> {
+            self
+        }
+
+        fn clone_backend(&self) -> Option<Box<dyn SourceBackend>> {
+            Some(Box::new(self.clone()))
+        }
+
+        fn into_backend(self: Box<Self>) -> Box<dyn Backend> {
+            self
+        }
+    }
+
+    #[test]
+    fn default_source_backend_refuses_remote_undo_and_reports_no_identity() {
+        let backend = DefaultSourceBackendStub;
+        let preview = sample_preview();
+        assert_eq!(backend.remote_identity().unwrap(), None);
+        assert_eq!(backend.cached_supports_remote_undo(), Some(false));
+        assert!(matches!(
+            backend.preview_remote_undo(),
+            Err(BackendError::Unsupported { ref capability }) if capability == "remote undo"
+        ));
+        assert!(matches!(
+            backend.execute_remote_undo(&preview),
+            Err(BackendError::Unsupported { ref capability }) if capability == "remote undo"
+        ));
+    }
+
+    #[test]
+    fn scoped_capabilities_backend_refuses_restricted_remote_undo_without_forwarding_and_allows_full()
+     {
+        let preview = sample_preview();
+        let restricted_cases = [
+            SourceCapabilities::read_only(),
+            SourceCapabilities {
+                change_state: true,
+                ..SourceCapabilities::read_only()
+            },
+            SourceCapabilities {
+                create: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                edit: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                delete: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                change_state: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                change_parent: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                change_dependencies: false,
+                ..SourceCapabilities::full()
+            },
+            SourceCapabilities {
+                claim: false,
+                ..SourceCapabilities::full()
+            },
+        ];
+
+        for caps in restricted_cases {
+            let inner = UndoCapableStub::default();
+            let scoped = ScopedCapabilitiesBackend {
+                inner: Box::new(inner.clone()),
+                capabilities: caps,
+            };
+            assert_eq!(
+                scoped.cached_supports_remote_undo(),
+                Some(false),
+                "{caps:?}"
+            );
+            let meta = RemoteMetadata::new(scoped.clone_backend().unwrap());
+            assert_eq!(meta.cached_supports_remote_undo(), Some(false), "{caps:?}");
+            assert!(
+                matches!(
+                    scoped.preview_remote_undo(),
+                    Err(BackendError::Unsupported { ref capability }) if capability == "remote undo"
+                ),
+                "{caps:?}"
+            );
+            assert!(
+                matches!(
+                    scoped.execute_remote_undo(&preview),
+                    Err(BackendError::Unsupported { ref capability }) if capability == "remote undo"
+                ),
+                "{caps:?}"
+            );
+            assert_eq!(inner.cached_calls.load(Ordering::SeqCst), 0, "{caps:?}");
+            assert_eq!(inner.preview_calls.load(Ordering::SeqCst), 0, "{caps:?}");
+            assert_eq!(inner.execute_calls.load(Ordering::SeqCst), 0, "{caps:?}");
+        }
+
+        let inner = UndoCapableStub::default();
+        let scoped = ScopedCapabilitiesBackend {
+            inner: Box::new(inner.clone()),
+            capabilities: SourceCapabilities::full(),
+        };
+        assert_eq!(scoped.cached_supports_remote_undo(), Some(true));
+        let meta = RemoteMetadata::new(scoped.clone_backend().unwrap());
+        assert_eq!(meta.cached_supports_remote_undo(), Some(true));
+        let returned_preview = scoped.preview_remote_undo().unwrap();
+        let outcome = scoped.execute_remote_undo(&returned_preview).unwrap();
+        assert_eq!(outcome.op_id, returned_preview.op_id);
+        assert_eq!(inner.cached_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.preview_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.execute_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn check_project_access_distinguishes_lost_access_and_deleted_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let url = "http://127.0.0.1:1";
+        reg.put_source("team", &cadet_registry::CadetSource::cadet(url), true)
+            .unwrap();
+        let local_project = Project {
+            id: "own".into(),
+            path: Some(dir.path().join("own")),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        };
+        reg.upsert_project(local_project.clone());
+        reg.save().unwrap();
+        let remote_project = reg.source_project("team", "work").unwrap();
+
+        assert!(check_project_access(&reg, &local_project).is_ok());
+        assert!(check_project_access(&reg, &remote_project).is_ok());
+
+        let record_status = |status: SavedProjectStatus, caps: SourceCapabilities| {
+            let index = SqliteIndex::open(&reg.index_path()).unwrap();
+            index
+                .record_discovery(cadet_store_sqlite::DiscoveryRecord {
+                    source: "team",
+                    provider: cadet_registry::CADET_SOURCE,
+                    url,
+                    account_id: None,
+                    server_version: None,
+                    capabilities: SourceCapabilities::full(),
+                    completeness: cadet_store_sqlite::SavedListingCompleteness::Complete,
+                    checkpoint: None,
+                    projects: &[cadet_store_sqlite::DiscoveredProjectRecord {
+                        id: "work".into(),
+                        storage: Some("markdown".into()),
+                        status,
+                        provider_id: Some("work".into()),
+                        display_name: None,
+                        capabilities: caps,
+                    }],
+                    now_ms: 1_000,
+                })
+                .unwrap();
+        };
+
+        record_status(SavedProjectStatus::LostAccess, SourceCapabilities::full());
+        assert!(matches!(
+            check_project_access(&reg, &remote_project),
+            Err(SourceError::AccessLost(msg)) if msg.contains("lost access") && !msg.contains("deleted")
+        ));
+        assert!(check_project_access(&reg, &local_project).is_ok());
+
+        record_status(SavedProjectStatus::Deleted, SourceCapabilities::full());
+        assert!(matches!(
+            check_project_access(&reg, &remote_project),
+            Err(SourceError::ProjectDeleted(msg)) if msg.contains("deleted") && !msg.contains("lost access")
+        ));
+
+        record_status(
+            SavedProjectStatus::Listed,
+            SourceCapabilities {
+                change_state: true,
+                ..SourceCapabilities::read_only()
+            },
+        );
+        assert!(check_project_access(&reg, &remote_project).is_ok());
+
+        record_status(SavedProjectStatus::Unlisted, SourceCapabilities::full());
+        assert!(check_project_access(&reg, &remote_project).is_ok());
     }
 }

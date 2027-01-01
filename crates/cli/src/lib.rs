@@ -307,18 +307,22 @@ enum Cmd {
     },
     /// Show the last change and take it back
     ///
-    /// Covers everyone who writes to the project, so the last change may not be yours. At a
-    /// terminal, undo asks before it acts. Without one it changes nothing, names the change's id
-    /// and exits 1; `--op <id>` then takes back exactly that change.
+    /// On a local Markdown project, this covers everyone who writes to the project, so the last
+    /// change may not be yours. On a remote Markdown project on a configured server, you must be
+    /// authenticated with an individual server identity and undo targets only your own most recent
+    /// recorded change. At a terminal, undo asks before it acts. Without one it changes nothing,
+    /// names the change's id and exits 1; `--op <id>` then takes back that change.
     ///
-    /// Undo refuses if the last change was not recorded, if a file was edited, moved or removed
-    /// since, or if a task would return to a state the project no longer has.
+    /// Undo refuses if an affected task changed, moved or was removed since, if an unrecorded
+    /// change intervened, or if a task would return to a state or priority the project no longer
+    /// has. `--force` is only available for local Markdown projects and is refused remotely.
     Undo {
-        /// Take back the change with this id without asking, if it is still the last one
+        /// Take back the change with this id without asking, if it is still the change to undo
         #[arg(long, value_name = "ID")]
         op: Option<String>,
-        /// Go ahead where undo would refuse: step over a change that was not recorded, replace
-        /// newer edits (they stay in the safety net's history), restore a removed state
+        /// Go ahead where local undo would refuse: step over a change that was not recorded,
+        /// replace newer edits (they stay in the safety net's history), restore a removed state.
+        /// Not supported for remote projects.
         #[arg(long)]
         force: bool,
     },
@@ -4421,8 +4425,24 @@ fn short_id(id: &str) -> &str {
 }
 
 fn undo_line(change: &cadet_app::UndoneChange) -> String {
-    let at = change.at.to_zoned_datetime(jiff::tz::TimeZone::system());
-    let keys: Vec<String> = change.keys.iter().map(TaskKey::to_string).collect();
+    format_undo_line(&change.id, change.at, &change.changes, &change.keys, None)
+}
+
+fn format_undo_line(
+    id: &str,
+    at: jiff::Timestamp,
+    changes: &[String],
+    keys: &[TaskKey],
+    names: Option<&ProjectNames>,
+) -> String {
+    let at = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|k| match names {
+            Some(names) => names.client_key(k).to_string(),
+            None => k.to_string(),
+        })
+        .collect();
     let tasks = match keys.as_slice() {
         [] => String::new(),
         [one] => format!(" (task {one})"),
@@ -4430,10 +4450,215 @@ fn undo_line(change: &cadet_app::UndoneChange) -> String {
     };
     terminal_safe(&format!(
         "{}, {}: {}{tasks}",
-        short_id(&change.id),
+        short_id(id),
         at.strftime("%Y-%m-%d %H:%M:%S"),
-        change.changes.join("; "),
+        changes.join("; "),
     ))
+}
+
+fn remote_op_matches(op_id: &str, given: &str) -> bool {
+    op_id == given || (given.len() >= 7 && op_id.starts_with(given))
+}
+
+const UNDO_EFFECT_MAX_VALUE: usize = 40;
+const UNDO_EFFECT_MAX_TASKS: usize = 3;
+
+fn join_undo_parts(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn format_remote_undo_effect(task: &cadet_sources::RemoteUndoTask, names: &ProjectNames) -> String {
+    let key = names.client_key(&task.key);
+    let name = format!("{key} \"{}\"", task.title);
+    let cadet_sources::RemoteUndoEffect::Changed { values, body } = &task.effect else {
+        return match task.effect {
+            cadet_sources::RemoteUndoEffect::Removed => format!("{name} is removed again"),
+            _ => format!("{name} is back"),
+        };
+    };
+    let title_changed_to_shown = values
+        .iter()
+        .any(|(field, value)| field == "title" && value == &task.title);
+    let subject = if title_changed_to_shown {
+        key.to_string()
+    } else {
+        name
+    };
+    let values = values.iter().map(|(field, value)| match value.as_str() {
+        "" => format!("no {field}"),
+        value if value.contains('\n') || value.chars().count() > UNDO_EFFECT_MAX_VALUE => {
+            format!("its earlier {field}")
+        }
+        value => format!("{field} \"{value}\""),
+    });
+    let text = body.then(|| "its earlier text".to_string());
+    let parts: Vec<String> = values.chain(text).collect();
+    match parts.as_slice() {
+        [] => format!("{subject} stays as it is"),
+        parts => format!("{subject} has {} again", join_undo_parts(parts)),
+    }
+}
+
+fn format_remote_undo_effects(
+    tasks: &[cadet_sources::RemoteUndoTask],
+    names: &ProjectNames,
+) -> Option<String> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let left = tasks.len().saturating_sub(UNDO_EFFECT_MAX_TASKS);
+    let more = (left > 0).then(|| match left {
+        1 => "1 more task goes back too".to_string(),
+        left => format!("{left} more tasks go back too"),
+    });
+    let shown = tasks
+        .iter()
+        .take(UNDO_EFFECT_MAX_TASKS)
+        .map(|task| format_remote_undo_effect(task, names));
+    let combined: Vec<String> = shown.chain(more).collect();
+    Some(terminal_safe(&combined.join(". ")))
+}
+
+fn run_remote_undo(
+    reg: &Registry,
+    project: &Project,
+    names: &ProjectNames,
+    op: Option<String>,
+    force: bool,
+    pre_warnings: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    output::write_stderr_lines(pre_warnings);
+    if force {
+        return Err(
+            "remote undo does not support --force — intervening or unrecorded changes cannot be overridden remotely"
+                .into(),
+        );
+    }
+    let active_adapters = adapters();
+    cadet_sources::require_remote_undo_capabilities_with_adapters(reg, project, &active_adapters)?;
+    let remote = open_remote(reg, project)?;
+    let preview = match remote.preview_remote_undo() {
+        Ok(preview) => {
+            print_remote_warnings(remote.as_ref());
+            preview
+        }
+        Err(err) => {
+            print_remote_warnings(remote.as_ref());
+            return Err(project_error(project, err));
+        }
+    };
+    cadet_sources::outbox::check_remote_undo_outbox(&reg.root, project, &preview.actor_id)?;
+    let preview_line = format_undo_line(
+        &preview.op_id,
+        preview.at,
+        &preview.changes,
+        &preview.keys,
+        Some(names),
+    );
+    match op {
+        Some(given) => {
+            if !remote_op_matches(&preview.op_id, &given) {
+                return Err(format!(
+                    "`{}` is not your last change; that is {} — nothing was changed",
+                    terminal_safe(&given),
+                    short_id(&preview.op_id)
+                )
+                .into());
+            }
+        }
+        None => {
+            output::write_stderr_line(&format!("your last change is {preview_line}"));
+            if let Some(summary) = format_remote_undo_effects(&preview.tasks, names) {
+                output::write_stderr_line(&format!("afterwards: {summary}."));
+            }
+            if !prompt::is_interactive() {
+                return Err(format!(
+                    "nothing was changed — `cadet undo --op {}` takes it back",
+                    short_id(&preview.op_id)
+                )
+                .into());
+            }
+            if !prompt::confirm("take it back?")? {
+                return Err("nothing was changed".into());
+            }
+        }
+    }
+    cadet_sources::outbox::check_remote_undo_outbox(&reg.root, project, &preview.actor_id)?;
+    let outcome = match remote.execute_remote_undo(&preview) {
+        Ok(outcome) => {
+            print_remote_warnings(remote.as_ref());
+            outcome
+        }
+        Err(err) => {
+            print_remote_warnings(remote.as_ref());
+            return Err(project_error(project, err));
+        }
+    };
+    let done_line = format_undo_line(
+        &outcome.op_id,
+        outcome.at,
+        &outcome.changes,
+        &outcome.keys,
+        Some(names),
+    );
+    let mut post_stderr = Vec::new();
+    if outcome.confirmed_after_lost_reply {
+        post_stderr.push(format!(
+            "took back {done_line} (confirmed after lost reply)"
+        ));
+    } else {
+        post_stderr.push(format!("took back {done_line}"));
+    }
+    if let Some(summary) = format_remote_undo_effects(&outcome.tasks, names) {
+        post_stderr.push(format!("{summary}."));
+    }
+
+    let refresh_err =
+        match lock_project(reg, project) {
+            Ok(lock) => {
+                let now = jiff_now_ms();
+                match with_locked_app(reg, project, lock, false, Some(remote), |app, stderr| {
+                    match app.reconcile_after_undo(now) {
+                        Ok(report) => {
+                            collect_reconcile_warnings(&report, stderr);
+                            Ok(())
+                        }
+                        Err(err) => Err(reconcile_error(project, err)),
+                    }
+                }) {
+                    LockedResult::Ok {
+                        pre_stderr,
+                        trailing_warnings,
+                        ..
+                    } => {
+                        post_stderr.extend(pre_stderr);
+                        post_stderr.extend(trailing_warnings);
+                        None
+                    }
+                    LockedResult::Err { error, stderr } => {
+                        post_stderr.extend(stderr);
+                        Some(error.to_string())
+                    }
+                }
+            }
+            Err(err) => Some(err.to_string()),
+        };
+    if let Some(reason) = refresh_err {
+        post_stderr.push(format!(
+            "⚠ the undo is done, but the task list could not be refreshed: {}",
+            terminal_safe(&reason)
+        ));
+    }
+    if let Err(err) = output::write_stdout("reverted\n") {
+        output::write_stderr_lines(&post_stderr);
+        return Err(output::stdout_write_error(err, Some("the undo is done")));
+    }
+    output::write_stderr_lines(&post_stderr);
+    Ok(())
 }
 
 // Every refusal that `--force` lifts names the command that does so and what it would take back.
@@ -4619,11 +4844,8 @@ fn run_in_project(
                         .into(),
                 );
             }
-            Prepared::Other(Cmd::Undo { .. }) => {
-                return Err(
-                    "this backend does not support undo — remote projects have no local git history"
-                        .into(),
-                );
+            Prepared::Other(Cmd::Undo { op, force }) => {
+                return run_remote_undo(reg, &project, names, op.clone(), *force, &pre_warnings);
             }
             Prepared::Other(Cmd::Doctor {
                 cmd: Some(DoctorCmd::AcceptMissing { .. }),

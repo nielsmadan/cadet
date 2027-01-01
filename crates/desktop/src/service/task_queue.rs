@@ -123,6 +123,7 @@ pub(super) fn store(service: &CadetService, mutation: QueuedMutation) -> WorkerE
             return Err(ServiceError::TaskTargetChanged);
         }
         super::mark_write_started();
+        service.note_queued_write(&project.id);
         let (listed, access, capabilities) = service.cached_remote_meta(&reg, &project);
         Ok(cached_snapshot(
             &reg,
@@ -155,15 +156,26 @@ fn queued_reply(
     snapshot: ProjectSnapshot,
 ) -> WorkerEvent {
     let QueuedMutation {
-        change, preview, ..
+        target,
+        change,
+        preview,
+        ..
     } = mutation;
-    let snapshot = if snapshot.error.is_some()
+    let preview_can_undo = preview.can_undo;
+    let mut snapshot = if snapshot.error.is_some()
         || !snapshot.remote.as_ref().is_some_and(|r| r.queue.enabled())
     {
         Arc::unwrap_or_clone(preview)
     } else {
         snapshot
     };
+    if snapshot
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.queue.target() == Some(&target))
+    {
+        snapshot.can_undo = preview_can_undo;
+    }
     let project_id = snapshot.project.id.clone();
     let task = change.task();
     let uid = task.uid.as_str().to_owned();
@@ -172,6 +184,10 @@ fn queued_reply(
             .load_cached_detail(&project_id, &uid)
             .ok()
             .filter(|detail| detail.matches_snapshot(&snapshot))
+            .map(|mut detail| {
+                detail.can_undo = snapshot.can_undo;
+                detail
+            })
             .unwrap_or_else(|| {
                 let mut shown = task.clone();
                 if let Some(remote) = snapshot.remote.as_ref() {
@@ -192,7 +208,7 @@ fn queued_reply(
                     task: shown,
                     dependencies: Vec::new(),
                     file_path: None,
-                    can_undo: false,
+                    can_undo: snapshot.can_undo,
                 }
             })
     };
@@ -205,6 +221,7 @@ fn queued_reply(
             pre_revision: pre_revision.clone().expect("an edit has a base task"),
             warnings: snapshot.warnings.clone(),
             snapshot: snapshot.clone(),
+            can_undo_known: false,
         }
     };
     match reply {

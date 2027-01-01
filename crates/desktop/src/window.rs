@@ -1019,7 +1019,10 @@ impl CadetWindow {
 
         let sync_task = cx.spawn_in(window, async move |weak, cx| {
             while let Ok(event) = sync_events.recv().await {
-                if update_here(&weak, cx, |this, _, cx| this.handle_sync_event(event, cx)).is_none()
+                if update_here(&weak, cx, |this, window, cx| {
+                    this.handle_sync_event(event, window, cx)
+                })
+                .is_none()
                 {
                     break;
                 }
@@ -3413,6 +3416,7 @@ impl CadetWindow {
         name: &str,
         requested: bool,
         result: Result<SourceLoad, RemoteProblem>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.model.source_state_mut(name) else {
@@ -3455,6 +3459,7 @@ impl CadetWindow {
                 );
             }
         }
+        self.invalidate_stale_remote_undo_dialog(window, cx);
     }
 
     fn refresh_local_dependents_of_authority(
@@ -4033,10 +4038,6 @@ impl CadetWindow {
     }
 
     pub fn request_undo_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if self.queue_enabled(&project_id) {
-            self.show_toast("Undo is unavailable for server projects. Use Take back in Task sync for changes waiting to be sent.", false, cx);
-            return;
-        }
         self.send_undo(project_id, None, cx);
     }
 
@@ -4072,10 +4073,24 @@ impl CadetWindow {
             self.show_toast("Save or discard unsaved edits before undoing.", true, cx);
             return;
         }
+        if let Some(reason) = self.model.undo_block(&project_id) {
+            self.show_toast(reason, true, cx);
+            return;
+        }
         if let Some(proj) = self.model.project_snapshot(&project_id)
             && proj.project.backend != BackendKind::Markdown
+            && !(proj.project.backend == BackendKind::Remote && proj.can_undo)
         {
-            self.show_toast("Undo is only supported for Markdown projects.", false, cx);
+            let msg = if proj.project.backend == BackendKind::Remote {
+                if self.queue_enabled(&project_id) {
+                    "Remote undo requires an individual server identity on a Markdown project. Use Take back in Task sync for changes waiting to be sent."
+                } else {
+                    "Remote undo is only available for Markdown-backed server projects with an individual server identity."
+                }
+            } else {
+                "Undo is only supported for Markdown projects."
+            };
+            self.show_toast(msg, false, cx);
             return;
         }
         if self.refuse_undo_for_now(Some(&project_id), cx) {
@@ -4097,6 +4112,44 @@ impl CadetWindow {
 
     pub fn undo_dialog(&self) -> Option<&Entity<UndoDialog>> {
         self.undo_question.as_ref().map(|(view, _)| view)
+    }
+
+    fn dismiss_remote_undo_dialog(
+        &mut self,
+        affected_project: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let should_close = self.undo_question.as_ref().is_some_and(|(view, _)| {
+            let q = view.read(cx).question();
+            let Some(remote) = &q.remote else {
+                return false;
+            };
+            match affected_project {
+                None => true,
+                Some(project_id) => remote.local_project_id == project_id,
+            }
+        });
+        if should_close && let Some((_, close)) = self.undo_question.take() {
+            close(window, cx);
+            if !window.has_active_dialog(cx) {
+                self.dialog_was_open = false;
+                self.restore_keyboard_focus(window, cx);
+            }
+        }
+    }
+
+    fn invalidate_stale_remote_undo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale_project = self.undo_question.as_ref().and_then(|(view, _)| {
+            let remote = view.read(cx).question().remote.as_ref()?;
+            let current = self.model.project_snapshot(&remote.local_project_id);
+            let still_valid = self.model.undo_block(&remote.local_project_id).is_none()
+                && current.is_some_and(|snap| remote.matches_snapshot(snap));
+            (!still_valid).then(|| remote.local_project_id.clone())
+        });
+        if let Some(project_id) = stale_project {
+            self.dismiss_remote_undo_dialog(Some(&project_id), window, cx);
+        }
     }
 
     fn ask_about_undo(
@@ -4787,12 +4840,13 @@ impl CadetWindow {
                 requested,
                 result,
             } => {
-                self.handle_source_refreshed(&name, requested, result, cx);
+                self.handle_source_refreshed(&name, requested, result, window, cx);
                 self.sync_quick_create_projects(cx);
             }
             WorkerEvent::SourceSaved { name, result } => {
                 if result.is_ok() || result.as_ref().is_err_and(|p| p.may_be_saved) {
                     self.task_sync.try_now(RetryTargets::Source(name.clone()));
+                    self.dismiss_remote_undo_dialog(None, window, cx);
                     self.ask_sources_again();
                     self.load_workspace(cx);
                 }
@@ -4800,6 +4854,7 @@ impl CadetWindow {
             }
             WorkerEvent::SourceSaveCancelled { .. } => {}
             WorkerEvent::SourceRemoved { name, result } => {
+                self.dismiss_remote_undo_dialog(None, window, cx);
                 self.load_workspace(cx);
                 self.settings_controller.source_changed(name, result, cx);
             }
@@ -4815,6 +4870,7 @@ impl CadetWindow {
                 };
                 self.model.pinned_project = self.project_with_unsaved_text();
                 if self.model.apply_workspace_snapshot(generation, snapshot) {
+                    self.invalidate_stale_remote_undo_dialog(window, cx);
                     self.refresh_workspace_counts();
                     self.ask_new_sources(cx);
                     self.sync_watcher_roots(cx);
@@ -5000,6 +5056,13 @@ impl CadetWindow {
                                     &detail.task,
                                 );
                         }
+                        let is_remote = self.is_remote(&detail.project.id);
+                        if is_remote {
+                            detail.can_undo = self
+                                .model
+                                .project_snapshot(&detail.project.id)
+                                .is_some_and(|p| p.can_undo);
+                        }
                         let matches_editor = self.detail_editor.as_ref().is_some_and(|e| {
                             e.matches(&detail.project.id, detail.task.uid.as_str())
                         });
@@ -5064,7 +5127,9 @@ impl CadetWindow {
                         } else {
                             None
                         };
-                        self.sync_snapshot_can_undo(&detail.project.id, detail.can_undo);
+                        if !is_remote {
+                            self.sync_snapshot_can_undo(&detail.project.id, detail.can_undo);
+                        }
                         let mut run_keep_mine = false;
                         let awaits_change = self.awaits_change_of_page();
                         if matches_editor {
@@ -5164,6 +5229,7 @@ impl CadetWindow {
                             self.scroll_selection_into_view();
                             if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
                             {
+                                self.sync_detail_can_undo_from_snapshot(&project_id);
                                 self.redraw_active_detail(cx);
                             }
                         }
@@ -5255,9 +5321,20 @@ impl CadetWindow {
                 let pending_save =
                     detail_generation.and_then(|g| self.pending_detail_saves.remove(&g));
                 match result {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
+                        if !outcome.can_undo_known {
+                            let can_undo = self
+                                .model
+                                .project_snapshot(&project_id)
+                                .is_some_and(|p| p.can_undo);
+                            outcome.snapshot.can_undo = can_undo;
+                            outcome.detail.can_undo = can_undo;
+                        }
                         self.show_own_change(project_generation, outcome.snapshot, window, cx);
                         self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
+                        if !outcome.detail.can_undo {
+                            self.invalidate_stale_remote_undo_dialog(window, cx);
+                        }
                         let editor_target_mismatch = self.detail_editor.as_ref().is_some_and(|e| {
                             e.matches(&project_id, &uid) && !e.same_target(&outcome.detail)
                         });
@@ -5537,9 +5614,20 @@ impl CadetWindow {
                 project_generation,
                 result,
             } => match result {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    if !outcome.can_undo_known {
+                        let can_undo = self
+                            .model
+                            .project_snapshot(&project_id)
+                            .is_some_and(|p| p.can_undo);
+                        outcome.snapshot.can_undo = can_undo;
+                        outcome.detail.can_undo = can_undo;
+                    }
                     self.show_own_change(project_generation, outcome.snapshot, window, cx);
                     self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
+                    if !outcome.detail.can_undo {
+                        self.invalidate_stale_remote_undo_dialog(window, cx);
+                    }
                     let editor_target_mismatch = self.detail_editor.as_ref().is_some_and(|e| {
                         e.matches(&project_id, &uid) && !e.same_target(&outcome.detail)
                     });
@@ -5608,6 +5696,19 @@ impl CadetWindow {
                     self.ask_about_undo(project_id, *question, window, cx);
                 }
                 Err(err) => {
+                    if self.is_remote(&project_id)
+                        && err.problem().is_none_or(|p| {
+                            !p.concerns_source()
+                                && !matches!(
+                                    p.kind,
+                                    crate::remote::ProblemKind::AccessLost
+                                        | crate::remote::ProblemKind::ProjectDeleted
+                                        | crate::remote::ProblemKind::Unsupported
+                                )
+                        })
+                    {
+                        self.request_refresh_project(&project_id, cx);
+                    }
                     if let Some(may_be_saved) = err.internal_write_may_be_saved() {
                         let alert = self.internal_project_alert(&project_id, may_be_saved);
                         self.push_persistent_alert(alert, cx);
@@ -6179,6 +6280,7 @@ impl CadetWindow {
         if !apply(&mut self.model, snapshot) {
             return false;
         }
+        self.invalidate_stale_remote_undo_dialog(window, cx);
         self.sync_watcher_project(&project_id);
         self.schedule_grace_timer(window, cx);
         self.sync_lock_retries(Some(&project_id), window, cx);
@@ -11493,6 +11595,7 @@ type = "list<string>"
                             not_refreshed: None,
                             snapshot: stale_snap.clone(),
                             changed: Vec::new(),
+                            confirmed_after_lost_reply: false,
                         }))),
                     },
                     window,

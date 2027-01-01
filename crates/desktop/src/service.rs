@@ -1,7 +1,7 @@
 use cadet_app::{
     App, AppError, CachedList, CompletionTarget, Draft, GitError, LastWrite, ReconcileReport,
-    TaskChanges, TaskDraft, TaskEligibility, UndoneChange, check_title, parse_message,
-    resolve_completion_target,
+    TaskChanges, TaskDraft, TaskEligibility, UndoEffect, UndoneChange, UndoneTask, check_title,
+    parse_message, resolve_completion_target,
 };
 use cadet_core::{
     BackendError, Capability, Dependency, FieldValue, Priority, ProjectConfig, Revision,
@@ -10,10 +10,11 @@ use cadet_core::{
 };
 use cadet_registry::{BackendKind, Project, Registry, SourceConfig, load_project_config};
 use cadet_sources::{
-    AdapterRegistry, ProjectAccess, ProjectNames, RemoteMetadata, SourceError, StorageKind,
-    TokenFingerprint, credentials, known_sources_with_adapters, open_cached_with_adapters,
-    open_project_with_adapters, project_capabilities_with_adapters,
-    require_project_capability_with_adapters,
+    ActorKindDto, AdapterRegistry, ProjectAccess, ProjectNames, RemoteMetadata, RemoteUndoEffect,
+    RemoteUndoPreview, RemoteUndoTask, SourceError, StorageKind, TokenFingerprint, credentials,
+    known_sources_with_adapters, open_cached_with_adapters, open_project_with_adapters,
+    open_remote_with_adapters, project_capabilities_with_adapters,
+    require_project_capability_with_adapters, require_remote_undo_capabilities_with_adapters,
 };
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::cell::Cell;
@@ -573,6 +574,7 @@ pub struct UpdateOutcome {
     pub detail: TaskDetailData,
     pub pre_revision: Revision,
     pub warnings: Vec<String>,
+    pub(crate) can_undo_known: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -583,6 +585,46 @@ pub struct UndoOutcome {
     pub snapshot: ProjectSnapshot,
     // The tasks from before the undo that it changed or removed, by UID.
     pub changed: Vec<String>,
+    pub confirmed_after_lost_reply: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUndoBinding {
+    pub local_project_id: String,
+    pub server_url: String,
+    pub remote_project_id: String,
+    pub actor_id: String,
+    pub binding: Option<String>,
+    pub outbox_target: Option<cadet_app::outbox::OutboxProject>,
+    pub token_fingerprint: Option<TokenFingerprint>,
+    pub command_id: TaskUid,
+    pub op_id: String,
+    pub preview_token: String,
+}
+
+impl RemoteUndoBinding {
+    pub fn matches_snapshot(&self, snap: &ProjectSnapshot) -> bool {
+        if snap.project.backend != BackendKind::Remote
+            || !snap.can_undo
+            || snap.project.url.as_deref() != Some(self.server_url.as_str())
+            || snap.project.remote_id() != self.remote_project_id
+        {
+            return false;
+        }
+        if self.binding.is_some()
+            && snap.binding().is_some()
+            && self.binding.as_deref() != snap.binding()
+        {
+            return false;
+        }
+        let current_outbox = snap.outbox_target();
+        if let (Some(expected), Some(current)) =
+            (self.outbox_target.as_ref(), current_outbox.as_ref())
+        {
+            return expected == current;
+        }
+        self.token_fingerprint == snap.token_fingerprint()
+    }
 }
 
 // Nothing was changed. `change` is what undo would take back, past `refusal` if there is one.
@@ -592,6 +634,7 @@ pub struct UndoQuestion {
     pub change: UndoneChange,
     pub made_here: bool,
     pub refusal: Option<String>,
+    pub remote: Option<RemoteUndoBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -655,6 +698,13 @@ impl OwnWrites {
             if was_undone {
                 break;
             }
+        }
+    }
+
+    fn remove_last_for_project(&self, project_id: &str) {
+        let mut writes = self.lock();
+        if let Some(at) = writes.iter().rposition(|own| own.project_id == project_id) {
+            writes.remove(at);
         }
     }
 }
@@ -984,6 +1034,20 @@ impl Opened {
         Ok(self.detail_of(config, task))
     }
 
+    fn can_undo_known(&self) -> Option<bool> {
+        if self.is_remote() {
+            self.remote
+                .as_ref()
+                .map_or(Some(false), RemoteMetadata::cached_supports_remote_undo)
+        } else {
+            Some(self.app().can_undo())
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        self.can_undo_known().unwrap_or(false)
+    }
+
     fn detail_of(&self, config: ProjectConfig, task: Task) -> TaskDetailData {
         let dependencies = if self.is_remote() {
             self.app().cached_task_dependencies(&task)
@@ -1005,7 +1069,7 @@ impl Opened {
             config,
             task,
             dependencies,
-            self.app().can_undo(),
+            self.can_undo(),
         )
     }
 
@@ -1045,6 +1109,7 @@ impl Opened {
             snapshot.md_stamp = self.md_stamp_before.clone();
             return snapshot;
         }
+        let can_undo = self.can_undo();
         self.keep_warnings();
         self.warnings.extend(reconcile_warnings(report));
         let mut snapshot = match self.app().cached_list() {
@@ -1080,10 +1145,46 @@ impl Opened {
         if let Some(remote) = snapshot.remote.as_mut() {
             remote.storage = storage;
         }
+        snapshot.can_undo = can_undo;
         self.warnings.extend(snapshot.warnings);
         snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
         snapshot.reconciled_clean = is_clean(report);
         snapshot
+    }
+}
+
+fn remote_undone_change(
+    names: &ProjectNames,
+    id: String,
+    at: jiff::Timestamp,
+    changes: Vec<String>,
+    keys: Vec<TaskKey>,
+    tasks: Vec<RemoteUndoTask>,
+) -> UndoneChange {
+    UndoneChange {
+        id,
+        at,
+        changes,
+        keys: keys
+            .into_iter()
+            .map(|k| names.client_key(&k).into_owned())
+            .collect(),
+        tasks: tasks
+            .into_iter()
+            .map(|t| UndoneTask {
+                key: names.client_key(&t.key).into_owned(),
+                title: t.title,
+                effect: match t.effect {
+                    RemoteUndoEffect::Removed => UndoEffect::Removed,
+                    RemoteUndoEffect::Restored => UndoEffect::Restored,
+                    RemoteUndoEffect::Changed { values, body } => {
+                        UndoEffect::Changed { values, body }
+                    }
+                },
+            })
+            .collect(),
+        overwrites: Vec::new(),
+        newer_version: 0,
     }
 }
 
@@ -1793,17 +1894,22 @@ impl CadetService {
         let cfg = opened.config()?;
         let mut tries = CHANGE_TRIES;
         loop {
-            let before = opened.detail(cfg.clone(), &task_uid)?;
-            let now = tags.apply(&before.task.tags);
+            let before = opened
+                .app()
+                .get_by_uid(&task_uid)
+                .map_err(|err| opened.error(Step::Read, err))?
+                .ok_or(ServiceError::TaskGone)?;
+            let before_revision = revision(&before);
+            let now = tags.apply(&before.tags);
             let changes = TaskChanges {
-                tags: (now != before.task.tags).then_some(now),
+                tags: (now != before.tags).then_some(now),
                 ..changes.clone()
             };
             tries -= 1;
             #[cfg(test)]
             self.maybe_crash(CrashMoment::Before, project_id);
             mark_write_started();
-            match opened.update(&task_uid, &before.revision, changes) {
+            match opened.update(&task_uid, &before_revision, changes) {
                 Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {
                     reset_write_started();
                 }
@@ -1811,7 +1917,7 @@ impl CadetService {
                 Ok(written) => {
                     #[cfg(test)]
                     self.maybe_crash(CrashMoment::During, project_id);
-                    let outcome = opened.updated(cfg, written, before.revision, today);
+                    let outcome = opened.updated(cfg, written, before_revision, today);
                     #[cfg(test)]
                     self.maybe_crash(CrashMoment::After, project_id);
                     return Ok(outcome);
@@ -2146,6 +2252,7 @@ impl CadetService {
                 opened.detail_of(cfg.clone(), written.clone())
             });
         opened.names.display_task(&mut written);
+        let can_undo_known = opened.can_undo_known().is_some();
         let snapshot = opened.snapshot(cfg, &report, today);
         Ok(UpdateOutcome {
             warnings: snapshot.warnings.clone(),
@@ -2153,6 +2260,7 @@ impl CadetService {
             written,
             detail,
             pre_revision,
+            can_undo_known,
         })
     }
 
@@ -2238,6 +2346,7 @@ impl CadetService {
         opened.remember_written(&written);
         let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written.clone()))?;
         opened.names.display_task(&mut written);
+        let can_undo_known = opened.can_undo_known().is_some();
         let snapshot = opened.snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
@@ -2247,6 +2356,7 @@ impl CadetService {
             written,
             detail,
             pre_revision: revision(&before),
+            can_undo_known,
         })
     }
 
@@ -2254,6 +2364,11 @@ impl CadetService {
     pub fn last_changed_project(&self) -> Option<String> {
         let writes = self.own_writes.lock();
         writes.last().map(|own| own.project_id.clone())
+    }
+
+    pub(super) fn note_queued_write(&self, project_id: &str) {
+        self.own_writes
+            .add(project_id, LastWrite::NoHistory, current_write_order());
     }
 
     // Without `agreed`, takes back only what this service wrote itself. Asks about anything else.
@@ -2275,9 +2390,7 @@ impl CadetService {
     ) -> Result<UndoAnswer, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend == BackendKind::Remote {
-            return Err(ServiceError::Message(
-                "Undo is only supported for Markdown projects.".into(),
-            ));
+            return self.undo_remote_project(&reg, &project, agreed, today, on_lock_wait);
         }
         let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
@@ -2347,6 +2460,244 @@ impl CadetService {
             not_refreshed,
             snapshot,
             changed,
+            confirmed_after_lost_reply: false,
+        })))
+    }
+
+    fn undo_remote_project(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        agreed: Option<UndoQuestion>,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UndoAnswer, ServiceError> {
+        let names = ProjectNames::new(reg, &project.id);
+        let server_url = project.url.clone().unwrap_or_default();
+        let remote_project_id = project.remote_id().to_string();
+        let current_binding = reg.project_location(project);
+        let current_token_fp = cadet_sources::token_fingerprint(reg, project).ok();
+        if let Some(question) = agreed.as_ref() {
+            let Some(binding) = question.remote.as_ref() else {
+                return Err(ServiceError::Message(
+                    "The remote undo preview is missing its binding — preview again.".into(),
+                ));
+            };
+            if binding.local_project_id != project.id
+                || binding.server_url != server_url
+                || binding.remote_project_id != remote_project_id
+                || binding
+                    .binding
+                    .as_deref()
+                    .is_some_and(|expected| expected != current_binding)
+            {
+                return Err(ServiceError::Message(
+                    "The remote project changed after the preview was shown — preview again."
+                        .into(),
+                ));
+            }
+        }
+        let project_name = {
+            let cached_cfg = open_cached_with_adapters(reg, project, &self.adapters)
+                .ok()
+                .flatten()
+                .and_then(|app| app.cached_list().ok())
+                .map(|mut list| {
+                    names.display_config(&mut list.config);
+                    list.config
+                });
+            project_display_name(project, cached_cfg.as_ref())
+        };
+        require_remote_undo_capabilities_with_adapters(reg, project, &self.adapters)
+            .map_err(|err| ServiceError::remote(RemoteProblem::from(err)))?;
+        let opened_remote = open_remote_with_adapters(reg, project, &self.adapters)
+            .map_err(|err| ServiceError::remote(RemoteProblem::from(err)))?;
+        let remote = opened_remote.backend;
+        let map_remote_err = |err: BackendError| -> ServiceError {
+            service_error(project, Step::Read, AppError::Backend(err))
+        };
+        if remote.cached_supports_remote_undo() == Some(false) {
+            return Err(map_remote_err(BackendError::Unsupported {
+                capability: "remote undo".into(),
+            }));
+        }
+
+        let Some(question) = agreed else {
+            let preview = remote.preview_remote_undo().map_err(map_remote_err)?;
+            cadet_sources::outbox::check_remote_undo_outbox(&reg.root, project, &preview.actor_id)
+                .map_err(ServiceError::Message)?;
+            let outbox_target =
+                cadet_sources::outbox::target_for_identity(project, Some(&preview.actor_id)).ok();
+            let binding = RemoteUndoBinding {
+                local_project_id: project.id.clone(),
+                server_url,
+                remote_project_id,
+                actor_id: preview.actor_id,
+                binding: Some(current_binding),
+                outbox_target,
+                token_fingerprint: current_token_fp,
+                command_id: preview.command_id,
+                op_id: preview.op_id.clone(),
+                preview_token: preview.preview_token,
+            };
+            let change = remote_undone_change(
+                &names,
+                preview.op_id,
+                preview.at,
+                preview.changes,
+                preview.keys,
+                preview.tasks,
+            );
+            return Ok(UndoAnswer::Ask(Box::new(UndoQuestion {
+                project_name,
+                change,
+                made_here: false,
+                refusal: None,
+                remote: Some(binding),
+            })));
+        };
+
+        let Some(binding) = question.remote else {
+            return Err(ServiceError::Message(
+                "The remote undo preview is missing its binding — preview again.".into(),
+            ));
+        };
+
+        match remote.remote_identity() {
+            Ok(Some(identity))
+                if identity.kind == ActorKindDto::Individual
+                    && identity.id.as_deref() == Some(binding.actor_id.as_str()) => {}
+            Ok(_) => {
+                return Err(ServiceError::Message(
+                    "The remote credentials changed after the preview was shown — preview again."
+                        .into(),
+                ));
+            }
+            Err(err) => return Err(map_remote_err(err)),
+        }
+
+        let mut before = open_cached_with_adapters(reg, project, &self.adapters)
+            .ok()
+            .flatten()
+            .and_then(|app| app.cached_list().ok())
+            .map(|list| list.tasks)
+            .unwrap_or_default();
+        if names.prefix().is_some() {
+            for task in &mut before {
+                task.key = names.client_key(&task.key).into_owned();
+            }
+        }
+
+        let exec_preview = RemoteUndoPreview {
+            actor_id: binding.actor_id,
+            command_id: binding.command_id,
+            op_id: binding.op_id,
+            preview_token: binding.preview_token,
+            at: question.change.at,
+            changes: question.change.changes,
+            keys: question.change.keys,
+            tasks: question
+                .change
+                .tasks
+                .into_iter()
+                .map(|t| RemoteUndoTask {
+                    key: t.key,
+                    title: t.title,
+                    effect: match t.effect {
+                        UndoEffect::Removed => RemoteUndoEffect::Removed,
+                        UndoEffect::Restored => RemoteUndoEffect::Restored,
+                        UndoEffect::Changed { values, body } => {
+                            RemoteUndoEffect::Changed { values, body }
+                        }
+                    },
+                })
+                .collect(),
+        };
+
+        cadet_sources::outbox::check_remote_undo_outbox(&reg.root, project, &exec_preview.actor_id)
+            .map_err(ServiceError::Message)?;
+        mark_write_started();
+        let outcome = remote
+            .execute_remote_undo(&exec_preview)
+            .map_err(map_remote_err)?;
+        self.own_writes.remove_last_for_project(&project.id);
+        let change = remote_undone_change(
+            &names,
+            outcome.op_id,
+            outcome.at,
+            outcome.changes,
+            outcome.keys,
+            outcome.tasks,
+        );
+        let refreshed = self
+            .open_in(reg, project, on_lock_wait)
+            .and_then(|mut opened| {
+                let report = opened.reconcile()?;
+                let config = opened.config()?;
+                Ok(task_queue::decorate(
+                    reg,
+                    opened.snapshot(config, &report, today),
+                    &self.adapters,
+                    today,
+                ))
+            });
+        let (snapshot, not_refreshed) = match refreshed {
+            Ok(snapshot) => (snapshot, None),
+            Err(err) => {
+                let message = err.to_string();
+                let (listed, access, capabilities) = self.cached_remote_meta(reg, project);
+                let mut snap = cached_snapshot(
+                    reg,
+                    project,
+                    listed,
+                    cached_project_storage(reg, project),
+                    access,
+                    capabilities,
+                    Some(reg.project_location(project)),
+                    &self.adapters,
+                    today,
+                );
+                match err {
+                    ServiceError::Remote { problem, .. } => {
+                        if let Some(remote) = snap.remote.as_mut() {
+                            remote.problem = Some(problem);
+                        }
+                    }
+                    _ => {
+                        snap.can_undo = true;
+                    }
+                }
+                (snap, Some(message))
+            }
+        };
+        let after: HashMap<_, _> = snapshot
+            .tasks
+            .iter()
+            .map(|row| (&row.summary.uid, &row.summary))
+            .collect();
+        let changed = before
+            .into_iter()
+            .filter(|task| {
+                let touched = change.keys.contains(&task.key)
+                    || after
+                        .get(&task.uid)
+                        .is_some_and(|after_task| change.keys.contains(&after_task.key));
+                if !touched {
+                    return false;
+                }
+                match not_refreshed {
+                    Some(_) => true,
+                    None => after.get(&task.uid) != Some(&task),
+                }
+            })
+            .map(|task| task.uid)
+            .collect();
+        Ok(UndoAnswer::Done(Box::new(UndoOutcome {
+            change,
+            not_refreshed,
+            snapshot,
+            changed,
+            confirmed_after_lost_reply: outcome.confirmed_after_lost_reply,
         })))
     }
 
@@ -2372,6 +2723,7 @@ impl CadetService {
             made_here: self.own_writes.contains(&opened.project.id, &change.id),
             change,
             refusal,
+            remote: None,
         })
     }
 
@@ -2895,6 +3247,7 @@ impl Opened {
             self.app().reconcile(now_ms())
         };
         self.keep_warnings();
+        let can_undo_known = self.can_undo_known().is_some();
         let (detail, snapshot) = match reconciled {
             Ok(report) => {
                 let detail = match self.written_detail(cfg.clone(), &uid, Some(written.clone())) {
@@ -2931,6 +3284,7 @@ impl Opened {
             written,
             detail,
             pre_revision,
+            can_undo_known,
         }
     }
 

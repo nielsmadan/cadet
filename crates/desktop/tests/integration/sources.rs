@@ -277,7 +277,7 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
     desk.act(|w, _, cx| w.request_undo_project(WORK.into(), cx));
     assert_eq!(
         desk.toast(),
-        "Undo is unavailable for server projects. Use Take back in Task sync for changes waiting to be sent."
+        "Remote undo requires an individual server identity on a Markdown project. Use Take back in Task sync for changes waiting to be sent."
     );
 }
 
@@ -1793,4 +1793,1762 @@ fn a_direct_project_repointed_to_a_healthy_server_during_a_failing_read_is_read_
 
     desk.wait_task("direct", "only on the new server");
     assert_eq!(desk.read(|w| w.model().remote_problem("direct")), None);
+}
+
+#[gpui::test]
+fn remote_undo_preview_confirm_cancel_intervening_and_credential_invalidation(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_desktop::service::{TagChange, UndoAnswer};
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use gpui::{AppContext as _, VisualTestContext};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "desktop-alice-secret";
+    const BOB_TOK: &str = "desktop-bob-secret";
+    const BOT_TOK: &str = "desktop-bot-secret";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let client_home = root.join("client-home");
+    let bob_home = root.join("bob-home");
+    support::write_project(
+        &server_home,
+        "work",
+        "WRK",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("work"),
+    );
+    support::write_project(
+        &server_home,
+        "base",
+        "BAS",
+        cadet_registry::BackendKind::LocalDb,
+        &root.join("base.db"),
+    );
+    support::write_project(
+        &client_home,
+        "own",
+        "OWN",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("own"),
+    );
+
+    let undo_exec_posts = Arc::new(AtomicUsize::new(0));
+    let exec_counter = Arc::clone(&undo_exec_posts);
+    let config_gets = Arc::new(AtomicUsize::new(0));
+    let config_counter = Arc::clone(&config_gets);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![
+                    IdentityRule {
+                        id: "alice".into(),
+                        kind: ActorKind::Individual,
+                        token_envs: vec!["TOK_A".into()],
+                    },
+                    IdentityRule {
+                        id: "bob".into(),
+                        kind: ActorKind::Individual,
+                        token_envs: vec!["TOK_B".into()],
+                    },
+                    IdentityRule {
+                        id: "sync-bot".into(),
+                        kind: ActorKind::Automated,
+                        token_envs: vec!["TOK_BOT".into()],
+                    },
+                ],
+            };
+            let auth = AuthRegistry::from_policy(Some(support::TOKEN), &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                "TOK_B" => Some(BOB_TOK.into()),
+                "TOK_BOT" => Some(BOT_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let exec_counter = Arc::clone(&exec_counter);
+                        let config_counter = Arc::clone(&config_counter);
+                        async move {
+                            if req.method() == axum::http::Method::POST
+                                && req.uri().path().ends_with("/undo")
+                            {
+                                exec_counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if req.method() == axum::http::Method::GET
+                                && req.uri().path().ends_with("/config")
+                            {
+                                config_counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let url = format!("http://{}", ready_rx.recv().unwrap());
+
+    let svc = CadetService::new(client_home.clone());
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let bob_svc = CadetService::new(bob_home);
+    bob_svc
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: url.clone(),
+                account: None,
+                token: Some(Secret::new(BOB_TOK)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+
+    let created = svc
+        .create_task("team/work", draft("Original remote task"), today())
+        .unwrap();
+    svc.change_task(
+        "team/work",
+        &created.created.uid,
+        cadet_app::TaskChanges {
+            title: Some("Alice edited title".into()),
+            ..Default::default()
+        },
+        &TagChange::default(),
+        today(),
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let config = cadet_desktop::DesktopConfig {
+        cadet_home: client_home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: false,
+        watcher_poll_interval: None,
+    };
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = cadet_desktop::window::CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let mut desk = Desk {
+        view: slot.unwrap(),
+        cx: VisualTestContext::from_window(window.into(), cx),
+    };
+
+    desk.wait("team/work and team/base loaded", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .is_some_and(|p| p.can_undo && p.tasks.len() == 1)
+            && w.model()
+                .project_snapshot("team/base")
+                .is_some_and(|p| !p.can_undo && p.remote.as_ref().unwrap().synced_ms.is_some())
+            && w.active_requests() == 0
+    });
+
+    desk.act(|w, window, cx| {
+        w.select_nav(NavTarget::Project("team/work".into()), window, cx);
+    });
+    let task_ref = desk.task("team/work", "Alice edited title");
+    let config_gets_before_detail = config_gets.load(Ordering::SeqCst);
+    desk.open_task(&task_ref);
+    desk.wait("detail can_undo true", |w| {
+        w.detail_editor().is_some_and(|e| e.detail.can_undo) && w.active_requests() == 0
+    });
+    assert_eq!(
+        config_gets.load(Ordering::SeqCst),
+        config_gets_before_detail
+    );
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("remote undo dialog open", |w| w.undo_dialog().is_some());
+    let (headline, details) = desk.cx.read(|cx| {
+        let q = desk
+            .view
+            .read(cx)
+            .undo_dialog()
+            .unwrap()
+            .read(cx)
+            .question();
+        (q.headline(), q.details())
+    });
+    assert!(headline.contains("your last remote change"), "{headline}");
+    assert_eq!(details[0], "Signed in as alice.");
+    assert_eq!(
+        details[2],
+        "Afterwards: WRK-1 has title “Original remote task” again."
+    );
+
+    desk.cx.simulate_keystrokes("escape");
+    desk.wait("remote undo dialog cancelled", |w| {
+        w.undo_dialog().is_none() && w.active_requests() == 0
+    });
+    assert_eq!(undo_exec_posts.load(Ordering::SeqCst), 0);
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("remote undo dialog reopened", |w| w.undo_dialog().is_some());
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("remote undo applied", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && find(w, "team/work", "Original remote task").is_some()
+    });
+    assert_eq!(undo_exec_posts.load(Ordering::SeqCst), 1);
+    let applied_toast = desk.toast();
+    assert!(applied_toast.contains("Took back"), "{applied_toast}");
+    assert!(
+        applied_toast.contains("WRK-1 has title “Original remote task” again."),
+        "{applied_toast}"
+    );
+    assert!(
+        !applied_toast.contains("WRK-1 “Original remote task” has title"),
+        "{applied_toast}"
+    );
+
+    svc.change_task(
+        "team/work",
+        &created.created.uid,
+        cadet_app::TaskChanges {
+            title: Some("Alice second edit".into()),
+            ..Default::default()
+        },
+        &TagChange::default(),
+        today(),
+    )
+    .unwrap();
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("second preview dialog open", |w| w.undo_dialog().is_some());
+
+    bob_svc
+        .change_task(
+            "team/work",
+            &created.created.uid,
+            cadet_app::TaskChanges {
+                title: Some("Bob intervened".into()),
+                ..Default::default()
+            },
+            &TagChange::default(),
+            today(),
+        )
+        .unwrap();
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("refused undo refreshes Bob edit", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && find(w, "team/work", "Bob intervened").is_some()
+    });
+    assert!(desk.toast().contains("changed since"), "{}", desk.toast());
+
+    svc.change_task(
+        "team/work",
+        &created.created.uid,
+        cadet_app::TaskChanges {
+            title: Some("Alice third edit".into()),
+            ..Default::default()
+        },
+        &TagChange::default(),
+        today(),
+    )
+    .unwrap();
+    let stale_question = match svc.undo_project("team/work", None, today()).unwrap() {
+        UndoAnswer::Ask(q) => *q,
+        UndoAnswer::Done(_) => panic!("remote undo must ask before executing"),
+    };
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("third preview dialog open", |w| w.undo_dialog().is_some());
+
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(BOB_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: true,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let exec_posts_before_stale = undo_exec_posts.load(Ordering::SeqCst);
+    let stale_err = svc
+        .undo_project("team/work", Some(stale_question.clone()), today())
+        .unwrap_err()
+        .to_string();
+    assert!(stale_err.contains("credentials changed"), "{stale_err}");
+    assert_eq!(
+        undo_exec_posts.load(Ordering::SeqCst),
+        exec_posts_before_stale
+    );
+
+    let bob_target =
+        cadet_app::outbox::OutboxProject::for_identity("team", &url, Some("bob"), "work").unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait(
+        "individual identity switch closes Alice dialog even while Bob can undo",
+        |w| {
+            w.undo_dialog().is_none()
+                && w.active_requests() == 0
+                && w.model()
+                    .project_snapshot("team/work")
+                    .is_some_and(|p| p.can_undo && p.outbox_target().as_ref() == Some(&bob_target))
+        },
+    );
+
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(BOT_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: true,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let stale_bot_err = svc
+        .undo_project("team/work", Some(stale_question), today())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_bot_err.contains("credentials changed"),
+        "{stale_bot_err}"
+    );
+    assert_eq!(
+        undo_exec_posts.load(Ordering::SeqCst),
+        exec_posts_before_stale
+    );
+
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("automated credential switch disables can_undo", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && w.model()
+                .project_snapshot("team/work")
+                .is_some_and(|p| !p.can_undo)
+    });
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
+}
+
+#[gpui::test]
+fn remote_undo_renamed_own_changes_detail_guards_and_offline_handling(cx: &mut TestAppContext) {
+    use axum::response::IntoResponse as _;
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_desktop::service::TagChange;
+    use cadet_desktop::shortcuts::CommandContext;
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use gpui::{AppContext as _, VisualTestContext};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "desktop-alice-renamed-token";
+    const BOB_TOK: &str = "desktop-bob-renamed-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let work_dir = root.join("work");
+    let client_home = root.join("alice-home");
+    let bob_home = root.join("bob-home");
+    std::fs::create_dir_all(&server_home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&client_home).unwrap();
+    std::fs::create_dir_all(&bob_home).unwrap();
+
+    std::fs::write(
+        work_dir.join("project.toml"),
+        "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        server_home.join("config.toml"),
+        format!(
+            "default = \"work\"\n\n[projects.work]\npath = \"{}\"\nbackend = \"markdown\"\n",
+            work_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let reject_auth = Arc::new(AtomicBool::new(false));
+    let reject_flag = Arc::clone(&reject_auth);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![
+                    IdentityRule {
+                        id: "alice".into(),
+                        kind: ActorKind::Individual,
+                        token_envs: vec!["TOK_A".into()],
+                    },
+                    IdentityRule {
+                        id: "bob".into(),
+                        kind: ActorKind::Individual,
+                        token_envs: vec!["TOK_B".into()],
+                    },
+                ],
+            };
+            let auth = AuthRegistry::from_policy(Some(support::TOKEN), &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                "TOK_B" => Some(BOB_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let reject_flag = Arc::clone(&reject_flag);
+                        async move {
+                            if reject_flag.load(Ordering::SeqCst) {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    [
+                                        (axum::http::header::CONTENT_TYPE, "application/json"),
+                                        (axum::http::header::VARY, "Authorization"),
+                                        (axum::http::header::CACHE_CONTROL, "no-store"),
+                                    ],
+                                    r#"{"code":"unauthorized","message":"token rejected"}"#,
+                                )
+                                    .into_response();
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let url = format!("http://{}", ready_rx.recv().unwrap());
+
+    let svc = CadetService::new(client_home.clone());
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let mut reg = Registry::load_from(client_home.clone()).unwrap();
+    reg.update(|reg| {
+        reg.put_rename(
+            "team/work",
+            &ProjectRename {
+                prefix: Some("TRAIL".into()),
+                name: None,
+            },
+        )
+    })
+    .unwrap();
+
+    let bob_svc = CadetService::new(bob_home);
+    bob_svc
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: url.clone(),
+                account: None,
+                token: Some(Secret::new(BOB_TOK)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+
+    let t1 = svc
+        .create_task("team/work", draft("Task one"), today())
+        .unwrap();
+    let t2 = svc
+        .create_task("team/work", draft("Task two"), today())
+        .unwrap();
+    svc.change_task(
+        "team/work",
+        &t1.created.uid,
+        TaskChanges {
+            title: Some("Task one edited".into()),
+            ..Default::default()
+        },
+        &TagChange::default(),
+        today(),
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let config = cadet_desktop::DesktopConfig {
+        cadet_home: client_home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: false,
+        watcher_poll_interval: None,
+    };
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = cadet_desktop::window::CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let mut desk = Desk {
+        view: slot.unwrap(),
+        cx: VisualTestContext::from_window(window.into(), cx),
+    };
+
+    desk.wait("renamed project synced", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .is_some_and(|p| p.can_undo && p.tasks.len() == 2)
+            && w.active_requests() == 0
+    });
+
+    desk.act(|w, window, cx| {
+        w.select_nav(NavTarget::Smart(SmartView::Active), window, cx);
+    });
+    let trail2 = desk.task("team/work", "Task two");
+    assert_eq!(trail2.key.to_string(), "TRAIL-2");
+    desk.act(|w, window, cx| {
+        w.select_task_row(trail2.clone(), false, window, cx);
+    });
+
+    bob_svc
+        .move_task("team/work", &t2.created.uid, "done", today())
+        .unwrap();
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("renamed undo dialog open", |w| w.undo_dialog().is_some());
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("renamed undo applied", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && find(w, "team/work", "Task one").is_some()
+            && state_of(w, "team/work", "Task two").as_deref() == Some("done")
+    });
+    assert_eq!(
+        desk.read(|w| w.model().unconfirmed_since().cloned()),
+        Some(cadet_core::TaskKey::new("TRAIL", 2))
+    );
+
+    let temp = svc
+        .create_task("team/work", draft("Temporary task"), today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_project("team/work", cx));
+    let temp_ref = desk.wait_task("team/work", "Temporary task");
+    assert_eq!(temp_ref.uid, temp.created.uid);
+    desk.open_task(&temp_ref);
+    desk.wait("detail ready", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.task.uid.as_str() == temp_ref.uid && e.detail.can_undo)
+            && w.active_requests() == 0
+    });
+
+    desk.type_title("Unsaved edit");
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    assert_eq!(
+        desk.toast(),
+        "Save or discard unsaved edits before undoing."
+    );
+    assert!(desk.read(|w| w.undo_dialog().is_none()));
+
+    desk.type_title("Temporary task");
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("delete-by-undo preview open", |w| w.undo_dialog().is_some());
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("detail pops when undo removes open task", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && w.model().route == Route::List
+            && find(w, "team/work", "Temporary task").is_none()
+    });
+
+    svc.change_task(
+        "team/work",
+        &t1.created.uid,
+        TaskChanges {
+            title: Some("Task one before outage".into()),
+            ..Default::default()
+        },
+        &TagChange::default(),
+        today(),
+    )
+    .unwrap();
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("preview open before token rejection", |w| {
+        w.undo_dialog().is_some()
+    });
+
+    reject_auth.store(true, Ordering::SeqCst);
+    desk.act(|w, _, cx| w.request_refresh_source("team", cx));
+    desk.wait(
+        "token rejection closes dialog and blocks remote undo",
+        |w| {
+            w.undo_dialog().is_none()
+                && w.model().undo_block("team/work").is_some()
+                && w.model().edit_block("team/work").is_none()
+                && w.active_requests() == 0
+        },
+    );
+    assert!(desk.read(|w| {
+        !CommandContext::from_model(w.model(), "")
+            .projects
+            .iter()
+            .find(|p| p.id == "team/work")
+            .unwrap()
+            .can_undo
+    }));
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    let blocked_toast = desk.toast();
+    assert!(
+        blocked_toast.to_lowercase().contains("token")
+            || blocked_toast.to_lowercase().contains("editing is off"),
+        "{blocked_toast}"
+    );
+
+    reject_auth.store(false, Ordering::SeqCst);
+    desk.act(|w, _, cx| w.request_refresh_source("team", cx));
+    desk.wait("source recovered", |w| {
+        w.model().undo_block("team/work").is_none()
+            && w.model()
+                .project_snapshot("team/work")
+                .is_some_and(|p| p.can_undo)
+            && w.active_requests() == 0
+    });
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("undo error diagnoses unreachable source", |w| {
+        w.model().remote_problem("team/work").is_some()
+            && w.model().undo_block("team/work").is_some()
+            && w.model().edit_block("team/work").is_none()
+            && w.active_requests() == 0
+    });
+}
+
+#[gpui::test]
+fn remote_undo_desktop_respects_markdown_filters_and_waits_for_queued_changes(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use gpui::{AppContext as _, VisualTestContext};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "desktop-alice-filter-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let work_dir = root.join("work");
+    let client_home = root.join("alice-home");
+    std::fs::create_dir_all(&server_home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&client_home).unwrap();
+
+    let base_cfg = "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n";
+    std::fs::write(work_dir.join("project.toml"), base_cfg).unwrap();
+    std::fs::write(
+        server_home.join("config.toml"),
+        format!(
+            "default = \"work\"\n\n[projects.work]\npath = \"{}\"\nbackend = \"markdown\"\n",
+            work_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let offline = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_offline = Arc::clone(&offline);
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![IdentityRule {
+                    id: "alice".into(),
+                    kind: ActorKind::Individual,
+                    token_envs: vec!["TOK_A".into()],
+                }],
+            };
+            let auth = AuthRegistry::from_policy(None, &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let gate = Arc::clone(&srv_offline);
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            if gate.load(Ordering::SeqCst) {
+                                return axum::response::IntoResponse::into_response((
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    "offline",
+                                ));
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ready_tx.send(listener.local_addr().unwrap()).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let addr = ready_rx.recv().unwrap();
+    let url = format!("http://{addr}");
+
+    let svc = CadetService::new(client_home.clone());
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let visible = svc
+        .create_task("team/work", draft("visible"), today())
+        .unwrap();
+    let hidden = svc
+        .create_task("team/work", draft("hidden"), today())
+        .unwrap();
+    svc.move_task("team/work", &hidden.created.uid, "doing", today())
+        .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let config = cadet_desktop::DesktopConfig {
+        cadet_home: client_home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: false,
+        watcher_poll_interval: None,
+    };
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = cadet_desktop::window::CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let mut desk = Desk {
+        view: slot.unwrap(),
+        cx: VisualTestContext::from_window(window.into(), cx),
+    };
+    desk.wait("filter desktop synced", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .is_some_and(|p| p.can_undo && p.tasks.len() == 2)
+            && w.active_requests() == 0
+    });
+
+    let hidden_path = work_dir.join("hidden.md");
+    let hidden_bytes = std::fs::read(&hidden_path).unwrap();
+    let hidden_mtime = std::fs::metadata(&hidden_path).unwrap().modified().unwrap();
+
+    for filter_line in ["exclude = [\"hidden.md\"]", "include = [\"visible.md\"]"] {
+        std::fs::write(work_dir.join("project.toml"), base_cfg).unwrap();
+        desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+        desk.wait("preview opened before filter change", |w| {
+            w.undo_dialog().is_some()
+        });
+
+        std::fs::write(
+            work_dir.join("project.toml"),
+            base_cfg.replace("[tasks]\n", &format!("[tasks]\n{filter_line}\n")),
+        )
+        .unwrap();
+        desk.cx.simulate_keystrokes("cmd-enter");
+        desk.wait("post-preview filter refusal", |w| {
+            w.undo_dialog().is_none()
+                && w.active_requests() == 0
+                && w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty())
+        });
+        let confirm_toast = desk.toast();
+        assert!(
+            confirm_toast.contains("excluded by the project's task filters"),
+            "{filter_line}: {confirm_toast}"
+        );
+        assert!(!confirm_toast.contains("hidden.md"), "{confirm_toast}");
+        assert_eq!(std::fs::read(&hidden_path).unwrap(), hidden_bytes);
+        assert_eq!(
+            std::fs::metadata(&hidden_path).unwrap().modified().unwrap(),
+            hidden_mtime
+        );
+
+        desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+        desk.wait("pre-preview filter refusal", |w| w.active_requests() == 0);
+        let pre_toast = desk.toast();
+        assert!(
+            pre_toast.contains("excluded by the project's task filters"),
+            "{filter_line}: {pre_toast}"
+        );
+        assert!(!pre_toast.contains("hidden.md"), "{pre_toast}");
+        assert!(desk.read(|w| w.undo_dialog().is_none()));
+        assert_eq!(std::fs::read(&hidden_path).unwrap(), hidden_bytes);
+        assert_eq!(
+            std::fs::metadata(&hidden_path).unwrap().modified().unwrap(),
+            hidden_mtime
+        );
+    }
+
+    std::fs::write(work_dir.join("project.toml"), base_cfg).unwrap();
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("preview opens after unfilter", |w| {
+        w.undo_dialog().is_some()
+    });
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("undo applies after unfilter", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && state_of(w, "team/work", "hidden").as_deref() == Some("todo")
+    });
+
+    offline.store(true, Ordering::SeqCst);
+
+    let visible_ref = desk.task("team/work", "visible");
+    desk.act(|w, _, cx| w.request_move_task(visible_ref.clone(), "doing".into(), cx));
+    desk.wait("offline edit queued while server unavailable", |w| {
+        w.active_requests() == 0
+            && w.model().undo_block("team/work").is_some()
+            && cadet_app::outbox::Outbox::open(&client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .len()
+                == 1
+    });
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    assert!(desk.toast().contains("queued changes"), "{}", desk.toast());
+    assert!(desk.read(|w| w.undo_dialog().is_none()));
+
+    offline.store(false, Ordering::SeqCst);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("queued edit delivered and remote undo re-enabled", |w| {
+        w.active_requests() == 0
+            && w.model().undo_block("team/work").is_none()
+            && w.model()
+                .project_snapshot("team/work")
+                .is_some_and(|p| p.can_undo)
+            && cadet_app::outbox::Outbox::open(&client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("undo dialog opens after queued edit settles", |w| {
+        w.undo_dialog().is_some()
+    });
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("queued edit undone cleanly on server", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && state_of(w, "team/work", "visible").as_deref() == Some("todo")
+    });
+
+    svc.move_task("team/work", &visible.created.uid, "doing", today())
+        .unwrap();
+    let visible_path = work_dir.join("visible.md");
+    let visible_bytes = std::fs::read(&visible_path).unwrap();
+    let visible_mtime = std::fs::metadata(&visible_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("visible moved to doing before problem check", |w| {
+        w.active_requests() == 0
+            && w.model().undo_block("team/work").is_none()
+            && state_of(w, "team/work", "visible").as_deref() == Some("doing")
+    });
+
+    let queue = Outbox::open(&client_home).unwrap();
+    let alice_work =
+        cadet_app::outbox::OutboxProject::for_identity("team", &url, Some("alice"), "work")
+            .unwrap();
+    let alice_other =
+        cadet_app::outbox::OutboxProject::for_identity("team", &url, Some("alice"), "other")
+            .unwrap();
+    let bob_work =
+        cadet_app::outbox::OutboxProject::for_identity("team", &url, Some("bob"), "work").unwrap();
+    let make_task = |uid: cadet_core::TaskUid, title: &str| cadet_core::Task {
+        uid,
+        key: cadet_core::TaskKey::new("WRK", 0),
+        title: title.into(),
+        state: "todo".into(),
+        created: jiff::Timestamp::UNIX_EPOCH,
+        updated: jiff::Timestamp::UNIX_EPOCH,
+        due: None,
+        priority: cadet_core::Priority::Normal,
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        parent: None,
+        fields: Default::default(),
+        body: String::new(),
+    };
+    queue
+        .enqueue(
+            &alice_other,
+            cadet_app::outbox::TaskChange::create(make_task(
+                cadet_core::TaskUid::generate(),
+                "Other project waiting",
+            )),
+        )
+        .unwrap();
+    queue
+        .enqueue(
+            &bob_work,
+            cadet_app::outbox::TaskChange::create(make_task(
+                cadet_core::TaskUid::generate(),
+                "Bob waiting",
+            )),
+        )
+        .unwrap();
+
+    let agreed = match svc.undo_project("team/work", None, today()).unwrap() {
+        cadet_desktop::service::UndoAnswer::Ask(question) => *question,
+        other => panic!("expected remote undo preview, got {other:?}"),
+    };
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("dialog open before sync problem arrives", |w| {
+        w.undo_dialog().is_some()
+    });
+
+    let visible_uid = cadet_core::TaskUid::parse(&visible.created.uid).unwrap();
+    let prob_id = queue
+        .enqueue(
+            &alice_work,
+            cadet_app::outbox::TaskChange::create(make_task(visible_uid, "Duplicate UID problem")),
+        )
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait(
+        "desktop sees unresolved sync problem and closes dialog",
+        |w| {
+            w.active_requests() == 0
+                && w.undo_dialog().is_none()
+                && queue
+                    .pending_for_project(&alice_work)
+                    .is_ok_and(|p| !p.waiting && p.problems)
+                && w.model().undo_block("team/work").as_deref()
+                    == Some(cadet_sources::outbox::PROBLEMS_UNDO_REFUSAL)
+        },
+    );
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        cadet_app::outbox::PendingProjectChanges {
+            waiting: false,
+            problems: true,
+        }
+    );
+
+    let confirm_err = svc
+        .undo_project("team/work", Some(agreed), today())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        confirm_err.contains(cadet_sources::outbox::PROBLEMS_UNDO_REFUSAL),
+        "{confirm_err}"
+    );
+    let preview_err = svc
+        .undo_project("team/work", None, today())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        preview_err.contains(cadet_sources::outbox::PROBLEMS_UNDO_REFUSAL),
+        "{preview_err}"
+    );
+
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    assert_eq!(desk.toast(), cadet_sources::outbox::PROBLEMS_UNDO_REFUSAL);
+    assert!(desk.read(|w| w.undo_dialog().is_none()));
+    assert_eq!(
+        desk.read(|w| state_of(w, "team/work", "visible")),
+        Some("doing".into())
+    );
+    assert_eq!(std::fs::read(&visible_path).unwrap(), visible_bytes);
+    assert_eq!(
+        std::fs::metadata(&visible_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        visible_mtime
+    );
+
+    queue
+        .resolve(&prob_id, cadet_app::outbox::ProblemResolution::Drop)
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("desktop unblocks remote undo after dropping problem", |w| {
+        w.active_requests() == 0 && w.model().undo_block("team/work").is_none()
+    });
+    desk.act(|w, _, cx| w.request_undo_project("team/work".into(), cx));
+    desk.wait("undo dialog opens after dropping problem", |w| {
+        w.undo_dialog().is_some()
+    });
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait("undo applies cleanly after dropping problem", |w| {
+        w.undo_dialog().is_none()
+            && w.active_requests() == 0
+            && state_of(w, "team/work", "visible").as_deref() == Some("todo")
+    });
+    assert!(!queue.pending_for_project(&alice_other).unwrap().is_empty());
+    assert!(!queue.pending_for_project(&bob_work).unwrap().is_empty());
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
+}
+
+#[test]
+fn remote_undo_restricted_scope_refuses_without_forwarding_in_cached_answer_and_service() {
+    use cadet_core::SourceCapabilities;
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_desktop::service::UndoAnswer;
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use cadet_store_sqlite::{
+        DiscoveredProjectRecord, DiscoveryRecord, SavedListingCompleteness, SavedProjectStatus,
+        SqliteIndex,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "restricted-scope-alice-secret";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let client_home = root.join("client-home");
+    support::write_project(
+        &server_home,
+        "work",
+        "WRK",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("work"),
+    );
+    CadetService::new(server_home.clone())
+        .create_task("work", draft("Seed task"), today())
+        .unwrap();
+
+    let preview_posts = Arc::new(AtomicUsize::new(0));
+    let exec_posts = Arc::new(AtomicUsize::new(0));
+    let identity_gets = Arc::new(AtomicUsize::new(0));
+    let preview_counter = Arc::clone(&preview_posts);
+    let exec_counter = Arc::clone(&exec_posts);
+    let identity_counter = Arc::clone(&identity_gets);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![IdentityRule {
+                    id: "alice".into(),
+                    kind: ActorKind::Individual,
+                    token_envs: vec!["TOK_A".into()],
+                }],
+            };
+            let auth = AuthRegistry::from_policy(Some(support::TOKEN), &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let preview_counter = Arc::clone(&preview_counter);
+                        let exec_counter = Arc::clone(&exec_counter);
+                        let identity_counter = Arc::clone(&identity_counter);
+                        async move {
+                            let path = req.uri().path();
+                            if req.method() == axum::http::Method::POST
+                                && path.ends_with("/undo/preview")
+                            {
+                                preview_counter.fetch_add(1, Ordering::SeqCst);
+                            } else if req.method() == axum::http::Method::POST
+                                && path.ends_with("/undo")
+                            {
+                                exec_counter.fetch_add(1, Ordering::SeqCst);
+                            } else if req.method() == axum::http::Method::GET
+                                && path.ends_with("/identity")
+                            {
+                                identity_counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let url = format!("http://{}", ready_rx.recv().unwrap());
+
+    let svc = CadetService::new(client_home.clone());
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    svc.create_task("team/work", draft("Undoable task"), today())
+        .unwrap();
+
+    let full_snap = svc.load_project("team/work", today()).unwrap();
+    assert!(full_snap.can_undo);
+    let UndoAnswer::Ask(earlier_question) = svc.undo_project("team/work", None, today()).unwrap()
+    else {
+        panic!("expected undo preview under full capabilities");
+    };
+
+    let state_only = SourceCapabilities {
+        change_state: true,
+        ..SourceCapabilities::read_only()
+    };
+    let index = SqliteIndex::open(&client_home.join("index.db")).unwrap();
+    index
+        .record_discovery(DiscoveryRecord {
+            source: "team",
+            provider: cadet_registry::CADET_SOURCE,
+            url: &url,
+            account_id: None,
+            server_version: None,
+            capabilities: SourceCapabilities::full(),
+            completeness: SavedListingCompleteness::Complete,
+            checkpoint: None,
+            projects: &[DiscoveredProjectRecord {
+                id: "work".into(),
+                storage: Some("markdown".into()),
+                status: SavedProjectStatus::Listed,
+                provider_id: Some("work".into()),
+                display_name: None,
+                capabilities: state_only,
+            }],
+            now_ms: 5_000,
+        })
+        .unwrap();
+    drop(index);
+
+    let restricted_snap = svc.load_project("team/work", today()).unwrap();
+    assert!(!restricted_snap.can_undo);
+
+    let preview_before = preview_posts.load(Ordering::SeqCst);
+    let exec_before = exec_posts.load(Ordering::SeqCst);
+    let identity_before = identity_gets.load(Ordering::SeqCst);
+
+    let preview_err = svc.undo_project("team/work", None, today()).unwrap_err();
+    assert!(
+        preview_err.to_string().contains("remote undo"),
+        "{preview_err}"
+    );
+    let confirm_err = svc
+        .undo_project("team/work", Some(*earlier_question), today())
+        .unwrap_err();
+    assert!(
+        confirm_err.to_string().contains("remote undo"),
+        "{confirm_err}"
+    );
+    assert_eq!(preview_posts.load(Ordering::SeqCst), preview_before);
+    assert_eq!(exec_posts.load(Ordering::SeqCst), exec_before);
+    assert_eq!(identity_gets.load(Ordering::SeqCst), identity_before);
+
+    svc.refresh_source("team", today(), &|_| {}).unwrap();
+    let restored_snap = svc.load_project("team/work", today()).unwrap();
+    assert!(restored_snap.can_undo);
+    let UndoAnswer::Ask(restored_question) = svc.undo_project("team/work", None, today()).unwrap()
+    else {
+        panic!("expected undo preview after restoring full capabilities");
+    };
+    let UndoAnswer::Done(outcome) = svc
+        .undo_project("team/work", Some(*restored_question), today())
+        .unwrap()
+    else {
+        panic!("expected undo execution after restoring full capabilities");
+    };
+    assert_eq!(outcome.snapshot.tasks.len(), 1);
+    assert_eq!(outcome.snapshot.tasks[0].summary.title, "Seed task");
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
+}
+
+#[test]
+fn remote_undo_cached_lost_access_and_deleted_refuse_distinctly_without_requests() {
+    use cadet_core::SourceCapabilities;
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_desktop::service::UndoAnswer;
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use cadet_store_sqlite::{
+        DiscoveredProjectRecord, DiscoveryRecord, SavedListingCompleteness, SavedProjectStatus,
+        SqliteIndex,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "access-check-alice-secret";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let client_home = root.join("client-home");
+    support::write_project(
+        &server_home,
+        "work",
+        "WRK",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("work"),
+    );
+    support::write_project(
+        &client_home,
+        "own",
+        "OWN",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("own"),
+    );
+    CadetService::new(server_home.clone())
+        .create_task("work", draft("Seed task"), today())
+        .unwrap();
+
+    let total_requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&total_requests);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![IdentityRule {
+                    id: "alice".into(),
+                    kind: ActorKind::Individual,
+                    token_envs: vec!["TOK_A".into()],
+                }],
+            };
+            let auth = AuthRegistry::from_policy(Some(support::TOKEN), &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let req_counter = Arc::clone(&req_counter);
+                        async move {
+                            req_counter.fetch_add(1, Ordering::SeqCst);
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let url = format!("http://{}", ready_rx.recv().unwrap());
+
+    let svc = CadetService::new(client_home.clone());
+    svc.create_task("own", draft("Local seed"), today())
+        .unwrap();
+    svc.create_task("own", draft("Local undoable"), today())
+        .unwrap();
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    let created = svc
+        .create_task("team/work", draft("Undoable task"), today())
+        .unwrap();
+    let UndoAnswer::Ask(earlier_question) = svc.undo_project("team/work", None, today()).unwrap()
+    else {
+        panic!("expected undo preview under full capabilities");
+    };
+
+    let record_status = |status: SavedProjectStatus| {
+        let index = SqliteIndex::open(&client_home.join("index.db")).unwrap();
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "team",
+                provider: cadet_registry::CADET_SOURCE,
+                url: &url,
+                account_id: None,
+                server_version: None,
+                capabilities: SourceCapabilities::full(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: None,
+                projects: &[DiscoveredProjectRecord {
+                    id: "work".into(),
+                    storage: Some("markdown".into()),
+                    status,
+                    provider_id: Some("work".into()),
+                    display_name: None,
+                    capabilities: SourceCapabilities::full(),
+                }],
+                now_ms: 6_000,
+            })
+            .unwrap();
+    };
+
+    record_status(SavedProjectStatus::LostAccess);
+    let reqs_before = total_requests.load(Ordering::SeqCst);
+    let lost_preview = svc.undo_project("team/work", None, today()).unwrap_err();
+    let lost_confirm = svc
+        .undo_project("team/work", Some((*earlier_question).clone()), today())
+        .unwrap_err();
+    assert!(
+        lost_preview.to_string().contains("lost access")
+            && !lost_preview.to_string().contains("deleted"),
+        "{lost_preview}"
+    );
+    assert!(
+        lost_confirm.to_string().contains("lost access")
+            && !lost_confirm.to_string().contains("deleted"),
+        "{lost_confirm}"
+    );
+    assert_eq!(total_requests.load(Ordering::SeqCst), reqs_before);
+    let cached = svc
+        .load_cached_detail("team/work", &created.created.uid)
+        .unwrap();
+    assert_eq!(cached.task.title, "Undoable task");
+
+    record_status(SavedProjectStatus::Deleted);
+    let reqs_before = total_requests.load(Ordering::SeqCst);
+    let deleted_preview = svc.undo_project("team/work", None, today()).unwrap_err();
+    let deleted_confirm = svc
+        .undo_project("team/work", Some(*earlier_question), today())
+        .unwrap_err();
+    assert!(
+        deleted_preview.to_string().contains("deleted")
+            && !deleted_preview.to_string().contains("lost access"),
+        "{deleted_preview}"
+    );
+    assert!(
+        deleted_confirm.to_string().contains("deleted")
+            && !deleted_confirm.to_string().contains("lost access"),
+        "{deleted_confirm}"
+    );
+    assert_eq!(total_requests.load(Ordering::SeqCst), reqs_before);
+    let cached = svc
+        .load_cached_detail("team/work", &created.created.uid)
+        .unwrap();
+    assert_eq!(cached.task.title, "Undoable task");
+
+    let UndoAnswer::Done(local_outcome) = svc.undo_project("own", None, today()).unwrap() else {
+        panic!("expected local undo to complete directly");
+    };
+    assert_eq!(local_outcome.snapshot.tasks.len(), 1);
+    assert_eq!(local_outcome.snapshot.tasks[0].summary.title, "Local seed");
+
+    svc.refresh_source("team", today(), &|_| {}).unwrap();
+    let UndoAnswer::Ask(restored_question) = svc.undo_project("team/work", None, today()).unwrap()
+    else {
+        panic!("expected undo preview after refresh");
+    };
+    let UndoAnswer::Done(outcome) = svc
+        .undo_project("team/work", Some(*restored_question), today())
+        .unwrap()
+    else {
+        panic!("expected undo execution after refresh");
+    };
+    assert_eq!(outcome.snapshot.tasks.len(), 1);
+    assert_eq!(outcome.snapshot.tasks[0].summary.title, "Seed task");
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
+}
+
+#[gpui::test]
+fn remote_undo_in_smart_view_tracks_queued_writes_and_never_undoes_earlier_local_project(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+    use cadet_desktop::state::{NavTarget, SmartView};
+    use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
+    use cadet_server::http::{AppState, build_router};
+    use cadet_server::storage::configured::ConfiguredStorage;
+    use gpui::{AppContext as _, VisualTestContext};
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::oneshot;
+
+    const ALICE_TOK: &str = "desktop-smart-view-alice-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server_home = root.join("server-home");
+    let client_home = root.join("client-home");
+    support::write_project(
+        &server_home,
+        "work",
+        "WRK",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("work"),
+    );
+    support::write_project(
+        &client_home,
+        "own",
+        "OWN",
+        cadet_registry::BackendKind::Markdown,
+        &root.join("own"),
+    );
+    CadetService::new(server_home.clone())
+        .create_task("work", draft("Remote task"), today())
+        .unwrap();
+    CadetService::new(client_home.clone())
+        .create_task("own", draft("Local task"), today())
+        .unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let srv_home = server_home.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![IdentityRule {
+                    id: "alice".into(),
+                    kind: ActorKind::Individual,
+                    token_envs: vec!["TOK_A".into()],
+                }],
+            };
+            let auth = AuthRegistry::from_policy(None, &policy, |k| match k {
+                "TOK_A" => Some(ALICE_TOK.into()),
+                _ => None,
+            })
+            .unwrap();
+            let storage = Arc::new(ConfiguredStorage::open(srv_home, None).unwrap());
+            let router = build_router(AppState::with_auth(storage, auth, 2 << 20));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ready_tx.send(listener.local_addr().unwrap()).unwrap();
+            tokio::select! {
+                _ = async { axum::serve(listener, router).await } => {}
+                _ = shutdown_rx => {}
+            }
+        });
+        rt.shutdown_background();
+    });
+    let addr = ready_rx.recv().unwrap();
+    let url = format!("http://{addr}");
+
+    let svc = CadetService::new(client_home.clone());
+    svc.save_source(
+        SourceForm {
+            name: "team".into(),
+            kind: cadet_registry::CADET_SOURCE.into(),
+            url: url.clone(),
+            account: None,
+            token: Some(Secret::new(ALICE_TOK)),
+            token_env: None,
+            projects: None,
+            exclude: Vec::new(),
+            replace: false,
+        },
+        &|_| {},
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let config = cadet_desktop::DesktopConfig {
+        cadet_home: client_home.clone(),
+        enable_global_hotkeys: false,
+        enable_watcher: false,
+        watcher_poll_interval: None,
+    };
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = cadet_desktop::window::CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(today()));
+            win
+        });
+        slot = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let mut desk = Desk {
+        view: slot.unwrap(),
+        cx: VisualTestContext::from_window(window.into(), cx),
+    };
+    desk.wait("smart view workspace ready", |w| {
+        w.model().nav == NavTarget::Smart(SmartView::Active)
+            && w.model()
+                .project_snapshot("own")
+                .is_some_and(|p| p.tasks.len() == 1)
+            && w.model()
+                .project_snapshot("team/work")
+                .is_some_and(|p| p.can_undo && p.tasks.len() == 1)
+            && w.active_requests() == 0
+    });
+
+    let local_ref = desk.task("own", "Local task");
+    desk.act(|w, _, cx| w.request_move_task(local_ref.clone(), "doing".into(), cx));
+    desk.wait("local edit recorded as last mutated project", |w| {
+        w.active_requests() == 0
+            && state_of(w, "own", "Local task").as_deref() == Some("doing")
+            && w.model().last_mutated_project.as_deref() == Some("own")
+    });
+
+    let remote_ref = desk.task("team/work", "Remote task");
+    desk.act(|w, _, cx| w.request_move_task(remote_ref.clone(), "doing".into(), cx));
+    desk.wait(
+        "queued remote edit delivered and tracked for smart view undo",
+        |w| {
+            w.active_requests() == 0
+                && state_of(w, "team/work", "Remote task").as_deref() == Some("doing")
+                && w.model().last_mutated_project.as_deref() == Some("team/work")
+                && w.model().undo_block("team/work").is_none()
+                && cadet_app::outbox::Outbox::open(&client_home)
+                    .unwrap()
+                    .waiting_changes()
+                    .unwrap()
+                    .is_empty()
+        },
+    );
+
+    desk.act(|w, _, cx| w.request_undo_current(cx));
+    desk.wait(
+        "smart view undo previews team/work without touching own",
+        |w| w.undo_dialog().is_some(),
+    );
+    assert_eq!(
+        desk.read(|w| state_of(w, "own", "Local task")),
+        Some("doing".into())
+    );
+    desk.cx.read(|cx| {
+        let q = desk
+            .view
+            .read(cx)
+            .undo_dialog()
+            .unwrap()
+            .read(cx)
+            .question();
+        let binding = q.remote.as_ref().expect("remote undo binding");
+        assert_eq!(binding.local_project_id, "team/work");
+        assert_eq!(binding.actor_id, "alice");
+    });
+
+    desk.cx.simulate_keystrokes("escape");
+    desk.wait("escape dismisses remote undo dialog cleanly", |w| {
+        w.undo_dialog().is_none() && w.active_requests() == 0
+    });
+    assert_eq!(
+        desk.read(|w| state_of(w, "team/work", "Remote task")),
+        Some("doing".into())
+    );
+    assert_eq!(
+        desk.read(|w| state_of(w, "own", "Local task")),
+        Some("doing".into())
+    );
+    assert_eq!(
+        desk.read(|w| w.model().last_mutated_project.clone()),
+        Some("team/work".into())
+    );
+
+    desk.act(|w, _, cx| w.request_undo_current(cx));
+    desk.wait("second smart view preview opens", |w| {
+        w.undo_dialog().is_some()
+    });
+    desk.cx.simulate_keystrokes("cmd-enter");
+    desk.wait(
+        "smart view remote undo reverts team/work and pops to own",
+        |w| {
+            w.undo_dialog().is_none()
+                && w.active_requests() == 0
+                && state_of(w, "team/work", "Remote task").as_deref() == Some("todo")
+                && state_of(w, "own", "Local task").as_deref() == Some("doing")
+                && w.model().last_mutated_project.as_deref() == Some("own")
+        },
+    );
+
+    desk.act(|w, _, cx| w.request_undo_current(cx));
+    desk.wait(
+        "subsequent smart view undo reverts earlier local project",
+        |w| w.active_requests() == 0 && state_of(w, "own", "Local task").as_deref() == Some("todo"),
+    );
+
+    let _ = shutdown_tx.send(());
+    srv_thread.join().unwrap();
 }
