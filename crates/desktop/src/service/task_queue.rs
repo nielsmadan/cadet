@@ -37,6 +37,8 @@ pub struct QueuedTasks {
 pub struct QueuedMutation {
     pub(crate) command: WorkerCommand,
     pub(crate) target: OutboxProject,
+    pub(crate) expected_binding: Option<String>,
+    pub(crate) expected_token_fingerprint: Option<TokenFingerprint>,
     pub(crate) change: TaskChange,
     pub(crate) preview: Arc<ProjectSnapshot>,
     pub(crate) today: Date,
@@ -83,6 +85,16 @@ pub(super) fn store(service: &CadetService, mutation: QueuedMutation) -> WorkerE
     let project_id = mutation.preview.project.id.clone();
     let saved = (|| {
         let (reg, project) = service.find_project(&project_id)?;
+        if mutation
+            .expected_binding
+            .as_deref()
+            .is_some_and(|expected| reg.project_location(&project) != expected)
+            || mutation
+                .expected_token_fingerprint
+                .is_some_and(|expected| token_fingerprint(&reg, &project).ok() != Some(expected))
+        {
+            return Err(ServiceError::TaskTargetChanged);
+        }
         let caps = project_capabilities_with_adapters(&reg, &project, service.adapters())
             .map_err(|err| ServiceError::Message(err.to_string()))?;
         for required in mutation.change.required_capabilities() {
@@ -159,7 +171,7 @@ fn queued_reply(
         service
             .load_cached_detail(&project_id, &uid)
             .ok()
-            .filter(|detail| detail.project.location() == snapshot.project.location())
+            .filter(|detail| detail.matches_snapshot(&snapshot))
             .unwrap_or_else(|| {
                 let mut shown = task.clone();
                 if let Some(remote) = snapshot.remote.as_ref() {
@@ -169,6 +181,9 @@ fn queued_reply(
                     hierarchy: Default::default(),
                     parent_support: None,
                     project: snapshot.project.clone(),
+                    binding: snapshot.binding().map(str::to_owned),
+                    token_fingerprint: snapshot.token_fingerprint(),
+                    outbox_target: snapshot.outbox_target(),
                     config: snapshot
                         .config
                         .clone()
@@ -563,6 +578,22 @@ pub(crate) fn summary(task: &Task, key: cadet_core::TaskKey) -> TaskSummary {
     }
 }
 
+pub(super) fn cached_target(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Option<OutboxProject> {
+    if project.backend != BackendKind::Remote {
+        return None;
+    }
+    let base = resolve_base_target(reg, project, adapters).ok().flatten()?;
+    let queue = Outbox::open(&reg.root).ok()?;
+    match queue.project_target_state(&base).ok()? {
+        Some((target, true)) => Some(target),
+        _ => None,
+    }
+}
+
 pub(super) fn detail(
     reg: &Registry,
     project: &Project,
@@ -585,14 +616,13 @@ pub(super) fn detail(
         let Some((target, true)) = queue.project_target_state(&base)? else {
             return Ok(None);
         };
-        Ok(Some(outbox::read_task_for_target(
-            &queue, project, &target, uid,
-        )?))
+        let (task, config) = outbox::read_task_for_target(&queue, project, &target, uid)?;
+        Ok(Some((task, config, target)))
     })();
     match result {
         Ok(None) => None,
         Err(error) => Some(Err(ServiceError::Message(error.to_string()))),
-        Ok(Some((task, config))) => Some((|| {
+        Ok(Some((task, config, target))) => Some((|| {
             let task = task.ok_or(ServiceError::TaskGone)?.task;
             let config = config.ok_or(ServiceError::TaskGone)?;
             let names = ProjectNames::new(reg, &project.id);
@@ -601,6 +631,9 @@ pub(super) fn detail(
                 app,
                 &names,
                 project,
+                Some(reg.project_location(project)),
+                token_fingerprint(reg, project).ok(),
+                Some(target),
                 config,
                 task,
                 dependencies,
@@ -642,6 +675,7 @@ mod tests {
                 access: cadet_sources::ProjectAccess::Listed,
                 capabilities: cadet_core::SourceCapabilities::full(),
                 binding: None,
+                token_fingerprint: None,
                 problem: None,
             }),
         }

@@ -250,6 +250,7 @@ pub struct RemoteState {
     pub access: ProjectAccess,
     pub capabilities: SourceCapabilities,
     pub binding: Option<String>,
+    pub token_fingerprint: Option<cadet_sources::TokenFingerprint>,
     pub problem: Option<RemoteProblem>,
 }
 

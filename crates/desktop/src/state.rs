@@ -733,6 +733,9 @@ impl AppModel {
             || (shown.binding.is_some()
                 && cached.binding.is_some()
                 && shown.binding != cached.binding)
+            || (shown.token_fingerprint.is_some()
+                && cached.token_fingerprint.is_some()
+                && shown.token_fingerprint != cached.token_fingerprint)
             || shown.synced_ms > cached.synced_ms
             || (shown.synced_ms == cached.synced_ms
                 && shown.queue == cached.queue
@@ -770,10 +773,13 @@ impl AppModel {
             let prev = &self.snapshot.projects[pos];
             let prev_binding = prev.remote.as_ref().and_then(|r| r.binding.as_deref());
             let next_binding = incoming_remote.binding.as_deref();
+            let prev_fp = prev.remote.as_ref().and_then(|r| r.token_fingerprint);
+            let next_fp = incoming_remote.token_fingerprint;
             if prev.project.location() != snap.project.location()
                 || (prev_binding.is_some()
                     && next_binding.is_some()
                     && prev_binding != next_binding)
+                || (prev_fp.is_some() && next_fp.is_some() && prev_fp != next_fp)
             {
                 return false;
             }
@@ -1165,8 +1171,11 @@ impl AppModel {
                 .clone()
                 .or_else(|| Some(task_ref.clone()));
         }
+        let current_snapshot = self.project_snapshot(&task_ref.project_id);
         let keep_detail = self.active_detail.as_ref().is_some_and(|d| {
-            d.project.id == task_ref.project_id && d.task.uid.as_str() == task_ref.uid
+            d.project.id == task_ref.project_id
+                && d.task.uid.as_str() == task_ref.uid
+                && current_snapshot.is_none_or(|snap| d.matches_snapshot(snap))
         });
         if !keep_detail {
             self.active_detail = None;
@@ -1335,6 +1344,9 @@ fn merge_cached(
     };
     if prev.project.location() != incoming.project.location()
         || (shown.binding.is_some() && cached.binding.is_some() && shown.binding != cached.binding)
+        || (shown.token_fingerprint.is_some()
+            && cached.token_fingerprint.is_some()
+            && shown.token_fingerprint != cached.token_fingerprint)
     {
         return incoming;
     }
@@ -1360,6 +1372,7 @@ fn merge_cached(
             access: cached.access,
             capabilities: cached.capabilities,
             binding: cached.binding.clone().or_else(|| shown.binding.clone()),
+            token_fingerprint: cached.token_fingerprint.or(shown.token_fingerprint),
             problem: shown.problem.clone(),
         })
     };
@@ -1874,6 +1887,9 @@ mod tests {
             hierarchy: Default::default(),
             parent_support: Some(true),
             project: model.project_snapshot("b").unwrap().project.clone(),
+            binding: None,
+            token_fingerprint: None,
+            outbox_target: None,
             config: cfg(""),
             task: cadet_core::Task {
                 uid: cadet_core::TaskUid::generate(),
@@ -2138,6 +2154,7 @@ mod tests {
                 access: ProjectAccess::Listed,
                 capabilities,
                 binding: Some(binding.into()),
+                token_fingerprint: None,
                 problem: None,
             });
             snap
@@ -2269,6 +2286,7 @@ mod tests {
                     access: ProjectAccess::Listed,
                     capabilities: SourceCapabilities::full(),
                     binding: None,
+                    token_fingerprint: None,
                     problem: None,
                 }),
             }
@@ -2374,6 +2392,7 @@ mod tests {
                     access: ProjectAccess::Listed,
                     capabilities,
                     binding: binding.clone(),
+                    token_fingerprint: None,
                     problem: None,
                 }),
             }

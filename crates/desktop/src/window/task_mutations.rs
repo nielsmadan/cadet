@@ -486,22 +486,23 @@ impl CadetWindow {
             .project_id()
             .expect("a task change has a project")
             .to_owned();
-        if let Some(editor) = &self.detail_editor
-            && (self.is_remote(&project_id)
-                || editor.detail.project.backend == cadet_registry::BackendKind::Remote)
-            && match &command {
+        let editor_matches = self
+            .detail_editor
+            .as_ref()
+            .is_some_and(|editor| match &command {
                 WorkerCommand::UpdateTask { uid, .. } => editor.matches(&project_id, uid),
                 command => command
                     .changed_task()
                     .is_some_and(|(project, uid)| editor.matches(&project, &uid)),
-            }
+            });
+        if editor_matches
+            && let Some(editor) = &self.detail_editor
+            && (self.is_remote(&project_id)
+                || editor.detail.project.backend == cadet_registry::BackendKind::Remote)
             && self
                 .model
                 .project_snapshot(&project_id)
-                .is_some_and(|current| {
-                    current.project.backend != editor.detail.project.backend
-                        || current.project.location() != editor.detail.project.location()
-                })
+                .is_some_and(|current| !editor.detail.matches_snapshot(current))
         {
             return self.rejected_change(&command, ServiceError::TaskTargetChanged, cx);
         }
@@ -511,9 +512,20 @@ impl CadetWindow {
         let queued = self.queue_enabled(&project_id);
         let direct_target = (!queued)
             .then(|| {
-                self.model
-                    .project_snapshot(&project_id)
-                    .map(|p| p.project.clone())
+                if editor_matches && let Some(editor) = &self.detail_editor {
+                    return Some((
+                        editor.detail.project.clone(),
+                        editor.detail.binding.clone(),
+                        editor.detail.token_fingerprint,
+                    ));
+                }
+                self.model.project_snapshot(&project_id).map(|p| {
+                    (
+                        p.project.clone(),
+                        p.binding().map(str::to_owned),
+                        p.token_fingerprint(),
+                    )
+                })
             })
             .flatten();
         if !queued && self.is_remote(&project_id) {
@@ -591,8 +603,17 @@ impl CadetWindow {
                 .and_then(|remote| remote.queue.target())
                 .cloned()
             {
-                Some(target) => Some(target),
-                None => {
+                Some(target)
+                    if !editor_matches
+                        || self
+                            .detail_editor
+                            .as_ref()
+                            .and_then(|editor| editor.detail.outbox_target.as_ref())
+                            .is_none_or(|expected| expected == &target) =>
+                {
+                    Some(target)
+                }
+                _ => {
                     return self.rejected_change(&command, ServiceError::TaskTargetChanged, cx);
                 }
             }
@@ -608,6 +629,28 @@ impl CadetWindow {
             self.scroll_selection_into_view();
         }
         let command = if let Some(target) = target {
+            let snapshot_fp = self
+                .model
+                .project_snapshot(&project_id)
+                .and_then(|p| p.token_fingerprint());
+            let (expected_binding, expected_token_fingerprint) =
+                if editor_matches && let Some(editor) = &self.detail_editor {
+                    let verified_same_identity = !target.is_legacy_endpoint()
+                        && editor.detail.outbox_target.as_ref() == Some(&target);
+                    (
+                        editor.detail.binding.clone(),
+                        if verified_same_identity {
+                            snapshot_fp.or(editor.detail.token_fingerprint)
+                        } else {
+                            editor.detail.token_fingerprint
+                        },
+                    )
+                } else {
+                    self.model
+                        .project_snapshot(&project_id)
+                        .map(|p| (p.binding().map(str::to_owned), p.token_fingerprint()))
+                        .unwrap_or((None, None))
+                };
             let preview = self
                 .model
                 .pending_changes
@@ -616,6 +659,8 @@ impl CadetWindow {
             WorkerCommand::StoreTaskChange(Box::new(QueuedMutation {
                 command,
                 target,
+                expected_binding,
+                expected_token_fingerprint,
                 change,
                 preview,
                 today,
@@ -716,13 +761,21 @@ impl CadetWindow {
 
 fn bound_direct_change(
     command: WorkerCommand,
-    project: Option<cadet_registry::Project>,
+    target: Option<(
+        cadet_registry::Project,
+        Option<String>,
+        Option<cadet_sources::TokenFingerprint>,
+    )>,
 ) -> WorkerCommand {
-    match project {
-        Some(project) => WorkerCommand::SaveTaskChange {
-            command: Box::new(command),
-            project: Box::new(project),
-        },
+    match target {
+        Some((project, expected_binding, expected_token_fingerprint)) => {
+            WorkerCommand::SaveTaskChange {
+                command: Box::new(command),
+                project: Box::new(project),
+                expected_binding,
+                expected_token_fingerprint,
+            }
+        }
         None => command,
     }
 }

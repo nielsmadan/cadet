@@ -1438,10 +1438,11 @@ impl CadetWindow {
     }
 
     pub fn push_detail(&mut self, task_ref: TaskRef, window: &mut Window, cx: &mut Context<Self>) {
-        let keep_editor = self
-            .detail_editor
-            .as_ref()
-            .is_some_and(|editor| editor.matches(&task_ref.project_id, &task_ref.uid));
+        let current_snapshot = self.model.project_snapshot(&task_ref.project_id);
+        let keep_editor = self.detail_editor.as_ref().is_some_and(|editor| {
+            editor.matches(&task_ref.project_id, &task_ref.uid)
+                && current_snapshot.is_some_and(|snap| editor.detail.matches_snapshot(snap))
+        });
         if !keep_editor {
             if self.detail_editor.is_some() && self.detail_has_unsaved_edits() {
                 self.show_toast(
@@ -1452,6 +1453,7 @@ impl CadetWindow {
                 return;
             }
             self.detail_editor = None;
+            self.model.active_detail = None;
             self.pending_detail_saves.clear();
             self.queued_detail_save = None;
             self.detail_force_reload = None;
@@ -4985,6 +4987,36 @@ impl CadetWindow {
                         let matches_editor = self.detail_editor.as_ref().is_some_and(|e| {
                             e.matches(&detail.project.id, detail.task.uid.as_str())
                         });
+                        if matches_editor
+                            && self
+                                .detail_editor
+                                .as_ref()
+                                .is_some_and(|e| !e.same_target(&detail))
+                        {
+                            if authoritative {
+                                let had_force_reload = self
+                                    .detail_force_reload
+                                    .take_if(|pending| generation >= pending.min_gen)
+                                    .is_some();
+                                let had_keep_mine = self
+                                    .detail_editor
+                                    .as_mut()
+                                    .and_then(|e| {
+                                        e.pending_keep_mine
+                                            .take_if(|pending| generation >= pending.min_gen)
+                                    })
+                                    .is_some();
+                                if had_force_reload || had_keep_mine {
+                                    self.show_toast(
+                                        ServiceError::TaskTargetChanged.to_string(),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
                         // The cache may be older than the version the conflict is with.
                         if !authoritative
                             && matches_editor
@@ -5210,45 +5242,52 @@ impl CadetWindow {
                     Ok(outcome) => {
                         self.show_own_change(project_generation, outcome.snapshot, window, cx);
                         self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
-                        let target_detail_gen = detail_generation.unwrap_or(self.model.detail_gen);
-                        let applied = self
-                            .model
-                            .apply_detail(target_detail_gen, outcome.detail.clone());
-                        let mut exited_body_edit = false;
-                        if let Some(editor) = self.detail_editor.as_mut()
-                            && editor.matches(&project_id, &uid)
-                        {
-                            if let Some(saved) = pending_save {
-                                let was_body_editing = editor.body_editing();
-                                editor.apply_saved_detail(
-                                    outcome.detail.clone(),
-                                    &outcome.written,
-                                    &saved,
-                                    window,
-                                    cx,
-                                );
-                                exited_body_edit = was_body_editing && !editor.body_editing();
-                                if !applied
-                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
-                                {
-                                    self.model.active_detail = Some(outcome.detail);
-                                }
-                            } else {
-                                editor.apply_external_mutation_detail(
-                                    outcome.detail.clone(),
-                                    Some(&outcome.pre_revision),
-                                    window,
-                                    cx,
-                                );
-                                if !applied
-                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
-                                {
-                                    self.model.active_detail = Some(outcome.detail);
+                        let editor_target_mismatch = self.detail_editor.as_ref().is_some_and(|e| {
+                            e.matches(&project_id, &uid) && !e.same_target(&outcome.detail)
+                        });
+                        if !editor_target_mismatch {
+                            let target_detail_gen =
+                                detail_generation.unwrap_or(self.model.detail_gen);
+                            let applied = self
+                                .model
+                                .apply_detail(target_detail_gen, outcome.detail.clone());
+                            let mut exited_body_edit = false;
+                            if let Some(editor) = self.detail_editor.as_mut()
+                                && editor.matches(&project_id, &uid)
+                                && editor.same_target(&outcome.detail)
+                            {
+                                if let Some(saved) = pending_save {
+                                    let was_body_editing = editor.body_editing();
+                                    editor.apply_saved_detail(
+                                        outcome.detail.clone(),
+                                        &outcome.written,
+                                        &saved,
+                                        window,
+                                        cx,
+                                    );
+                                    exited_body_edit = was_body_editing && !editor.body_editing();
+                                    if !applied
+                                        && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                                    {
+                                        self.model.active_detail = Some(outcome.detail);
+                                    }
+                                } else {
+                                    editor.apply_external_mutation_detail(
+                                        outcome.detail.clone(),
+                                        Some(&outcome.pre_revision),
+                                        window,
+                                        cx,
+                                    );
+                                    if !applied
+                                        && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                                    {
+                                        self.model.active_detail = Some(outcome.detail);
+                                    }
                                 }
                             }
-                        }
-                        if exited_body_edit {
-                            self.restore_keyboard_focus(window, cx);
+                            if exited_body_edit {
+                                self.restore_keyboard_focus(window, cx);
+                            }
                         }
                     }
                     Err(ServiceError::RevisionConflict {
@@ -5335,6 +5374,7 @@ impl CadetWindow {
                     if let Some(detail) = outcome.detail
                         && let Some(editor) = self.detail_editor.as_mut()
                         && editor.matches(&project_id, &uid)
+                        && editor.same_target(&detail)
                     {
                         editor.apply_external_mutation_detail(
                             detail.clone(),
@@ -5484,32 +5524,38 @@ impl CadetWindow {
                 Ok(outcome) => {
                     self.show_own_change(project_generation, outcome.snapshot, window, cx);
                     self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
-                    let applied = self
-                        .model
-                        .apply_detail(detail_generation, outcome.detail.clone());
-                    if let Some(editor) = self.detail_editor.as_mut()
-                        && editor.matches(&project_id, &uid)
-                    {
-                        editor.apply_external_mutation_detail(
-                            outcome.detail.clone(),
-                            Some(&outcome.pre_revision),
-                            window,
-                            cx,
-                        );
-                        if !applied
-                            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                    let editor_target_mismatch = self.detail_editor.as_ref().is_some_and(|e| {
+                        e.matches(&project_id, &uid) && !e.same_target(&outcome.detail)
+                    });
+                    if !editor_target_mismatch {
+                        let applied = self
+                            .model
+                            .apply_detail(detail_generation, outcome.detail.clone());
+                        if let Some(editor) = self.detail_editor.as_mut()
+                            && editor.matches(&project_id, &uid)
+                            && editor.same_target(&outcome.detail)
                         {
-                            self.model.active_detail = Some(outcome.detail);
+                            editor.apply_external_mutation_detail(
+                                outcome.detail.clone(),
+                                Some(&outcome.pre_revision),
+                                window,
+                                cx,
+                            );
+                            if !applied
+                                && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                            {
+                                self.model.active_detail = Some(outcome.detail);
+                            }
+                        } else if self.detail_editor.as_ref().is_some_and(|editor| {
+                            editor
+                                .detail
+                                .hierarchy
+                                .sub_tasks
+                                .iter()
+                                .any(|child| child.uid == uid)
+                        }) {
+                            self.redraw_active_detail(cx);
                         }
-                    } else if self.detail_editor.as_ref().is_some_and(|editor| {
-                        editor
-                            .detail
-                            .hierarchy
-                            .sub_tasks
-                            .iter()
-                            .any(|child| child.uid == uid)
-                    }) {
-                        self.redraw_active_detail(cx);
                     }
                 }
                 Err(err) => {
@@ -5671,6 +5717,7 @@ impl CadetWindow {
                         if let Some(detail) = outcome.detail
                             && let Some(editor) = self.detail_editor.as_mut()
                             && editor.matches(&project_id, &uid)
+                            && editor.same_target(&detail)
                         {
                             editor.apply_external_mutation_detail(
                                 detail.clone(),
@@ -7063,6 +7110,13 @@ impl CadetWindow {
         if let Some(child_idx) = selected_child_index(&self.model) {
             self.list_scroll_handle.scroll_to_item(child_idx);
         }
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast = None;
+        self.toast_task = None;
+        self.model.transient_toast = None;
+        cx.notify();
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -14246,18 +14300,20 @@ type = "list<string>"
         tasks: Vec<crate::service::TaskRow>,
         problem: Option<crate::remote::RemoteProblem>,
     ) -> ProjectSnapshot {
+        let project = Project {
+            id: id.into(),
+            backend: BackendKind::Remote,
+            path: None,
+            place: None,
+            url: Some("http://127.0.0.1:1".into()),
+            source: Some("studio".into()),
+            token_env: None,
+            remote_project: Some(remote_name.into()),
+            dirs: Vec::new(),
+        };
+        let binding = Some(project.location());
         ProjectSnapshot {
-            project: Project {
-                id: id.into(),
-                backend: BackendKind::Remote,
-                path: None,
-                place: None,
-                url: Some("http://127.0.0.1:1".into()),
-                source: Some("studio".into()),
-                token_env: None,
-                remote_project: Some(remote_name.into()),
-                dirs: Vec::new(),
-            },
+            project,
             config: Some(remote_project_cfg(id, prefix)),
             tasks,
             warnings: Vec::new(),
@@ -14279,7 +14335,8 @@ type = "list<string>"
                 storage: None,
                 access: cadet_sources::ProjectAccess::Listed,
                 capabilities: cadet_core::SourceCapabilities::full(),
-                binding: None,
+                binding,
+                token_fingerprint: None,
                 problem,
             }),
         }
@@ -14454,6 +14511,9 @@ type = "list<string>"
                     hierarchy: Default::default(),
                     parent_support: Some(true),
                     project: alf_snap.project.clone(),
+                    binding: alf_snap.binding().map(str::to_owned),
+                    token_fingerprint: alf_snap.token_fingerprint(),
+                    outbox_target: alf_snap.outbox_target(),
                     config: remote_project_cfg("studio/alf", "ALF"),
                     revision: cadet_core::revision(&detail_task),
                     task: detail_task,
@@ -16779,6 +16839,7 @@ type = "list<string>"
                         access: cadet_sources::ProjectAccess::Listed,
                         capabilities: cadet_core::SourceCapabilities::full(),
                         binding: None,
+                        token_fingerprint: None,
                     }),
                 });
                 w.model

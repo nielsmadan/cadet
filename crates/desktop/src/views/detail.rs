@@ -750,6 +750,10 @@ impl DetailEditorState {
         self.detail.project.id == project_id && self.detail.task.uid.as_str() == uid
     }
 
+    pub fn same_target(&self, detail: &TaskDetailData) -> bool {
+        self.detail.same_target(detail)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.title_dirty
             || self.body_dirty
@@ -874,6 +878,9 @@ impl DetailEditorState {
         window: &mut Window,
         cx: &mut Context<CadetWindow>,
     ) {
+        if !self.same_target(&detail) {
+            return;
+        }
         let Some(snap) = snapshot else {
             self.apply_reload(detail, window, cx);
             return;
@@ -971,6 +978,9 @@ impl DetailEditorState {
         window: &mut Window,
         cx: &mut Context<CadetWindow>,
     ) {
+        if !self.same_target(&detail) {
+            return;
+        }
         if !self.is_dirty() {
             let is_same = detail.revision == self.base_revision
                 && detail.config.fields == self.detail.config.fields;
@@ -989,6 +999,7 @@ impl DetailEditorState {
             return;
         }
         self.detail.can_undo = detail.can_undo;
+        self.detail.token_fingerprint = detail.token_fingerprint;
         self.detail.file_path = detail.file_path.clone();
         self.detail.config.name.clone_from(&detail.config.name);
         self.detail.config.prefix.clone_from(&detail.config.prefix);
@@ -1020,6 +1031,9 @@ impl DetailEditorState {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !self.same_target(&detail) {
+            return;
+        }
         // The old revision stays, so that saving over the other change is refused until the
         // user has chosen.
         let is_overtaken = self.is_overtaken_by(&detail.task, written, saved, cx);
@@ -1339,6 +1353,9 @@ impl DetailEditorState {
         window: &mut Window,
         cx: &mut Context<CadetWindow>,
     ) {
+        if !self.same_target(&detail) {
+            return;
+        }
         if !self.is_dirty() {
             let was_editing = self.body_editing;
             self.apply_reload(detail, window, cx);

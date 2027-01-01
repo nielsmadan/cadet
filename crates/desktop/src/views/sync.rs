@@ -1139,6 +1139,7 @@ mod tests {
                 access: cadet_sources::ProjectAccess::Listed,
                 capabilities: cadet_core::SourceCapabilities::full(),
                 binding: None,
+                token_fingerprint: None,
                 problem: None,
             }),
         };
@@ -1250,6 +1251,7 @@ mod tests {
                 access: cadet_sources::ProjectAccess::Listed,
                 capabilities: cadet_core::SourceCapabilities::full(),
                 binding: None,
+                token_fingerprint: None,
                 problem: None,
             }),
         });
