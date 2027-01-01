@@ -5,6 +5,7 @@ members = ["crates/core", "crates/remote-protocol", "crates/backend-markdown", "
 [workspace.package]
 edition = "2024"
 version = "0.2.0"
+license = "MIT"
 
 [workspace.dependencies]
 thiserror = "2.0"

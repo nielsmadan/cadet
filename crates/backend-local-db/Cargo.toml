@@ -2,6 +2,7 @@
 name = "cadet-backend-local-db"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 
 [dependencies]
 blake3.workspace = true
