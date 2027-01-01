@@ -76,6 +76,14 @@ fn relative_slash(base: &Path, path: &Path) -> Option<String> {
     }
 }
 
+fn cadet_tmp_name() -> String {
+    format!(
+        ".cadet-{}-{}.tmp",
+        std::process::id(),
+        TaskUid::generate().as_str()
+    )
+}
+
 fn has_symlink_component(root: &Path, rel: &Path) -> bool {
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
@@ -480,11 +488,7 @@ impl MarkdownBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Self::io_path(&path, e)),
         }
-        let tmp = self.root.join(format!(
-            ".{HIGH_WATER_FILE}.{}.{}.tmp",
-            std::process::id(),
-            TaskUid::generate().as_str()
-        ));
+        let tmp = self.root.join(cadet_tmp_name());
         let content = render_high_water_toml(value);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -993,11 +997,7 @@ impl MarkdownBackend {
         let parent = target
             .parent()
             .ok_or_else(|| Self::io_write_path(target, "path has no parent directory"))?;
-        let tmp = parent.join(format!(
-            ".cadet-{}-{}.tmp",
-            std::process::id(),
-            TaskUid::generate().as_str()
-        ));
+        let tmp = parent.join(cadet_tmp_name());
         let mut open = std::fs::OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(unix)]
@@ -2546,6 +2546,14 @@ fn transfer_filename(key: &TaskKey) -> String {
 mod tests {
     use super::MarkdownBackend;
     use cadet_core::BackendError;
+
+    #[test]
+    fn temporary_sibling_names_fit_the_cadet_tmp_convention() {
+        let name = super::cadet_tmp_name();
+        assert!(name.starts_with(&format!(".cadet-{}-", std::process::id())));
+        assert!(name.ends_with(".tmp"));
+        assert_ne!(name, super::cadet_tmp_name());
+    }
 
     #[test]
     fn malformed_task_file_error_names_task_file_with_absolute_path() {
