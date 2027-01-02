@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use cadet_app::{Draft, GRACE_MS, TaskChanges};
-#[cfg(test)]
-use cadet_core::Priority;
-use cadet_core::{Capability, FieldValue, TaskText};
+use cadet_core::{Capability, FieldValue, Priority, TaskText};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Bounds, Context,
@@ -38,7 +36,7 @@ use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
     CadetService, CadetWorker, CreateDraft, ExternalMergeError, PreparedExternalEdit,
     ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef, UndoAnswer, UndoOutcome,
-    UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, today_local,
+    UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, needed_edit, now_ms, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -2609,22 +2607,8 @@ impl CadetWindow {
         {
             return;
         }
-        let has_non_state = changes.title.is_some()
-            || changes.due.is_some()
-            || changes.priority.is_some()
-            || changes.tags.is_some()
-            || changes.body.is_some()
-            || !changes.fields.is_empty();
-        if changes.is_title_only() {
-            if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
-                return;
-            }
-        } else if changes.is_description_only() {
-            if self.refuse_capability(&task_ref.project_id, Capability::EditDescription, cx) {
-                return;
-            }
-        } else if (has_non_state || changes.state.is_none())
-            && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
+        if needed_edit(&changes, &TagChange::default())
+            .is_some_and(|needed| self.refuse_capability(&task_ref.project_id, needed, cx))
         {
             return;
         }
@@ -4111,6 +4095,20 @@ impl CadetWindow {
         self.change_task(task_ref, changes, TagChange::default(), cx);
     }
 
+    pub fn request_priority_change(
+        &mut self,
+        task_ref: TaskRef,
+        seen: Vec<Priority>,
+        priority: Priority,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = TaskChanges {
+            priority: Some(priority),
+            ..Default::default()
+        };
+        self.change_task_as_seen(task_ref, changes, TagChange::default(), seen, cx);
+    }
+
     pub fn request_tag_change(
         &mut self,
         task_ref: TaskRef,
@@ -4129,31 +4127,34 @@ impl CadetWindow {
         tags: TagChange,
         cx: &mut Context<Self>,
     ) {
+        self.change_task_as_seen(task_ref, changes, tags, Vec::new(), cx);
+    }
+
+    fn change_task_as_seen(
+        &mut self,
+        task_ref: TaskRef,
+        changes: TaskChanges,
+        tags: TagChange,
+        mut seen_priorities: Vec<Priority>,
+        cx: &mut Context<Self>,
+    ) {
         if changes.state.is_some()
             && self.refuse_capability(&task_ref.project_id, Capability::ChangeState, cx)
         {
             return;
         }
-        let has_non_state = changes.title.is_some()
-            || changes.due.is_some()
-            || changes.priority.is_some()
-            || changes.tags.is_some()
-            || changes.body.is_some()
-            || !changes.fields.is_empty()
-            || !tags.add.is_empty()
-            || !tags.remove.is_empty();
-        if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
-            if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
-                return;
-            }
-        } else if changes.is_description_only() && tags.add.is_empty() && tags.remove.is_empty() {
-            if self.refuse_capability(&task_ref.project_id, Capability::EditDescription, cx) {
-                return;
-            }
-        } else if (has_non_state || changes.state.is_none())
-            && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
+        if needed_edit(&changes, &tags)
+            .is_some_and(|needed| self.refuse_capability(&task_ref.project_id, needed, cx))
         {
             return;
+        }
+        if let Some(priority) = changes.priority.clone()
+            && !seen_priorities.is_empty()
+        {
+            let task = (task_ref.project_id.clone(), task_ref.uid.clone());
+            let sent = self.model.sent_priorities.entry(task).or_default();
+            seen_priorities.extend(sent.iter().cloned());
+            sent.push(priority);
         }
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
@@ -4163,6 +4164,7 @@ impl CadetWindow {
                 uid: task_ref.uid,
                 changes,
                 tags,
+                seen_priorities,
                 today,
                 project_generation,
             },
@@ -4425,13 +4427,15 @@ impl CadetWindow {
     }
 
     pub fn open_priority_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.model.target_row(self.today()) else {
+        let Some(mut row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_capability(&row.project_id, Capability::Edit, cx) {
+        if self.refuse_capability(&row.project_id, Capability::EditPriority, cx) {
             return;
         }
         let task_ref = AppModel::task_ref(&row);
+        row.summary.priority = self.model.shown_priority(&row);
+        let seen = self.model.seen_priorities(&task_ref, &row.summary.priority);
         let priorities = self.model.project_priorities(&row.project_id);
         let weak = cx.weak_entity();
         self.snapshot_page_focus(window, cx);
@@ -4444,14 +4448,7 @@ impl CadetWindow {
             priorities,
             move |priority, _, app| {
                 let _ = weak.update(app, |this, cx| {
-                    this.request_triage_update(
-                        task_ref.clone(),
-                        TaskChanges {
-                            priority: Some(priority),
-                            ..Default::default()
-                        },
-                        cx,
-                    );
+                    this.request_priority_change(task_ref.clone(), seen.clone(), priority, cx);
                 });
             },
             window,
@@ -4626,16 +4623,11 @@ impl CadetWindow {
             WindowCommand::MoveTaskState { task, state } => {
                 self.request_move_task(task, state, cx);
             }
-            WindowCommand::SetTaskPriority { task, priority } => {
-                self.request_triage_update(
-                    task,
-                    TaskChanges {
-                        priority: Some(priority),
-                        ..Default::default()
-                    },
-                    cx,
-                );
-            }
+            WindowCommand::SetTaskPriority {
+                task,
+                seen,
+                priority,
+            } => self.request_priority_change(task, seen, priority, cx),
             WindowCommand::MarkTaskDone(task) => {
                 self.request_complete_task(task, cx);
             }
@@ -4965,6 +4957,9 @@ impl CadetWindow {
                 .position(|unanswered| *unanswered == task)
         {
             self.unanswered_changes.remove(at);
+            if !self.unanswered_changes.contains(&task) {
+                self.model.sent_priorities.remove(&task);
+            }
         }
         if matches!(
             event,
@@ -5569,6 +5564,15 @@ impl CadetWindow {
                                 true,
                                 cx,
                             );
+                            let capabilities = self.model.project_capabilities(&conflict_proj);
+                            if self.is_remote(&conflict_proj)
+                                && !capabilities.supports(Capability::Edit)
+                            {
+                                self.request_refresh_project(&conflict_proj, cx);
+                                if matched_editor {
+                                    self.refresh_active_detail(false, cx);
+                                }
+                            }
                         }
                     }
                     Err(err) => {

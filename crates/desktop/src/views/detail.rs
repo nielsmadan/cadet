@@ -3653,7 +3653,7 @@ fn render_properties_sidebar(
                                         .child(priority_label(&task.priority)),
                                 )
                                 .into_any_element(),
-                            rights.edit,
+                            rights.priority,
                             palette,
                             move |window, cx| {
                                 let _ = weak_prio.update(cx, |this, cx| {

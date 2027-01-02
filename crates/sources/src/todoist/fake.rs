@@ -1,4 +1,4 @@
-use super::writes::DEDUP_WINDOW_MS;
+use super::writes::{DEDUP_WINDOW_MS, WriteField};
 use super::{TestOptions, TodoistAdapter};
 use crate::AdapterRegistry;
 use crate::fixture_adapter::mock_server::{MockFixtureServer, MockRequest, MockResponse};
@@ -415,13 +415,29 @@ impl Account {
                     continue;
                 }
             };
-            if new_content.is_none() && new_description.is_none() {
+            let new_priority = match args.get("priority") {
+                None => None,
+                Some(value) if value.as_u64().is_some_and(|n| (1..=4).contains(&n)) => Some(value),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid priority",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            if new_content.is_none() && new_description.is_none() && new_priority.is_none() {
                 sync_status.insert(
                     uuid,
                     json!({
                         "error_tag": "INVALID_ARGUMENT_VALUE",
                         "error_code": 21,
-                        "error": "Missing content or description",
+                        "error": "Missing content, description or priority",
                         "http_code": 400
                     }),
                 );
@@ -446,6 +462,9 @@ impl Account {
                 }
                 if let Some(description) = new_description {
                     obj.insert("description".into(), Value::String(description.to_string()));
+                }
+                if let Some(priority) = new_priority {
+                    obj.insert("priority".into(), priority.clone());
                 }
                 obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
             }
@@ -609,18 +628,30 @@ impl FakeTodoist {
         allow_description_write: bool,
         before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> AdapterRegistry {
+        let title = allow_title_write.then_some(WriteField::Title);
+        let description = allow_description_write.then_some(WriteField::Description);
+        let fields: Vec<_> = title.into_iter().chain(description).collect();
+        self.adapters_with_fields(fresh_ms, &fields, before_write_send)
+    }
+
+    pub fn adapters_with_fields(
+        &self,
+        fresh_ms: i64,
+        fields: &[WriteField],
+        before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> AdapterRegistry {
         let clock = Arc::clone(&self.clock);
         let mut adapters = AdapterRegistry::default();
-        adapters.register(Arc::new(TodoistAdapter::for_test_with_description(
+        adapters.register(Arc::new(TodoistAdapter::for_test_with_fields(
             TestOptions {
                 url: self.url().to_string(),
                 fresh_ms,
                 now: Arc::new(move || clock.load(Ordering::SeqCst)),
                 before_commit: None,
-                allow_title_write,
+                allow_title_write: false,
                 before_write_send,
             },
-            allow_description_write,
+            fields.iter().copied(),
         )));
         adapters
     }
@@ -677,6 +708,10 @@ impl FakeTodoist {
             "description",
             Value::String(new_description.to_string()),
         );
+    }
+
+    pub fn set_item_priority(&self, user: &str, item_id: &str, priority: u8) {
+        self.set_item_field(user, item_id, "priority", Value::from(priority));
     }
 
     fn set_item_field(&self, user: &str, item_id: &str, field: &str, value: Value) {

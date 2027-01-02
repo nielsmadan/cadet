@@ -1338,6 +1338,34 @@ impl IdentityServer {
         self.thread = Some(thread);
     }
 
+    // An attempt locks its project before it reads the token, and can outlive the window.
+    fn wait_for_sends_to_end(&self) {
+        let locks: Vec<_> = std::fs::read_dir(self.client_home.join("outbox"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .map(|entry| std::fs::File::open(entry.path()).unwrap())
+            .collect();
+        assert!(!locks.is_empty(), "no project lock in the outbox");
+        let started = Instant::now();
+        for lock in locks {
+            while let Err(error) = lock.try_lock() {
+                assert!(
+                    matches!(error, std::fs::TryLockError::WouldBlock),
+                    "{error}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(25),
+                    "timed out waiting for the closed window to stop sending"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     fn open_desk(&self, cx: &mut TestAppContext) -> Desk {
         use gpui::{AppContext as _, VisualTestContext};
         cx.executor().allow_parking();
@@ -1523,6 +1551,7 @@ fn named_source_individual_identity_edits_restart_deliver_and_refuse_identity_ch
 
     cadet_sources::credentials::save_source_token(&srv.client_home, "team", &srv.url(), ID_BOB_TOK)
         .unwrap();
+    srv.wait_for_sends_to_end();
     srv.restart();
     let mut desk = srv.open_desk(cx);
     desk.wait("identity switch refuses alice edit and binds bob", |w| {
@@ -1708,6 +1737,7 @@ fn explicit_remote_individual_identity_edits_restart_deliver_and_refuse_identity
         ID_BOB_TOK,
     )
     .unwrap();
+    srv.wait_for_sends_to_end();
     srv.restart();
     let mut desk = srv.open_desk(cx);
     desk.wait(

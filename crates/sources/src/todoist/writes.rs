@@ -1,3 +1,4 @@
+use super::projection::provider_priority;
 use cadet_core::{BackendError, Revision, TaskUid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -48,13 +49,17 @@ impl WriteState {
 pub enum WriteField {
     Title,
     Description,
+    Priority,
 }
 
 impl WriteField {
+    pub const ALL: [Self; 3] = [Self::Title, Self::Description, Self::Priority];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Description => "description",
+            Self::Priority => "priority",
         }
     }
 
@@ -62,13 +67,22 @@ impl WriteField {
         match self {
             Self::Title => "content",
             Self::Description => "description",
+            Self::Priority => "priority",
         }
     }
 
     pub const fn label(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub(super) fn api_value(self, value: &str) -> Result<Value, BackendError> {
         match self {
-            Self::Title => "title",
-            Self::Description => "description",
+            Self::Title | Self::Description => Ok(Value::String(value.to_string())),
+            Self::Priority => provider_priority(value).map(Value::from).ok_or_else(|| {
+                BackendError::Refused(format!(
+                    "`{value}` is not a Todoist priority; use p1, p2, p3 or p4"
+                ))
+            }),
         }
     }
 
@@ -76,6 +90,7 @@ impl WriteField {
         match raw {
             "title" => Ok(Self::Title),
             "description" => Ok(Self::Description),
+            "priority" => Ok(Self::Priority),
             other => Err(BackendError::Io(format!(
                 "unknown Todoist write journal field `{other}`"
             ))),
@@ -156,7 +171,7 @@ pub fn item_update_command_json(
 ) -> Result<String, BackendError> {
     let mut args = serde_json::Map::new();
     args.insert("id".into(), Value::String(provider_task_id.to_string()));
-    args.insert(field.api_arg().into(), Value::String(value.to_string()));
+    args.insert(field.api_arg().into(), field.api_value(value)?);
     let commands = json!([{
         "type": "item_update",
         "uuid": uuid,
@@ -189,7 +204,9 @@ pub fn verify_immutable_command(
     };
     args.len() == 2
         && args.get("id").and_then(Value::as_str) == Some(provider_task_id)
-        && args.get(field.api_arg()).and_then(Value::as_str) == Some(value)
+        && field
+            .api_value(value)
+            .is_ok_and(|expected| args.get(field.api_arg()) == Some(&expected))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -337,11 +354,9 @@ impl WriteJournal {
         let db_path = dir.join(DB_NAME);
         let mut conn = Connection::open(&db_path).map_err(sqlite_err)?;
         set_private_file(&db_path)?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(sqlite_err)?;
+        cadet_store_sqlite::enable_wal(&conn, Duration::from_secs(5)).map_err(sqlite_err)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+            "PRAGMA synchronous = FULL;
              PRAGMA secure_delete = ON;",
         )
         .map_err(sqlite_err)?;
@@ -434,7 +449,7 @@ impl WriteJournal {
                     None,
                     None,
                 ),
-                WriteField::Description => (
+                WriteField::Description | WriteField::Priority => (
                     "",
                     "",
                     None,
@@ -505,7 +520,7 @@ impl WriteJournal {
              SET state = ?1,
                  reason = ?2,
                  observed_title = CASE WHEN field = 'title' THEN ?3 ELSE observed_title END,
-                 observed_value = CASE WHEN field = 'description' THEN ?3 ELSE observed_value END,
+                 observed_value = CASE WHEN field <> 'title' THEN ?3 ELSE observed_value END,
                  observed_revision = ?4,
                  last_synced_ms = MAX(last_synced_ms, COALESCE(?5, last_synced_ms))
              WHERE binding_key = ?6 AND task_uid = ?7 AND uuid = ?8",
@@ -705,19 +720,19 @@ fn decode_pending_row(row: PendingRow) -> Result<PendingWrite, BackendError> {
     let field = WriteField::parse(&field)?;
     let (base_value, target_value, observed_value) = match field {
         WriteField::Title => (base_title, target_title, observed_title),
-        WriteField::Description => (
-            base_value.ok_or_else(|| {
-                BackendError::Io(
-                    "Todoist description write journal entry is missing base_value".into(),
-                )
-            })?,
-            target_value.ok_or_else(|| {
-                BackendError::Io(
-                    "Todoist description write journal entry is missing target_value".into(),
-                )
-            })?,
-            observed_value,
-        ),
+        WriteField::Description | WriteField::Priority => {
+            let missing = |column: &str| {
+                BackendError::Io(format!(
+                    "Todoist {} write journal entry is missing {column}",
+                    field.label()
+                ))
+            };
+            (
+                base_value.ok_or_else(|| missing("base_value"))?,
+                target_value.ok_or_else(|| missing("target_value"))?,
+                observed_value,
+            )
+        }
     };
     Ok(PendingWrite {
         binding_key,
@@ -1120,11 +1135,34 @@ mod tests {
     }
 
     #[test]
-    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let todoist_dir = dir.path().join("todoist");
-        std::fs::create_dir_all(&todoist_dir).unwrap();
-        let db_path = todoist_dir.join(DB_NAME);
+    fn a_priority_command_carries_a_number_and_verifies_only_that_number() {
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let field = WriteField::Priority;
+        for (name, number) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
+            let command = item_update_command_json(field, uuid, "t-01", name).unwrap();
+            let parsed: Value = serde_json::from_str(&command).unwrap();
+            assert_eq!(parsed[0]["args"], json!({"id": "t-01", "priority": number}));
+            assert!(verify_immutable_command(
+                field, &command, uuid, "t-01", name
+            ));
+            let as_text = command.replace(&format!(":{number}"), &format!(":\"{number}\""));
+            assert_ne!(as_text, command);
+            for (command, value) in [(&as_text, name), (&command, "p9"), (&command, "4")] {
+                assert!(
+                    !verify_immutable_command(field, command, uuid, "t-01", value),
+                    "{command} {value}"
+                );
+            }
+        }
+        assert!(matches!(
+            item_update_command_json(field, uuid, "t-01", "urgent"),
+            Err(BackendError::Refused(_))
+        ));
+    }
+
+    fn write_legacy_journal(home: &Path) -> (&'static str, String) {
+        let db_path = WriteJournal::db_path(home);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let uuid = "11111111-2222-4333-8444-555555555555";
         let cmd_json =
             item_update_command_json(WriteField::Title, uuid, "t-01", "Legacy new").unwrap();
@@ -1159,7 +1197,83 @@ mod tests {
             params![binding, uid.as_str(), uuid, cmd_json],
         )
         .unwrap();
-        drop(conn);
+        (binding, cmd_json)
+    }
+
+    fn open_concurrently(home: &Path) -> Vec<Vec<PendingWrite>> {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let journal = WriteJournal::open(home).unwrap();
+                        let pragma = |name: &str| -> String {
+                            journal
+                                .conn
+                                .query_row(
+                                    &format!("SELECT CAST({name} AS TEXT) FROM pragma_{name}"),
+                                    [],
+                                    |row| row.get(0),
+                                )
+                                .unwrap()
+                        };
+                        assert_eq!(pragma("journal_mode"), "wal");
+                        assert_eq!(pragma("synchronous"), "2");
+                        assert_eq!(pragma("secure_delete"), "1");
+                        journal.list_all().unwrap()
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_missing_journal_succeed() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(open_concurrently(dir.path()), vec![Vec::new(); 8]);
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_legacy_journal_read_the_same_intact_row() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            let (binding, command_json) = write_legacy_journal(dir.path());
+            let legacy = PendingWrite {
+                binding_key: binding.into(),
+                task_uid: TaskUid::derived(&["test", "t-01"]).as_str().into(),
+                account_id: "u-alpha".into(),
+                source: "todo".into(),
+                project_id: "p-A".into(),
+                provider_task_id: "t-01".into(),
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                field: WriteField::Title,
+                base_value: "Legacy old".into(),
+                base_revision: "rev-1".into(),
+                target_value: "Legacy new".into(),
+                command_json,
+                earliest_send_ms: 1000,
+                last_synced_ms: 2000,
+                state: WriteState::Uncertain,
+                reason: Some("lost".into()),
+                observed_value: None,
+                observed_revision: None,
+            };
+            assert_eq!(open_concurrently(dir.path()), vec![vec![legacy]; 8]);
+        }
+    }
+
+    #[test]
+    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binding, cmd_json) = write_legacy_journal(dir.path());
+        let db_path = WriteJournal::db_path(dir.path());
 
         {
             let mut conn = Connection::open(&db_path).unwrap();

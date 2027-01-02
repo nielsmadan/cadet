@@ -336,8 +336,15 @@ pub enum WindowCommand {
     OpenTask(TaskRef),
     AdoptPending(String),
     UndoProject(String),
-    MoveTaskState { task: TaskRef, state: String },
-    SetTaskPriority { task: TaskRef, priority: Priority },
+    MoveTaskState {
+        task: TaskRef,
+        state: String,
+    },
+    SetTaskPriority {
+        task: TaskRef,
+        seen: Vec<Priority>,
+        priority: Priority,
+    },
     MarkTaskDone(TaskRef),
     DeleteTask(TaskRef),
     OpenExternalEditor(TaskRef),
@@ -388,6 +395,7 @@ pub struct CommandFocusTask {
     pub allowed_transitions: Vec<String>,
     pub completion_target: FocusCompletionTarget,
     pub priorities: Priorities,
+    pub seen_priorities: Vec<Priority>,
     pub capabilities: SourceCapabilities,
 }
 
@@ -486,9 +494,7 @@ impl CommandContext {
                     detail.project.id == task_ref.project_id
                         && detail.task.uid.as_str() == task_ref.uid
                 })
-                .map(|detail| {
-                    focus_task_from_detail(detail, model.project_capabilities(&detail.project.id))
-                })
+                .map(|detail| focus_task_from_detail(model, detail))
                 .or_else(|| {
                     model
                         .detail_row(task_ref)
@@ -545,17 +551,10 @@ fn task_info_from_row(row: &TaskRow) -> CommandTaskInfo {
 
 fn focus_task_from_row(model: &AppModel, row: &TaskRow) -> Option<CommandFocusTask> {
     let cfg = model.project_snapshot(&row.project_id)?.config.as_ref();
-    Some(focus_task(
-        task_info_from_row(row),
-        cfg,
-        model.project_capabilities(&row.project_id),
-    ))
+    Some(focus_task(model, task_info_from_row(row), cfg))
 }
 
-fn focus_task_from_detail(
-    detail: &TaskDetailData,
-    capabilities: SourceCapabilities,
-) -> CommandFocusTask {
+fn focus_task_from_detail(model: &AppModel, detail: &TaskDetailData) -> CommandFocusTask {
     let info = CommandTaskInfo {
         task_ref: TaskRef {
             project_id: detail.project.id.clone(),
@@ -578,13 +577,13 @@ fn focus_task_from_detail(
         has_markdown_file: detail.project.backend == BackendKind::Markdown
             && detail.file_path.is_some(),
     };
-    focus_task(info, Some(&detail.config), capabilities)
+    focus_task(model, info, Some(&detail.config))
 }
 
 fn focus_task(
+    model: &AppModel,
     info: CommandTaskInfo,
     cfg: Option<&ProjectConfig>,
-    capabilities: SourceCapabilities,
 ) -> CommandFocusTask {
     let (allowed, completion_target, priorities) = match cfg {
         Some(cfg) => (
@@ -607,11 +606,12 @@ fn focus_task(
         ),
     };
     CommandFocusTask {
+        seen_priorities: model.seen_priorities(&info.task_ref, &info.priority),
+        capabilities: model.project_capabilities(&info.task_ref.project_id),
         info,
         allowed_transitions: allowed,
         completion_target,
         priorities,
-        capabilities,
     }
 }
 
@@ -811,7 +811,7 @@ impl CommandProvider for CadetCommandProvider {
                 }
             }
 
-            if focused.capabilities.supports(Capability::Edit) {
+            if focused.capabilities.supports(Capability::EditPriority) {
                 for value in &focused.priorities.values {
                     let priority = Priority::from(value.clone());
                     if priority == task.priority {
@@ -827,6 +827,7 @@ impl CommandProvider for CadetCommandProvider {
                         handler.clone(),
                         WindowCommand::SetTaskPriority {
                             task: task.task_ref.clone(),
+                            seen: focused.seen_priorities.clone(),
                             priority,
                         },
                     ));
@@ -2791,6 +2792,73 @@ mod tests {
                 .map(|t| t.info.task_ref.uid.as_str()),
             Some(target.summary.uid.as_str())
         );
+    }
+
+    #[gpui::test]
+    fn the_palette_offers_priorities_only_where_the_source_takes_them(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = cx.update(|cx| build_shortcut_registry(dir.path(), false, cx));
+        let read_only = SourceCapabilities::read_only();
+        for (capabilities, offered) in [
+            (read_only, 0),
+            (
+                SourceCapabilities {
+                    edit_title: true,
+                    edit_description: true,
+                    ..read_only
+                },
+                0,
+            ),
+            (
+                SourceCapabilities {
+                    edit_priority: true,
+                    ..read_only
+                },
+                2,
+            ),
+            (SourceCapabilities::full(), 2),
+        ] {
+            let mut project = sample_project(
+                "team/work",
+                vec![sample_row("team/work", "u-1", 1, "Task 1", "todo")],
+                sample_cfg(""),
+            );
+            project.project.backend = BackendKind::Remote;
+            project.remote = Some(crate::remote::RemoteState {
+                queue: crate::service::TaskQueue::default(),
+                outbox_target: None,
+                names: cadet_sources::ProjectNames::default(),
+                synced_ms: Some(1),
+                listed: true,
+                storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities,
+                binding: None,
+                token_fingerprint: None,
+                problem: None,
+            });
+            let mut model = AppModel::new(dir.path().to_path_buf(), ThemeMode::Dark);
+            model.snapshot.projects.push(project);
+            model.select(TaskRef {
+                project_id: "team/work".into(),
+                uid: "u-1".into(),
+                key: TaskKey::new("PRJ", 1),
+            });
+            runtime.set_command_source(move |query, _| CommandContext::from_model(&model, query));
+            let commands = cx.read(|cx| runtime.command_provider.commands("", cx));
+            let priorities = commands
+                .iter()
+                .filter(|cmd| {
+                    matches!(
+                        &cmd.id,
+                        CommandId::Custom { command_id, .. }
+                            if command_id.starts_with("priority:team/work/u-1:")
+                    )
+                })
+                .count();
+            assert_eq!(priorities, offered, "{capabilities:?}");
+        }
     }
 
     #[gpui::test]
