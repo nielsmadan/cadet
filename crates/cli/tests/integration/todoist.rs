@@ -2,7 +2,7 @@ use cadet_cli::CliRunResult;
 use cadet_registry::Registry;
 use cadet_sources::credentials;
 use cadet_sources::fixture_adapter::mock_server::MockResponse;
-use cadet_sources::todoist::fake::{FakeTodoist, START_MS, item, project};
+use cadet_sources::todoist::fake::{FakeTodoist, START_MS, item, project, with};
 use cadet_sources::todoist::writes::WriteField;
 use cadet_sources::todoist::{TestOptions, TodoistAdapter};
 use cadet_sources::{AdapterRegistry, SourceAdapter};
@@ -364,7 +364,6 @@ fn todoist_is_built_in_with_its_official_address() {
 
 #[test]
 fn cli_todoist_title_edit_preserves_rich_fields_gates_non_title_and_handles_restart_recovery() {
-    use cadet_sources::todoist::fake::with;
     use cadet_sources::todoist::writes::{WriteState, pending_writes};
 
     let dir = tempfile::tempdir().unwrap();
@@ -557,7 +556,6 @@ fn cli_todoist_title_edit_preserves_rich_fields_gates_non_title_and_handles_rest
 
 #[test]
 fn cli_todoist_description_edit_preserves_exact_text_clears_guards_mixed_and_recovers() {
-    use cadet_sources::todoist::fake::with;
     use cadet_sources::todoist::writes::{WriteField, WriteState, pending_writes};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1003,14 +1001,14 @@ fn cli_todoist_description_edit_preserves_exact_text_clears_guards_mixed_and_rec
     );
 }
 
-struct PriorityHome {
+struct FieldHome {
     dir: tempfile::TempDir,
     fake: FakeTodoist,
     task: String,
     adapters: AdapterRegistry,
 }
 
-impl PriorityHome {
+impl FieldHome {
     fn new(fields: &[WriteField]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
@@ -1050,7 +1048,7 @@ impl PriorityHome {
 
 #[test]
 fn set_sends_each_priority_as_its_provider_number_alone() {
-    let home = PriorityHome::new(&[WriteField::Priority]);
+    let home = FieldHome::new(&[WriteField::Priority]);
     for (name, number) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
         home.fake.advance_clock(1_000);
         let set = home.set(&[&format!("priority={name}")]);
@@ -1070,7 +1068,7 @@ fn set_refuses_a_priority_the_source_cannot_write_without_a_request() {
         &[WriteField::Description],
         &[WriteField::Title, WriteField::Description],
     ] {
-        let home = PriorityHome::new(fields);
+        let home = FieldHome::new(fields);
         let refused = home.set(&["priority=p1"]);
         assert!(!refused.ok, "{fields:?}");
         assert!(
@@ -1084,7 +1082,7 @@ fn set_refuses_a_priority_the_source_cannot_write_without_a_request() {
 
 #[test]
 fn set_refuses_mixed_and_unknown_priority_values_without_a_write() {
-    let home = PriorityHome::new(&WriteField::ALL);
+    let home = FieldHome::new(&WriteField::ALL);
     let before = home.fake.raw_item("u-alpha", "t-04").unwrap();
     for mixed in [
         ["priority=p1", "title=Mixed"],
@@ -1111,7 +1109,7 @@ fn set_refuses_mixed_and_unknown_priority_values_without_a_write() {
 
 #[test]
 fn set_repeats_a_priority_whose_reply_was_lost_until_somebody_else_changes_it() {
-    let home = PriorityHome::new(&[WriteField::Priority]);
+    let home = FieldHome::new(&[WriteField::Priority]);
     let set = |name: &str| home.set(&[&format!("priority={name}")]);
     home.fake.lose_next_write_reply(false, false);
     assert!(!set("p1").ok);
@@ -1137,4 +1135,149 @@ fn set_repeats_a_priority_whose_reply_was_lost_until_somebody_else_changes_it() 
     );
     assert!(home.fake.take_write_commands().is_empty());
     assert_eq!(home.shown_priority(), "p3");
+}
+
+fn labels_home(labels: &[&str]) -> FieldHome {
+    let home = FieldHome::new(&[WriteField::Labels]);
+    home.fake.advance_clock(1_000);
+    home.fake.set_item_labels("u-alpha", "t-04", labels);
+    home.fake.take_asked();
+    home
+}
+
+fn shown_tags(home: &FieldHome) -> Value {
+    let tasks = list(home.dir.path(), "todo/p-A", &home.adapters);
+    named(&tasks, "Pay rent").unwrap()["tags"].clone()
+}
+
+#[test]
+fn set_adds_replaces_and_clears_labels_alone() {
+    let home = labels_home(&["home"]);
+    let before = home.fake.raw_item("u-alpha", "t-04").unwrap();
+    for (assignment, labels) in [
+        ("tags=home, errand", &["home", "errand"][..]),
+        ("tags=Work,café ☕,Work", &["Work", "café ☕"]),
+        ("tags=", &[]),
+    ] {
+        home.fake.advance_clock(1_000);
+        let set = home.set(&[assignment]);
+        assert!(set.ok, "{assignment}: {}", set.stderr);
+        let sent = home.fake.take_write_commands();
+        assert_eq!(sent.len(), 1, "{assignment}");
+        assert_eq!(sent[0].args, json!({"id": "t-04", "labels": labels}));
+        assert_eq!(shown_tags(&home), json!(labels));
+        let after = home.fake.raw_item("u-alpha", "t-04").unwrap();
+        let expected = json!({"labels": labels, "updated_at": after["updated_at"]});
+        assert_eq!(after, with(before.clone(), expected), "{assignment}");
+    }
+}
+
+#[test]
+fn set_does_not_split_or_drop_a_label_the_list_cannot_name() {
+    for odd in ["a, b", " padded", "padded "] {
+        let home = labels_home(&[odd, "home"]);
+        for assignment in ["tags=a, b, home, new", "tags=home"] {
+            let refused = home.set(&[assignment]);
+            assert!(!refused.ok, "{odd:?} {assignment}");
+            assert!(
+                refused.stderr.contains(&format!("has the tag {odd:?}")),
+                "{}",
+                refused.stderr
+            );
+        }
+        assert!(home.fake.take_write_commands().is_empty());
+        assert_eq!(shown_tags(&home), json!([odd, "home"]));
+
+        let cleared = home.set(&["tags="]);
+        assert!(cleared.ok, "{}", cleared.stderr);
+        assert_eq!(shown_tags(&home), json!([]));
+    }
+}
+
+#[test]
+fn set_does_not_take_a_list_of_commas_for_an_empty_one() {
+    let home = labels_home(&["home"]);
+    for assignment in ["tags=,", "tags= , ,"] {
+        let refused = home.set(&[assignment]);
+        assert!(
+            refused.stderr.contains("names no tag"),
+            "{assignment}: {}",
+            refused.stderr
+        );
+    }
+    assert!(home.fake.take_write_commands().is_empty());
+    assert_eq!(shown_tags(&home), json!(["home"]));
+}
+
+#[test]
+fn set_refuses_labels_the_source_cannot_write_without_a_request() {
+    let others = [
+        WriteField::Title,
+        WriteField::Description,
+        WriteField::Priority,
+    ];
+    for fields in [&[][..], &others] {
+        let home = FieldHome::new(fields);
+        for assignment in ["tags=errand", "tags="] {
+            let refused = home.set(&[assignment]);
+            assert!(!refused.ok, "{fields:?}");
+            assert!(
+                refused
+                    .stderr
+                    .contains("does not support editing task tags")
+                    || refused.stderr.contains("read-only"),
+                "{}",
+                refused.stderr
+            );
+        }
+        assert!(home.fake.take_asked().is_empty());
+    }
+}
+
+#[test]
+fn set_refuses_labels_mixed_with_another_field_without_a_request() {
+    let home = FieldHome::new(&WriteField::ALL);
+    for mixed in [
+        ["tags=errand", "title=Mixed"],
+        ["body=Mixed", "tags=errand"],
+        ["tags=", "priority=p1"],
+        ["state=done", "tags=errand"],
+    ] {
+        let refused = home.set(&mixed);
+        assert!(!refused.ok, "{mixed:?}");
+        assert!(
+            refused.stderr.contains("does not support"),
+            "{}",
+            refused.stderr
+        );
+    }
+    assert!(home.fake.take_asked().is_empty());
+}
+
+#[test]
+fn set_repeats_labels_whose_reply_was_lost_until_somebody_else_changes_them() {
+    let home = labels_home(&["home"]);
+    home.fake.lose_next_write_reply(false, false);
+    assert!(!home.set(&["tags=home,errand"]).ok);
+    let first = home.fake.take_write_commands();
+    let again = home.set(&["tags=errand,home"]);
+    assert!(again.ok, "{}", again.stderr);
+    let second = home.fake.take_write_commands();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(home.fake.apply_count("u-alpha", "t-04"), 1);
+
+    home.fake.lose_next_write_reply(true, false);
+    assert!(!home.set(&["tags="]).ok);
+    home.fake.take_write_commands();
+    home.fake.advance_clock(1_000);
+    home.fake.set_item_labels("u-alpha", "t-04", &["theirs"]);
+    let blocked = home.set(&["tags="]);
+    assert!(
+        blocked.stderr.contains("changed after an uncertain write"),
+        "{}",
+        blocked.stderr
+    );
+    assert!(home.fake.take_write_commands().is_empty());
+    assert_eq!(shown_tags(&home), json!(["theirs"]));
 }

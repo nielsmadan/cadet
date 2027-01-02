@@ -4492,14 +4492,15 @@ impl CadetWindow {
     }
 
     pub fn open_tag_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.model.target_row(self.today()) else {
+        let Some(mut row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_capability(&row.project_id, Capability::Edit, cx) {
+        if self.refuse_capability(&row.project_id, Capability::EditTags, cx) {
             return;
         }
         let tags = self.model.project_tags(&row.project_id);
         let task_ref = AppModel::task_ref(&row);
+        row.summary.tags = self.model.shown_tags(&row);
         let weak = cx.weak_entity();
         self.snapshot_page_focus(window, cx);
         open_tag_picker(

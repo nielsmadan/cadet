@@ -725,6 +725,7 @@ impl Backend for ScopedCapabilitiesBackend {
                         || caps.edit_title
                         || caps.edit_description
                         || caps.edit_priority
+                        || caps.edit_tags
                         || caps.change_state
                         || caps.change_parent
                         || caps.change_dependencies
@@ -870,6 +871,10 @@ impl Backend for ScopedCapabilitiesBackend {
 
     fn exact_body(&self) -> bool {
         self.inner.exact_body()
+    }
+
+    fn exact_tags(&self) -> bool {
+        self.inner.exact_tags()
     }
 
     fn has_pending_write(&self, uid: TaskUid) -> Result<bool, BackendError> {

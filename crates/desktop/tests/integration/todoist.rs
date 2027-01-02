@@ -683,7 +683,7 @@ fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppCo
         (0, "changing task state"),
         (1, "editing task priorities"),
         (2, "editing tasks"),
-        (3, "editing tasks"),
+        (3, "editing task tags"),
         (4, "changing task prerequisites"),
         (5, "changing task parent"),
         (6, "deleting tasks"),
@@ -1248,14 +1248,14 @@ impl Gate {
     }
 }
 
-struct PriorityDesk {
+struct FieldDesk {
     machines: Machines,
     fake: FakeTodoist,
     desk: Desk,
     task: cadet_desktop::service::TaskRef,
 }
 
-impl PriorityDesk {
+impl FieldDesk {
     fn open(fields: &[WriteField], cx: &mut TestAppContext) -> Self {
         let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
         let adapters = fake.adapters_with_fields(0, fields, None);
@@ -1291,9 +1291,7 @@ impl PriorityDesk {
     }
 
     fn restart(&mut self, cx: &mut TestAppContext) {
-        let adapters = self
-            .fake
-            .adapters_with_fields(0, &[WriteField::Priority], None);
+        let adapters = self.fake.adapters_with_fields(0, &WriteField::ALL, None);
         self.desk = start(&self.machines, &adapters, cx);
         self.desk.open_task(&self.task);
         settle(&mut self.desk);
@@ -1343,7 +1341,7 @@ fn the_priority_control_writes_each_value_and_leaves_the_rest_alone(cx: &mut Tes
     use crate::support::a11y;
     use cadet_desktop::state::DetailRights;
 
-    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    let mut open = FieldDesk::open(&[WriteField::Priority], cx);
     assert_eq!(
         open.desk.read(|w| w.model().detail_rights(HOME)),
         DetailRights {
@@ -1388,7 +1386,7 @@ fn a_priority_cannot_be_picked_where_the_source_does_not_take_it(cx: &mut TestAp
         &[WriteField::Title],
         &[WriteField::Title, WriteField::Description],
     ] {
-        let mut open = PriorityDesk::open(fields, cx);
+        let mut open = FieldDesk::open(fields, cx);
         open.pick_and_settle("p1");
         let toast = open.desk.toast();
         assert!(
@@ -1403,7 +1401,7 @@ fn a_priority_cannot_be_picked_where_the_source_does_not_take_it(cx: &mut TestAp
 
 #[gpui::test]
 fn a_priority_somebody_else_changed_is_shown_before_it_can_be_replaced(cx: &mut TestAppContext) {
-    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    let mut open = FieldDesk::open(&[WriteField::Priority], cx);
     open.fake.advance_clock(1_000);
     open.fake.set_item_priority("u-alpha", "t-04", 3);
 
@@ -1424,7 +1422,7 @@ fn a_priority_somebody_else_changed_is_shown_before_it_can_be_replaced(cx: &mut 
 
 #[gpui::test]
 fn a_priority_is_written_beside_a_title_somebody_else_changed(cx: &mut TestAppContext) {
-    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    let mut open = FieldDesk::open(&[WriteField::Priority], cx);
     open.fake.advance_clock(1_000);
     open.fake
         .set_item_content("u-alpha", "t-04", "Pay the rent");
@@ -1438,7 +1436,7 @@ fn a_priority_is_written_beside_a_title_somebody_else_changed(cx: &mut TestAppCo
 #[gpui::test]
 fn a_second_priority_picked_before_the_first_is_answered_is_no_conflict(cx: &mut TestAppContext) {
     let sends = Gate::default();
-    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    let mut open = FieldDesk::open_with(0, sends.hook(), cx);
     sends.close();
     open.pick("p1");
     open.pick("p2");
@@ -1451,7 +1449,7 @@ fn a_second_priority_picked_before_the_first_is_answered_is_no_conflict(cx: &mut
 #[gpui::test]
 fn a_priority_answered_while_the_picker_is_open_is_no_conflict(cx: &mut TestAppContext) {
     let sends = Gate::default();
-    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    let mut open = FieldDesk::open_with(0, sends.hook(), cx);
     sends.close();
     open.pick("p1");
     open.desk.keys("p");
@@ -1467,7 +1465,7 @@ fn a_priority_answered_while_the_picker_is_open_is_no_conflict(cx: &mut TestAppC
 #[gpui::test]
 fn a_priority_picked_after_one_that_todoist_rejects_is_written(cx: &mut TestAppContext) {
     let sends = Gate::default();
-    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    let mut open = FieldDesk::open_with(0, sends.hook(), cx);
     open.fake
         .fail_next_write_status(json!({"error": "Forbidden", "error_code": 32, "http_code": 403}));
     sends.close();
@@ -1484,7 +1482,7 @@ fn a_priority_picked_after_one_that_todoist_rejects_is_written(cx: &mut TestAppC
 
 #[gpui::test]
 fn a_priority_changed_within_the_cached_seconds_is_still_a_conflict(cx: &mut TestAppContext) {
-    let mut open = PriorityDesk::open_with(10_000, None, cx);
+    let mut open = FieldDesk::open_with(10_000, None, cx);
     open.fake.advance_clock(1_000);
     open.fake.set_item_priority("u-alpha", "t-04", 3);
     open.pick_and_settle("p1");
@@ -1498,7 +1496,7 @@ fn a_priority_changed_within_the_cached_seconds_is_still_a_conflict(cx: &mut Tes
 
 #[gpui::test]
 fn the_picker_starts_from_the_open_page_when_the_list_is_older(cx: &mut TestAppContext) {
-    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    let mut open = FieldDesk::open(&[WriteField::Priority], cx);
     open.desk.keys("escape");
     open.fake.advance_clock(1_000);
     open.fake.set_item_priority("u-alpha", "t-04", 3);
@@ -1523,7 +1521,7 @@ fn the_picker_starts_from_the_open_page_when_the_list_is_older(cx: &mut TestAppC
 fn a_lost_priority_reply_is_repeated_after_a_restart_unless_it_changed_meanwhile(
     cx: &mut TestAppContext,
 ) {
-    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    let mut open = FieldDesk::open(&[WriteField::Priority], cx);
     open.fake.lose_next_write_reply(false, false);
     open.pick_and_settle("p1");
     let first = open.fake.take_write_commands();
@@ -1545,6 +1543,270 @@ fn a_lost_priority_reply_is_repeated_after_a_restart_unless_it_changed_meanwhile
     open.fake.set_item_priority("u-alpha", "t-04", 2);
     open.restart(cx);
     open.pick_and_settle("p2");
+    assert!(open.fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(&open.machines.mac()).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
+}
+
+impl FieldDesk {
+    fn with_labels(labels: &[&str], cx: &mut TestAppContext) -> Self {
+        Self::labelled(&[WriteField::Labels], labels, cx)
+    }
+
+    fn labelled(fields: &[WriteField], labels: &[&str], cx: &mut TestAppContext) -> Self {
+        let mut open = Self::open(fields, cx);
+        open.fake.advance_clock(1_000);
+        open.fake.set_item_labels("u-alpha", "t-04", labels);
+        refresh(&mut open.desk);
+        assert_eq!(open.shown_tags(), labels);
+        open.fake.advance_clock(1_000);
+        open
+    }
+
+    fn type_tag(&mut self, tag: &str) {
+        self.desk.keys("t");
+        self.desk.cx.simulate_input(tag);
+        self.desk.keys("enter enter");
+    }
+
+    fn type_tag_and_settle(&mut self, tag: &str) {
+        self.type_tag(tag);
+        settle(&mut self.desk);
+    }
+
+    fn remove_tag_and_settle(&mut self, tag: &str) {
+        self.desk.act(|w, _, cx| w.remove_detail_tag(tag, cx));
+        settle(&mut self.desk);
+    }
+
+    fn sent_labels(&self) -> Vec<serde_json::Value> {
+        self.fake
+            .take_write_commands()
+            .iter()
+            .map(|write| write.args["labels"].clone())
+            .collect()
+    }
+
+    fn live_labels(&self) -> serde_json::Value {
+        self.fake.raw_item("u-alpha", "t-04").unwrap()["labels"].clone()
+    }
+
+    fn shown_tags(&self) -> Vec<String> {
+        self.desk.read(|w| {
+            let detail = w.detail_editor().unwrap().detail.task.tags.clone();
+            let row = w.model().detail_row(&self.task).unwrap();
+            assert_eq!(row.summary.tags, detail);
+            detail
+        })
+    }
+}
+
+#[gpui::test]
+fn the_tags_control_adds_and_removes_labels_and_leaves_the_rest_alone(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+    use cadet_desktop::state::DetailRights;
+
+    let mut open = FieldDesk::with_labels(&["a, b", " padded"], cx);
+    assert_eq!(
+        open.desk.read(|w| w.model().detail_rights(HOME)),
+        DetailRights {
+            tags: true,
+            ..DetailRights::NONE
+        }
+    );
+    open.desk.cx.simulate_accessibility_activation();
+    let tree = a11y::wait_for_tree(&mut open.desk.cx, "the tags-only detail", |tree| {
+        a11y::find_node(tree, "detail-edit-tags-btn").is_some()
+    });
+    for (id, actionable) in [
+        ("detail-edit-tags-btn", true),
+        ("detail-rm-tag-0-a, b", true),
+        ("detail-prop-priority", false),
+        ("detail-prop-state", false),
+        ("detail-prop-due", false),
+        ("detail-delete-btn", false),
+    ] {
+        let node = a11y::find_node(&tree, id).unwrap_or_else(|| panic!("no {id}"));
+        assert_eq!(a11y::node_is_actionable(node), actionable, "{id}");
+    }
+
+    let before = open.fake.raw_item("u-alpha", "t-04").unwrap();
+    open.type_tag_and_settle("errand");
+    assert_eq!(open.shown_tags(), ["a, b", " padded", "errand"]);
+    open.desk.click("detail-rm-tag-0-a, b");
+    settle(&mut open.desk);
+    assert_eq!(open.shown_tags(), [" padded", "errand"]);
+    open.remove_tag_and_settle(" padded");
+    open.remove_tag_and_settle("errand");
+    assert_eq!(open.shown_tags(), [""; 0]);
+
+    let sent = open.fake.take_write_commands();
+    let args: Vec<_> = sent.iter().map(|write| write.args.clone()).collect();
+    assert_eq!(
+        args,
+        [
+            json!({"id": "t-04", "labels": ["a, b", " padded", "errand"]}),
+            json!({"id": "t-04", "labels": [" padded", "errand"]}),
+            json!({"id": "t-04", "labels": ["errand"]}),
+            json!({"id": "t-04", "labels": []}),
+        ]
+    );
+    let after = open.fake.raw_item("u-alpha", "t-04").unwrap();
+    let expected = json!({"labels": [], "updated_at": after["updated_at"]});
+    assert_eq!(after, with(before, expected));
+    assert!(pending_writes(&open.machines.mac()).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn tags_cannot_be_edited_where_the_source_does_not_take_labels(cx: &mut TestAppContext) {
+    let others = [
+        WriteField::Title,
+        WriteField::Description,
+        WriteField::Priority,
+    ];
+    for (fields, refusal) in [
+        (&[][..], "This source is read-only"),
+        (&others, "does not support editing task tags"),
+    ] {
+        let mut open = FieldDesk::labelled(fields, &["home"], cx);
+        for remove in [false, true] {
+            if remove {
+                open.remove_tag_and_settle("home");
+            } else {
+                open.desk.keys("t");
+                settle(&mut open.desk);
+            }
+            let toast = open.desk.toast();
+            assert!(
+                toast.contains(refusal),
+                "{fields:?} remove={remove}: {toast}"
+            );
+            open.desk.pass(std::time::Duration::from_secs(5));
+        }
+        assert!(open.fake.take_write_commands().is_empty());
+        assert_eq!(open.live_labels(), json!(["home"]));
+    }
+}
+
+#[gpui::test]
+fn labels_somebody_else_changed_are_kept_beside_a_tag_edit(cx: &mut TestAppContext) {
+    let mut open = FieldDesk::with_labels(&["old", "keep"], cx);
+    open.fake
+        .set_item_labels("u-alpha", "t-04", &["keep", "x, y"]);
+    open.type_tag_and_settle("mine");
+    assert_eq!(open.live_labels(), json!(["keep", "x, y", "mine"]));
+    assert_eq!(open.shown_tags(), ["keep", "x, y", "mine"]);
+    open.fake.take_write_commands();
+
+    open.remove_tag_and_settle("old");
+    assert!(open.fake.take_write_commands().is_empty());
+    assert_eq!(open.shown_tags(), ["keep", "x, y", "mine"]);
+}
+
+#[gpui::test]
+fn two_tags_added_before_the_first_is_answered_both_stay(cx: &mut TestAppContext) {
+    let sends = Gate::default();
+    let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+    let adapters = fake.adapters_with_fields(0, &[WriteField::Labels], sends.hook());
+    let mut open = FieldDesk::start(fake, &adapters, cx);
+    sends.close();
+    open.type_tag("one");
+    open.type_tag("two");
+    sends.open();
+    settle(&mut open.desk);
+    assert_eq!(open.shown_tags(), ["one", "two"], "{}", open.desk.toast());
+    assert_eq!(open.sent_labels(), [json!(["one"]), json!(["one", "two"])]);
+}
+
+#[gpui::test]
+fn labels_todoist_rejects_are_not_shown_as_saved(cx: &mut TestAppContext) {
+    let mut open = FieldDesk::with_labels(&["home"], cx);
+    open.fake
+        .fail_next_write_status(json!({"error": "Forbidden", "error_code": 32, "http_code": 403}));
+    open.type_tag_and_settle("errand");
+    assert!(
+        open.desk.toast().contains("rejected labels edit"),
+        "{}",
+        open.desk.toast()
+    );
+    assert_eq!(open.shown_tags(), ["home"]);
+    assert!(pending_writes(&open.machines.mac()).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn the_tag_picker_starts_from_the_open_page_when_the_list_is_older(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+
+    let mut open = FieldDesk::open(&[WriteField::Labels], cx);
+    open.desk.keys("escape");
+    open.fake.advance_clock(1_000);
+    open.fake.set_item_labels("u-alpha", "t-04", &["theirs"]);
+    let task = open.task.clone();
+    open.desk.open_task(&task);
+    settle(&mut open.desk);
+    let (row, page) = open.desk.read(|w| {
+        let model = w.model();
+        (
+            model.detail_row(&task).unwrap().summary.tags,
+            model.active_detail.as_ref().unwrap().task.tags.clone(),
+        )
+    });
+    assert_eq!((row, page), (vec![], vec!["theirs".to_string()]));
+
+    open.desk.cx.simulate_accessibility_activation();
+    open.desk.keys("t");
+    for (id, key) in [("tag-opt-0-theirs", "space"), ("tag-save-btn", "enter")] {
+        a11y::tab_to(&mut open.desk.cx, id);
+        a11y::press(&mut open.desk.cx, key);
+    }
+    settle(&mut open.desk);
+    assert_eq!(open.sent_labels(), [json!([])], "{}", open.desk.toast());
+}
+
+#[gpui::test]
+fn a_lost_labels_reply_is_repeated_after_a_restart(cx: &mut TestAppContext) {
+    let mut open = FieldDesk::with_labels(&["home"], cx);
+    open.fake.lose_next_write_reply(false, false);
+    open.type_tag_and_settle("errand");
+    let first = open.fake.take_write_commands();
+    assert_eq!(first.len(), 1);
+    assert_eq!(open.shown_tags(), ["home"]);
+
+    open.restart(cx);
+    open.type_tag_and_settle("errand");
+    let second = open.fake.take_write_commands();
+    assert_eq!(second.len(), 1, "toast={}", open.desk.toast());
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(open.fake.apply_count("u-alpha", "t-04"), 1);
+    assert_eq!(open.shown_tags(), ["home", "errand"]);
+    assert!(pending_writes(&open.machines.mac()).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn a_lost_labels_reply_that_was_applied_is_not_taken_for_saved(cx: &mut TestAppContext) {
+    let mut open = FieldDesk::with_labels(&["home"], cx);
+    open.fake.lose_next_write_reply(true, false);
+    open.type_tag_and_settle("errand");
+    open.fake.take_write_commands();
+
+    open.restart(cx);
+    assert_eq!(open.shown_tags(), ["home", "errand"]);
+    let task = open.task.clone();
+    open.desk.act(|w, _, cx| {
+        let again = cadet_desktop::service::TagChange {
+            add: vec!["errand".into()],
+            ..Default::default()
+        };
+        w.request_tag_change(task, again, cx);
+    });
+    settle(&mut open.desk);
+    assert!(
+        open.desk.toast().contains("may or may not have been saved"),
+        "{}",
+        open.desk.toast()
+    );
     assert!(open.fake.take_write_commands().is_empty());
     assert_eq!(
         pending_writes(&open.machines.mac()).unwrap()[0].state,

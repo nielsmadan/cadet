@@ -285,7 +285,7 @@ fn desktop_runs_cadet_and_fixture_side_by_side_and_gates_edits_with_zero_request
             },
             today(),
         ),
-        Capability::Edit,
+        Capability::EditTags,
     );
     assert_service_unsupported(
         service.move_task("readonly/alpha", &ro_task.uid, "doing", today()),

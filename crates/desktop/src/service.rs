@@ -787,7 +787,12 @@ impl TagChange {
 
 pub(crate) fn needed_edit(changes: &TaskChanges, tags: &TagChange) -> Option<Capability> {
     if !tags.is_empty() {
-        return Some(Capability::Edit);
+        let is_alone = changes.edit_capability().is_none() && changes.state.is_none();
+        return Some(if is_alone {
+            Capability::EditTags
+        } else {
+            Capability::Edit
+        });
     }
     changes
         .edit_capability()
@@ -1899,6 +1904,7 @@ impl CadetService {
             expected_revision,
             expected_title,
             expected_body,
+            None,
             changes,
         )?;
         #[cfg(test)]
@@ -1963,15 +1969,24 @@ impl CadetService {
             }
             let before_revision = revision(&before);
             let now = tags.apply(&before.tags);
+            // An unanswered edit is settled by the source, also once its tags already show.
+            let asks_source = single_field_edits && !tags.is_empty();
             let changes = TaskChanges {
-                tags: (now != before.tags).then_some(now),
+                tags: (asks_source || now != before.tags).then_some(now),
                 ..changes.clone()
             };
             tries -= 1;
             #[cfg(test)]
             self.maybe_crash(CrashMoment::Before, project_id);
             mark_write_started();
-            match opened.update(&task_uid, &before_revision, None, None, changes) {
+            match opened.update(
+                &task_uid,
+                &before_revision,
+                None,
+                None,
+                Some(&before.tags),
+                changes,
+            ) {
                 Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {
                     reset_write_started();
                 }
@@ -3275,14 +3290,16 @@ impl Opened {
         expected: &Revision,
         expected_title: Option<&str>,
         expected_body: Option<&str>,
+        expected_tags: Option<&[String]>,
         changes: TaskChanges,
     ) -> Result<Task, ServiceError> {
         self.app()
-            .update_with_expected_revision_and_text(
+            .update_with_expected_revision_and_values(
                 uid,
                 expected,
                 expected_title,
                 expected_body,
+                expected_tags,
                 changes,
             )
             .map_err(|err| match err {
@@ -4732,6 +4749,29 @@ mod tests {
 
     fn std_workflow() -> &'static str {
         "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]"
+    }
+
+    #[test]
+    fn a_tag_change_needs_its_own_right_alone_and_full_editing_beside_another_field() {
+        let tags = TagChange {
+            add: vec!["errand".into()],
+            ..Default::default()
+        };
+        let title = TaskChanges {
+            title: Some("New".into()),
+            ..Default::default()
+        };
+        let state = TaskChanges {
+            state: Some("done".into()),
+            ..Default::default()
+        };
+        for (changes, needed) in [
+            (TaskChanges::default(), Capability::EditTags),
+            (title, Capability::Edit),
+            (state, Capability::Edit),
+        ] {
+            assert_eq!(needed_edit(&changes, &tags), Some(needed), "{changes:?}");
+        }
     }
 
     #[test]

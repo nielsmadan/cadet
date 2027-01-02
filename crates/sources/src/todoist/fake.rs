@@ -431,13 +431,35 @@ impl Account {
                     continue;
                 }
             };
-            if new_content.is_none() && new_description.is_none() && new_priority.is_none() {
+            let new_labels = match args.get("labels") {
+                None => None,
+                Some(value) if serde_json::from_value::<Vec<String>>(value.clone()).is_ok() => {
+                    Some(value)
+                }
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid labels",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            if new_content.is_none()
+                && new_description.is_none()
+                && new_priority.is_none()
+                && new_labels.is_none()
+            {
                 sync_status.insert(
                     uuid,
                     json!({
                         "error_tag": "INVALID_ARGUMENT_VALUE",
                         "error_code": 21,
-                        "error": "Missing content, description or priority",
+                        "error": "Missing content, description, priority or labels",
                         "http_code": 400
                     }),
                 );
@@ -465,6 +487,9 @@ impl Account {
                 }
                 if let Some(priority) = new_priority {
                     obj.insert("priority".into(), priority.clone());
+                }
+                if let Some(labels) = new_labels {
+                    obj.insert("labels".into(), labels.clone());
                 }
                 obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
             }
@@ -712,6 +737,10 @@ impl FakeTodoist {
 
     pub fn set_item_priority(&self, user: &str, item_id: &str, priority: u8) {
         self.set_item_field(user, item_id, "priority", Value::from(priority));
+    }
+
+    pub fn set_item_labels(&self, user: &str, item_id: &str, labels: &[&str]) {
+        self.set_item_field(user, item_id, "labels", json!(labels));
     }
 
     fn set_item_field(&self, user: &str, item_id: &str, field: &str, value: Value) {

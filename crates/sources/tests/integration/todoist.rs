@@ -3195,6 +3195,7 @@ fn a_pending_edit_survives_an_edit_of_another_field_and_can_still_be_repeated() 
                 options.set.insert("body".into());
             }
             WriteField::Priority => return priority_edit(task, "p2"),
+            WriteField::Labels => return tags_edit(task, &["pending"]),
         }
         (edited, options)
     };
@@ -3203,6 +3204,11 @@ fn a_pending_edit_survives_an_edit_of_another_field_and_can_still_be_repeated() 
         (WriteField::Description, WriteField::Priority),
         (WriteField::Priority, WriteField::Title),
         (WriteField::Priority, WriteField::Description),
+        (WriteField::Title, WriteField::Labels),
+        (WriteField::Description, WriteField::Labels),
+        (WriteField::Priority, WriteField::Labels),
+        (WriteField::Labels, WriteField::Title),
+        (WriteField::Labels, WriteField::Priority),
     ] {
         let home = Home::started();
         let adapters = || home.fake.adapters_with_fields(0, &WriteField::ALL, None);
@@ -3286,4 +3292,317 @@ fn a_pending_edit_that_needs_a_decision_keeps_its_own_field_when_another_is_edit
     assert_eq!(kept[0].command_json, decided[0].command_json);
     assert_eq!(kept[0].target_value, "p1");
     assert_eq!(kept[0].observed_value.as_deref(), Some("p2"));
+}
+
+fn tags_edit(task: &Task, tags: &[&str]) -> (Task, PutOptions) {
+    let mut edited = task.clone();
+    edited.tags = tags.iter().map(|tag| tag.to_string()).collect();
+    let options = PutOptions {
+        set: BTreeSet::from(["tags".to_string()]),
+        expected_tags: Some(task.tags.clone()),
+        ..Default::default()
+    };
+    (edited, options)
+}
+
+struct LabelHome {
+    home: Home,
+    reg: Registry,
+}
+
+impl LabelHome {
+    fn with_labels(labels: &[&str]) -> Self {
+        let home = Home::started();
+        home.fake.set_item_labels("u-alpha", "t-04", labels);
+        let label_home = Self {
+            reg: home.reg(),
+            home,
+        };
+        label_home
+            .home
+            .refresh_with(&label_home.adapters())
+            .unwrap();
+        label_home
+    }
+
+    fn adapters(&self) -> AdapterRegistry {
+        self.home
+            .fake
+            .adapters_with_fields(0, &[WriteField::Labels], None)
+    }
+
+    fn task(&self) -> Task {
+        cached_task(&self.reg, "Pay rent")
+    }
+
+    // Each call opens the source again, as after a restart.
+    fn put(&self, task: &Task, tags: &[&str]) -> Result<cadet_core::Revision, BackendError> {
+        let (edited, options) = tags_edit(task, tags);
+        open_todoist_backend(&self.reg, "p-A", &self.adapters()).put(
+            edited,
+            Some(revision(task)),
+            options,
+        )
+    }
+
+    fn sent(&self) -> Vec<serde_json::Value> {
+        let sent = self.home.fake.take_write_commands();
+        sent.into_iter().map(|write| write.args).collect()
+    }
+
+    fn live(&self) -> serde_json::Value {
+        self.home.fake.raw_item("u-alpha", "t-04").unwrap()
+    }
+}
+
+#[test]
+fn labels_are_added_replaced_and_cleared_with_exact_names_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.set_full("c1", rich_todoist_snapshot());
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    let adapters = fake.adapters_with_fields(0, &[WriteField::Labels], None);
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters, &|_| {}).unwrap();
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    let before = fake.raw_item("u-alpha", "t-rich").unwrap();
+    assert_eq!(before["labels"], json!(["urgent", "home"]));
+
+    for labels in [
+        &["urgent", "home", "a, b"][..],
+        &["Urgent", " padded ", "say \"hi\"", "café ☕"],
+        &[],
+        &["home"],
+    ] {
+        fake.advance_clock(1_000);
+        let task = cached_task(&reg, "Rich scheduled task");
+        let (edited, options) = tags_edit(&task, labels);
+        let written = backend.put(edited, Some(revision(&task)), options).unwrap();
+
+        let sent = fake.take_write_commands();
+        assert_eq!(sent.len(), 1, "{labels:?}");
+        assert_eq!(sent[0].command_type, "item_update");
+        assert_eq!(sent[0].args, json!({"id": "t-rich", "labels": labels}));
+        let after = fake.raw_item("u-alpha", "t-rich").unwrap();
+        let expected = with(
+            before.clone(),
+            json!({"labels": labels, "updated_at": after["updated_at"]}),
+        );
+        assert_eq!(after, expected, "{labels:?}");
+        let shown = cached_task(&reg, "Rich scheduled task");
+        assert_eq!(shown.tags, labels);
+        assert_eq!(revision(&shown), written);
+        assert!(pending_writes(dir.path()).unwrap().is_empty());
+    }
+    assert_no_outbox_changes(dir.path());
+}
+
+#[test]
+fn labels_in_another_order_or_named_twice_are_no_change() {
+    let home = LabelHome::with_labels(&["b", "a"]);
+    let before = home.live();
+    for same in [&["a", "b"][..], &["b", "a", "b"]] {
+        home.put(&home.task(), same).unwrap();
+        assert!(home.sent().is_empty(), "{same:?}");
+    }
+    assert_eq!(home.live(), before);
+
+    home.put(&home.task(), &["c", "a", "b", "c"]).unwrap();
+    assert_eq!(
+        home.sent(),
+        [json!({"id": "t-04", "labels": ["b", "a", "c"]})]
+    );
+}
+
+#[test]
+fn a_labels_write_without_the_capability_asks_todoist_nothing() {
+    let home = Home::started();
+    let reg = home.reg();
+    let task = cached_task(&reg, "Pay rent");
+    let others = [
+        WriteField::Title,
+        WriteField::Description,
+        WriteField::Priority,
+    ];
+    for fields in [&[][..], &others] {
+        let adapters = home.fake.adapters_with_fields(0, fields, None);
+        home.refresh_with(&adapters).unwrap();
+        let backend = open_todoist_backend(&reg, "p-A", &adapters);
+        home.fake.take_asked();
+        let (edited, options) = tags_edit(&task, &["errand"]);
+        let refused = backend.put(edited, Some(revision(&task)), options);
+        assert!(
+            matches!(refused, Err(BackendError::Unsupported { .. })),
+            "{refused:?}"
+        );
+        assert!(home.fake.take_asked().is_empty());
+    }
+}
+
+#[test]
+fn a_mixed_or_unguarded_labels_edit_changes_nothing() {
+    let home = Home::started();
+    let reg = home.reg();
+    let all = home.fake.adapters_with_fields(0, &WriteField::ALL, None);
+    home.refresh_with(&all).unwrap();
+    let backend = open_todoist_backend(&reg, "p-A", &all);
+    let task = cached_task(&reg, "Pay rent");
+    let (edited, options) = tags_edit(&task, &["errand"]);
+    let with_title = Task {
+        title: "Mixed".into(),
+        ..edited.clone()
+    };
+    let named_both = PutOptions {
+        set: BTreeSet::from(["tags".to_string(), "title".to_string()]),
+        expected_title: Some(task.title.clone()),
+        ..options.clone()
+    };
+    let unguarded = PutOptions {
+        expected_tags: None,
+        ..options.clone()
+    };
+    for (edit, options) in [
+        (with_title.clone(), named_both),
+        (with_title.clone(), options),
+        (with_title, PutOptions::default()),
+        (edited.clone(), unguarded),
+        (edited, PutOptions::default()),
+    ] {
+        let refused = backend.put(edit, Some(revision(&task)), options);
+        assert!(
+            matches!(refused, Err(BackendError::Unsupported { .. })),
+            "{refused:?}"
+        );
+    }
+    assert!(home.fake.take_write_commands().is_empty());
+    assert!(pending_writes(home.dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn labels_somebody_else_changed_first_are_not_written_over() {
+    for remote in [&["home", "theirs"][..], &["home "], &[]] {
+        let home = LabelHome::with_labels(&["home"]);
+        let task = home.task();
+        home.home.fake.advance_clock(1_000);
+        home.home.fake.set_item_labels("u-alpha", "t-04", remote);
+        let stale = home.put(&task, &["home", "mine"]);
+        assert!(
+            matches!(stale, Err(BackendError::RevisionMismatch)),
+            "{remote:?}: {stale:?}"
+        );
+        assert!(home.sent().is_empty());
+        assert_eq!(home.live()["labels"], json!(remote));
+        assert!(pending_writes(home.home.dir.path()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_labels_command_todoist_rejects_is_forgotten() {
+    let home = LabelHome::with_labels(&["home"]);
+    home.home
+        .fake
+        .fail_next_write_status(json!({"error": "Forbidden", "error_code": 32, "http_code": 403}));
+    let refused = home.put(&home.task(), &["home", "errand"]);
+    assert!(
+        matches!(&refused, Err(BackendError::Refused(reason)) if reason.contains("labels edit")),
+        "{refused:?}"
+    );
+    assert_eq!(home.live()["labels"], json!(["home"]));
+    assert!(pending_writes(home.home.dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn a_lost_labels_reply_is_repeated_with_the_same_bytes_whatever_order_is_asked_for() {
+    let home = LabelHome::with_labels(&["a, b"]);
+    let task = home.task();
+    home.home.fake.lose_next_write_reply(false, false);
+    let lost = home.put(&task, &["a, b", "x", "y"]);
+    assert!(
+        matches!(lost, Err(BackendError::WriteUncertain(_))),
+        "{lost:?}"
+    );
+    let first = home.home.fake.take_write_commands();
+    let kept = pending_writes(home.home.dir.path()).unwrap();
+    assert_eq!(kept[0].field, WriteField::Labels);
+    assert_eq!(kept[0].base_value, r#"["a, b"]"#);
+    assert_eq!(kept[0].target_value, r#"["a, b","x","y"]"#);
+
+    home.put(&task, &["y", "x", "a, b"]).unwrap();
+    let second = home.home.fake.take_write_commands();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(home.home.fake.apply_count("u-alpha", "t-04"), 1);
+    assert_eq!(home.live()["labels"], json!(["a, b", "x", "y"]));
+    assert!(pending_writes(home.home.dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn an_uncertain_labels_edit_stops_once_todoist_or_the_request_differs() {
+    let (none, theirs) = (None, Some(&["home", "theirs"][..]));
+    for (applied, remote, again) in [
+        (true, none, &["home", "mine"][..]),
+        (false, theirs, &["home", "mine"]),
+        (false, none, &["home", "other"]),
+    ] {
+        let home = LabelHome::with_labels(&["home"]);
+        let task = home.task();
+        home.home.fake.lose_next_write_reply(applied, false);
+        home.put(&task, &["home", "mine"]).unwrap_err();
+        home.sent();
+        home.home.fake.advance_clock(1_000);
+        if let Some(labels) = remote {
+            home.home.fake.set_item_labels("u-alpha", "t-04", labels);
+        }
+        let live = home.live()["labels"].clone();
+
+        let blocked = home.put(&task, again);
+        assert!(
+            matches!(blocked, Err(BackendError::WriteUncertain(_))),
+            "{blocked:?}"
+        );
+        assert!(home.sent().is_empty());
+        assert_eq!(home.live()["labels"], live);
+        let kept = pending_writes(home.home.dir.path()).unwrap();
+        assert_eq!(kept[0].state, WriteState::NeedsReconciliation);
+        assert_eq!(kept[0].observed_value, Some(live.to_string()));
+    }
+}
+
+#[test]
+fn a_label_that_changed_only_in_spaces_since_the_client_read_it_is_not_written_over() {
+    let home = LabelHome::with_labels(&["home"]);
+    let adapters = home.adapters();
+    let app = cadet_app::App::new(
+        open_todoist_backend(&home.reg, "p-A", &adapters).into_backend(),
+        SqliteIndex::open(&home.reg.index_path()).unwrap(),
+        None,
+        "todo/p-A".into(),
+    );
+    let task = home.task();
+    home.home.fake.advance_clock(1_000);
+    home.home
+        .fake
+        .set_item_labels("u-alpha", "t-04", &["home "]);
+    home.home.refresh_with(&adapters).unwrap();
+
+    let stale = app.update_with_expected_revision_and_values(
+        &task.uid,
+        &revision(&task),
+        None,
+        None,
+        Some(&task.tags),
+        cadet_app::TaskChanges {
+            tags: Some(vec!["home".into(), "mine".into()]),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(
+            stale,
+            Err(cadet_app::AppError::Backend(BackendError::RevisionMismatch))
+        ),
+        "{stale:?}"
+    );
+    assert!(home.sent().is_empty());
+    assert_eq!(home.live()["labels"], json!(["home "]));
 }

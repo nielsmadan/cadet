@@ -71,7 +71,7 @@ pub(crate) fn project_tasks(
         .collect()
 }
 
-// Includes exact title and body so whitespace-only changes still refresh the cache.
+// Includes exact title, body and tags so whitespace-only changes still refresh the cache.
 pub(crate) fn fingerprint(config_toml: &str, tasks: &[cadet_core::Task]) -> Cursor {
     let mut parts = vec![config_toml.to_string()];
     for task in tasks {
@@ -83,6 +83,8 @@ pub(crate) fn fingerprint(config_toml: &str, tasks: &[cadet_core::Task]) -> Curs
         parts.push(task.title.clone());
         parts.push(task.body.len().to_string());
         parts.push(task.body.clone());
+        parts.push(task.tags.len().to_string());
+        parts.extend(task.tags.iter().cloned());
     }
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     Cursor(TaskUid::derived(&parts).as_str().as_bytes().to_vec())
@@ -327,6 +329,26 @@ mod tests {
         for provider in [0, 5] {
             assert_eq!(priority_name(provider), None, "{provider}");
         }
+    }
+
+    #[test]
+    fn a_label_that_changes_only_in_spaces_refreshes_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index.db");
+        let cursor = |labels: &[&str]| {
+            let labels = labels.iter().map(|label| label.to_string()).collect();
+            let record = only(Task { labels, ..task() });
+            let tasks = crate::identity::map_provider_tasks(
+                Some(&index),
+                "key",
+                "p-B",
+                "GARD",
+                vec![record],
+            );
+            fingerprint("", &tasks.unwrap())
+        };
+        assert_ne!(cursor(&["home"]), cursor(&["home "]));
+        assert_eq!(cursor(&["home"]), cursor(&["home"]));
     }
 
     #[test]

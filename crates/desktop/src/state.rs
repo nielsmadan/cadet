@@ -8,11 +8,12 @@ use crate::task_changes::{PendingChanges, detail_task};
 use crate::task_sync::SyncStatus;
 use cadet_app::render_field_value;
 use cadet_core::{
-    Capability, Priorities, Priority, ProjectConfig, SourceCapabilities, State, TaskKey,
+    Capability, Priorities, Priority, ProjectConfig, SourceCapabilities, State, Task, TaskKey,
     canonical_due_date,
 };
 use cadet_registry::BackendKind;
 use cadet_sources::ProjectAccess;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -166,6 +167,7 @@ pub struct DetailRights {
     pub title: bool,
     pub description: bool,
     pub priority: bool,
+    pub tags: bool,
     pub edit: bool,
     pub state: bool,
     pub delete: bool,
@@ -179,6 +181,7 @@ impl DetailRights {
         title: false,
         description: false,
         priority: false,
+        tags: false,
         edit: false,
         state: false,
         delete: false,
@@ -601,6 +604,7 @@ impl AppModel {
             title: caps.supports(Capability::EditTitle),
             description: caps.supports(Capability::EditDescription),
             priority: caps.supports(Capability::EditPriority),
+            tags: caps.supports(Capability::EditTags),
             edit: caps.supports(Capability::Edit),
             state: caps.supports(Capability::ChangeState),
             delete: caps.supports(Capability::Delete),
@@ -1392,16 +1396,28 @@ impl AppModel {
     }
 
     // An open page can be newer than the list behind it.
-    pub(crate) fn shown_priority(&self, row: &TaskRow) -> Priority {
+    fn page_task(&self, row: &TaskRow) -> Option<Cow<'_, Task>> {
         match (&self.route, &self.active_detail) {
             (Route::Detail(_), Some(detail))
                 if detail.project.id == row.project_id
                     && detail.task.uid.as_str() == row.summary.uid =>
             {
-                detail_task(self, detail).priority.clone()
+                Some(detail_task(self, detail))
             }
-            _ => row.summary.priority.clone(),
+            _ => None,
         }
+    }
+
+    pub(crate) fn shown_priority(&self, row: &TaskRow) -> Priority {
+        self.page_task(row).map_or_else(
+            || row.summary.priority.clone(),
+            |task| task.priority.clone(),
+        )
+    }
+
+    pub(crate) fn shown_tags(&self, row: &TaskRow) -> Vec<String> {
+        self.page_task(row)
+            .map_or_else(|| row.summary.tags.clone(), |task| task.tags.clone())
     }
 
     pub(crate) fn seen_priorities(&self, task: &TaskRef, shown: &Priority) -> Vec<Priority> {
@@ -2828,6 +2844,10 @@ mod tests {
             edit_priority: true,
             ..SourceCapabilities::read_only()
         };
+        let tags_only = SourceCapabilities {
+            edit_tags: true,
+            ..SourceCapabilities::read_only()
+        };
         let create_only = SourceCapabilities {
             create: true,
             ..SourceCapabilities::read_only()
@@ -2843,6 +2863,7 @@ mod tests {
             remote_snap("desc/work", desc_only),
             remote_snap("both/work", title_and_desc),
             remote_snap("priority/work", priority_only),
+            remote_snap("tags/work", tags_only),
             remote_snap("ro/work", SourceCapabilities::read_only()),
             remote_snap("create/work", create_only),
             remote_snap("parent/work", parent_only),
@@ -2854,6 +2875,7 @@ mod tests {
                 title: true,
                 description: true,
                 priority: true,
+                tags: true,
                 edit: true,
                 state: true,
                 delete: true,
@@ -2888,6 +2910,13 @@ mod tests {
             model.detail_rights("priority/work"),
             DetailRights {
                 priority: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(
+            model.detail_rights("tags/work"),
+            DetailRights {
+                tags: true,
                 ..DetailRights::NONE
             }
         );
