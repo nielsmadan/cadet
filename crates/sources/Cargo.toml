@@ -27,6 +27,10 @@ ureq.workspace = true
 name = "todoist_live"
 required-features = ["fixture-adapter"]
 
+[[example]]
+name = "todoist_live_write"
+required-features = ["fixture-adapter"]
+
 [dev-dependencies]
 axum.workspace = true
 cadet-backend-local-db = { path = "../backend-local-db" }

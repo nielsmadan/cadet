@@ -22,10 +22,18 @@ pub struct RecordedWrite {
 enum WriteAction {
     StatusOverride(Value),
     OmitSyncStatus,
+    OmitTempIdMapping,
+    BlankTempIdMapping,
     LoseReply {
         apply_before_drop: bool,
         hide_from_next_pull: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+enum DeferredOp {
+    Upsert(Value),
+    Delete(String),
 }
 
 #[derive(Default, Clone)]
@@ -35,12 +43,13 @@ struct UserStore {
     changes: BTreeMap<String, Value>,
     known: Vec<String>,
     write_deltas: Vec<(String, Value)>,
-    deferred_item: Option<Value>,
+    deferred_ops: Vec<DeferredOp>,
 }
 
 struct Account {
     token: String,
     user: String,
+    inbox_project_id: Option<String>,
     clock: Arc<AtomicI64>,
     default_store: UserStore,
     per_user: BTreeMap<String, UserStore>,
@@ -50,8 +59,11 @@ struct Account {
     asked: Vec<String>,
     recorded_writes: Vec<RecordedWrite>,
     applied_uuids: BTreeMap<(String, String), i64>,
+    temp_id_mappings: BTreeMap<(String, String), (String, String)>,
     apply_counts: BTreeMap<(String, String), usize>,
+    delete_counts: BTreeMap<(String, String), usize>,
     write_seq: u64,
+    add_seq: u64,
     refuses_lookups: bool,
     other: Option<(String, String)>,
 }
@@ -155,10 +167,49 @@ fn format_timestamp(ms: i64) -> String {
 
 impl UserStore {
     fn reveal_deferred(&mut self, write_seq: &mut u64) {
-        let Some(updated_item) = self.deferred_item.take() else {
-            return;
-        };
-        self.apply_updated_item(updated_item, write_seq);
+        let ops = std::mem::take(&mut self.deferred_ops);
+        for op in ops {
+            match op {
+                DeferredOp::Upsert(item) => {
+                    let id = item.get("id").and_then(Value::as_str);
+                    if id.is_some_and(|id| self.find_item(id).is_some()) {
+                        self.apply_updated_item(item, write_seq);
+                    } else {
+                        self.apply_added_item(item, write_seq);
+                    }
+                }
+                DeferredOp::Delete(id) => {
+                    self.apply_deleted_item(&id, write_seq);
+                }
+            }
+        }
+    }
+
+    fn bump_token(&mut self, write_seq: &mut u64) -> String {
+        let prev = self.current_token.clone();
+        *write_seq += 1;
+        let next = format!("w{}", *write_seq);
+        if let Some(obj) = self.full.as_object_mut() {
+            obj.insert("sync_token".into(), Value::String(next.clone()));
+        }
+        self.known.push(next.clone());
+        self.current_token = next;
+        prev
+    }
+
+    fn apply_added_item(&mut self, new_item: Value, write_seq: &mut u64) {
+        if let Some(obj) = self.full.as_object_mut() {
+            let items = obj
+                .entry("items".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = items.as_array_mut() {
+                arr.push(new_item.clone());
+            }
+        }
+        let prev = self.bump_token(write_seq);
+        if !prev.is_empty() {
+            self.write_deltas.push((prev, new_item));
+        }
     }
 
     fn apply_updated_item(&mut self, updated_item: Value, write_seq: &mut u64) {
@@ -172,17 +223,62 @@ impl UserStore {
         {
             *existing = updated_item.clone();
         }
-        let prev = self.current_token.clone();
-        *write_seq += 1;
-        let next = format!("w{}", *write_seq);
-        if let Some(obj) = self.full.as_object_mut() {
-            obj.insert("sync_token".into(), Value::String(next.clone()));
-        }
+        let prev = self.bump_token(write_seq);
         if !prev.is_empty() {
             self.write_deltas.push((prev, updated_item));
         }
-        self.known.push(next.clone());
-        self.current_token = next;
+    }
+
+    fn apply_deleted_item(&mut self, item_id: &str, write_seq: &mut u64) -> bool {
+        let removed = self
+            .full
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .is_some_and(|items| {
+                let before = items.len();
+                items.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(item_id));
+                items.len() != before
+            });
+        if removed {
+            let prev = self.bump_token(write_seq);
+            if !prev.is_empty() {
+                self.write_deltas
+                    .push((prev, json!({"id": item_id, "is_deleted": true})));
+            }
+        }
+        removed
+    }
+
+    fn find_project(&self, project_id: &str) -> Option<&Value> {
+        self.full
+            .get("projects")
+            .and_then(Value::as_array)
+            .and_then(|projects| {
+                projects
+                    .iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(project_id))
+            })
+    }
+
+    fn descendant_ids(&self, root_id: &str) -> Vec<String> {
+        let Some(items) = self.full.get("items").and_then(Value::as_array) else {
+            return vec![root_id.to_string()];
+        };
+        let mut ids = vec![root_id.to_string()];
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            let parent = ids[cursor].clone();
+            cursor += 1;
+            for item in items {
+                if item.get("parent_id").and_then(Value::as_str) == Some(parent.as_str())
+                    && let Some(id) = item.get("id").and_then(Value::as_str)
+                    && !ids.iter().any(|seen| seen == id)
+                {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        ids
     }
 
     fn write_delta_since(&self, user: &str, checkpoint: &str) -> Option<Value> {
@@ -249,7 +345,10 @@ impl Account {
             return self.failures.remove(0);
         }
         match (request.method.as_str(), path, checkpoint, commands) {
-            ("GET", "/api/v1/user", _, _) => MockResponse::json(&json!({"id": user})),
+            ("GET", "/api/v1/user", _, _) => match &self.inbox_project_id {
+                Some(inbox) => MockResponse::json(&json!({"id": user, "inbox_project_id": inbox})),
+                None => MockResponse::json(&json!({"id": user})),
+            },
             ("POST", "/api/v1/sync", _, Some(commands_json)) => {
                 self.handle_commands(&user, &request.body, &commands_json)
             }
@@ -307,6 +406,7 @@ impl Account {
         };
         let now_ms = self.clock.load(Ordering::SeqCst);
         let mut sync_status = serde_json::Map::new();
+        let mut temp_id_mapping = serde_json::Map::new();
 
         for cmd in &commands {
             let cmd_type = cmd
@@ -319,6 +419,10 @@ impl Account {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let temp_id = cmd
+                .get("temp_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let args = cmd.get("args").cloned().unwrap_or(Value::Null);
             self.recorded_writes.push(RecordedWrite {
                 user: user.to_string(),
@@ -354,6 +458,163 @@ impl Account {
                 let mut seq = self.write_seq;
                 self.store_for_mut(user).reveal_deferred(&mut seq);
                 self.write_seq = seq;
+                if let Some((saved_temp, real_id)) = self.temp_id_mappings.get(&dedup_key) {
+                    temp_id_mapping.insert(saved_temp.clone(), Value::String(real_id.clone()));
+                }
+                sync_status.insert(uuid, Value::String("ok".into()));
+                continue;
+            }
+
+            let hide_from_next_pull = matches!(
+                action,
+                Some(WriteAction::LoseReply {
+                    apply_before_drop: true,
+                    hide_from_next_pull: true
+                })
+            );
+
+            if cmd_type == "item_add" {
+                let Some(temp_id) = temp_id.filter(|id| !id.trim().is_empty()) else {
+                    sync_status
+                        .insert(uuid, cmd_err("INVALID_TEMP_ID", 15, "Invalid temporary id"));
+                    continue;
+                };
+                let Some(content) = args.get("content").and_then(Value::as_str) else {
+                    sync_status.insert(
+                        uuid,
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing content"),
+                    );
+                    continue;
+                };
+                let project_id = args
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.inbox_project_id.clone())
+                    .or_else(|| {
+                        self.store_for(user)
+                            .full
+                            .get("projects")
+                            .and_then(Value::as_array)
+                            .and_then(|projects| projects.first())
+                            .and_then(|p| p.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                let Some(project_id) = project_id else {
+                    sync_status.insert(
+                        uuid,
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing project_id"),
+                    );
+                    continue;
+                };
+                let valid_project =
+                    self.store_for(user)
+                        .find_project(&project_id)
+                        .is_some_and(|proj| {
+                            !proj
+                                .get("is_deleted")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        });
+                if !valid_project {
+                    sync_status.insert(uuid, cmd_err("PROJECT_NOT_FOUND", 22, "Project not found"));
+                    continue;
+                }
+                self.add_seq += 1;
+                let real_id = format!("synth-{}", self.add_seq);
+                let ts = format_timestamp(now_ms);
+                let due = args.get("due").cloned().map(|mut due_val| {
+                    if let Some(obj) = due_val.as_object_mut() {
+                        obj.entry("timezone".to_string()).or_insert(Value::Null);
+                        obj.entry("is_recurring".to_string())
+                            .or_insert(Value::Bool(false));
+                        obj.entry("lang".to_string())
+                            .or_insert(Value::String("en".into()));
+                    }
+                    due_val
+                });
+                let new_item = json!({
+                    "id": real_id,
+                    "project_id": project_id,
+                    "content": content,
+                    "description": args.get("description").and_then(Value::as_str).unwrap_or(""),
+                    "priority": args.get("priority").and_then(Value::as_u64).unwrap_or(1),
+                    "labels": args.get("labels").cloned().unwrap_or_else(|| json!([])),
+                    "due": due.unwrap_or(Value::Null),
+                    "deadline": args.get("deadline").cloned().unwrap_or(Value::Null),
+                    "duration": args.get("duration").cloned().unwrap_or(Value::Null),
+                    "parent_id": args.get("parent_id").cloned().unwrap_or(Value::Null),
+                    "section_id": args.get("section_id").cloned().unwrap_or(Value::Null),
+                    "responsible_uid": args.get("responsible_uid").cloned().unwrap_or(Value::Null),
+                    "checked": false,
+                    "is_deleted": false,
+                    "added_at": ts,
+                    "updated_at": ts,
+                    "completed_at": null,
+                });
+                if hide_from_next_pull {
+                    self.store_for_mut(user)
+                        .deferred_ops
+                        .push(DeferredOp::Upsert(new_item));
+                } else {
+                    let mut seq = self.write_seq;
+                    self.store_for_mut(user)
+                        .apply_added_item(new_item, &mut seq);
+                    self.write_seq = seq;
+                }
+                self.applied_uuids.insert(dedup_key.clone(), now_ms);
+                self.temp_id_mappings
+                    .insert(dedup_key, (temp_id.clone(), real_id.clone()));
+                *self
+                    .apply_counts
+                    .entry((user.to_string(), real_id.clone()))
+                    .or_insert(0) += 1;
+                match &action {
+                    Some(WriteAction::OmitTempIdMapping) => {}
+                    Some(WriteAction::BlankTempIdMapping) => {
+                        temp_id_mapping.insert(temp_id, Value::String(String::new()));
+                    }
+                    _ => {
+                        temp_id_mapping.insert(temp_id, Value::String(real_id));
+                    }
+                }
+                sync_status.insert(uuid, Value::String("ok".into()));
+                continue;
+            }
+            if cmd_type == "item_delete" {
+                let Some(item_id) = args.get("id").and_then(Value::as_str) else {
+                    sync_status.insert(
+                        uuid,
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing item id"),
+                    );
+                    continue;
+                };
+                if self.store_for(user).find_item(item_id).is_none() {
+                    sync_status.insert(uuid, cmd_err("ITEM_NOT_FOUND", 22, "Item not found"));
+                    continue;
+                }
+                let doomed = self.store_for(user).descendant_ids(item_id);
+                if hide_from_next_pull {
+                    let store = self.store_for_mut(user);
+                    for id in &doomed {
+                        store.deferred_ops.push(DeferredOp::Delete(id.clone()));
+                    }
+                } else {
+                    let mut seq = self.write_seq;
+                    let store = self.store_for_mut(user);
+                    for id in &doomed {
+                        store.apply_deleted_item(id, &mut seq);
+                    }
+                    self.write_seq = seq;
+                }
+                self.applied_uuids.insert(dedup_key, now_ms);
+                for id in doomed {
+                    *self
+                        .delete_counts
+                        .entry((user.to_string(), id))
+                        .or_insert(0) += 1;
+                }
                 sync_status.insert(uuid, Value::String("ok".into()));
                 continue;
             }
@@ -494,15 +755,10 @@ impl Account {
                 obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
             }
 
-            let hide_from_next_pull = matches!(
-                action,
-                Some(WriteAction::LoseReply {
-                    apply_before_drop: true,
-                    hide_from_next_pull: true
-                })
-            );
             if hide_from_next_pull {
-                self.store_for_mut(user).deferred_item = Some(updated_item);
+                self.store_for_mut(user)
+                    .deferred_ops
+                    .push(DeferredOp::Upsert(updated_item));
             } else {
                 let mut seq = self.write_seq;
                 self.store_for_mut(user)
@@ -525,11 +781,17 @@ impl Account {
         }
 
         let current_token = self.store_for(user).current_token.clone();
-        MockResponse::json(&json!({
+        let mut response = json!({
             "sync_token": current_token,
             "full_sync": false,
             "sync_status": sync_status,
-        }))
+        });
+        if !temp_id_mapping.is_empty()
+            && let Some(obj) = response.as_object_mut()
+        {
+            obj.insert("temp_id_mapping".into(), Value::Object(temp_id_mapping));
+        }
+        MockResponse::json(&response)
     }
 
     fn completed_page(&self, query: &str) -> MockResponse {
@@ -547,6 +809,15 @@ impl Account {
     }
 }
 
+fn cmd_err(error_tag: &str, error_code: i64, error: &str) -> Value {
+    json!({
+        "error_tag": error_tag,
+        "error_code": error_code,
+        "error": error,
+        "http_code": 400
+    })
+}
+
 fn serve(address: &str, account: &Arc<Mutex<Account>>) -> MockFixtureServer {
     let account = Arc::clone(account);
     MockFixtureServer::start_at(address, move |request| {
@@ -560,6 +831,7 @@ impl FakeTodoist {
         let account = Arc::new(Mutex::new(Account {
             token: token.to_string(),
             user: user.to_string(),
+            inbox_project_id: None,
             clock: Arc::clone(&clock),
             default_store: UserStore::default(),
             per_user: BTreeMap::new(),
@@ -569,8 +841,11 @@ impl FakeTodoist {
             asked: Vec::new(),
             recorded_writes: Vec::new(),
             applied_uuids: BTreeMap::new(),
+            temp_id_mappings: BTreeMap::new(),
             apply_counts: BTreeMap::new(),
+            delete_counts: BTreeMap::new(),
             write_seq: 0,
+            add_seq: 0,
             refuses_lookups: false,
             other: None,
         }));
@@ -799,6 +1074,80 @@ impl FakeTodoist {
             .unwrap()
             .write_actions
             .push(WriteAction::OmitSyncStatus);
+    }
+
+    pub fn omit_next_temp_id_mapping(&self) {
+        self.account
+            .lock()
+            .unwrap()
+            .write_actions
+            .push(WriteAction::OmitTempIdMapping);
+    }
+
+    pub fn blank_next_temp_id_mapping(&self) {
+        self.account
+            .lock()
+            .unwrap()
+            .write_actions
+            .push(WriteAction::BlankTempIdMapping);
+    }
+
+    pub fn set_inbox_project(&self, project_id: &str) {
+        self.account.lock().unwrap().inbox_project_id = Some(project_id.to_string());
+    }
+
+    pub fn delete_count(&self, user: &str, item_id: &str) -> usize {
+        self.account
+            .lock()
+            .unwrap()
+            .delete_counts
+            .get(&(user.to_string(), item_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn raw_items(&self, user: &str) -> Vec<Value> {
+        self.account
+            .lock()
+            .unwrap()
+            .store_for(user)
+            .full
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn add_raw_item(&self, user: &str, item: Value) {
+        let mut account = self.account.lock().unwrap();
+        let mut seq = account.write_seq;
+        account.store_for_mut(user).apply_added_item(item, &mut seq);
+        account.write_seq = seq;
+    }
+
+    pub fn remove_raw_item(&self, user: &str, item_id: &str) {
+        let mut account = self.account.lock().unwrap();
+        let mut seq = account.write_seq;
+        account
+            .store_for_mut(user)
+            .apply_deleted_item(item_id, &mut seq);
+        account.write_seq = seq;
+    }
+
+    pub fn set_completed_info(&self, user: &str, entries: Vec<Value>) {
+        let mut account = self.account.lock().unwrap();
+        let store = account.store_for_mut(user);
+        if let Some(obj) = store.full.as_object_mut() {
+            obj.insert("completed_info".into(), Value::Array(entries));
+        }
+    }
+
+    pub fn set_collaborator_states(&self, user: &str, entries: Vec<Value>) {
+        let mut account = self.account.lock().unwrap();
+        let store = account.store_for_mut(user);
+        if let Some(obj) = store.full.as_object_mut() {
+            obj.insert("collaborator_states".into(), Value::Array(entries));
+        }
     }
 
     pub fn lose_next_write_reply(&self, apply_before_drop: bool, hide_from_next_pull: bool) {
