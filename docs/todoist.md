@@ -57,3 +57,20 @@ CADET_TODOIST_TEST_TOKEN=… just test-todoist-live
 ```
 
 It reads the account twice into a temporary folder, removes the folder, and prints counts of projects, active tasks, sub-tasks and recurring tasks, never their content. It also sends a checkpoint that Todoist never gave out and prints how that is refused. The token is not written to disk. Without the variable it stops with exit code 2.
+
+A separate opt-in example, `todoist_live_write` (behind the `fixture-adapter` feature), exercises creating a uniquely marked synthetic task, editing its title through Cadet's title write path, checking preserved fields and unrelated tasks, and deleting only that run's task after verifying its ID, marker, description, project eligibility, and absence of attached child tasks. Build it separately without credentials, then pass `CADET_TODOIST_TEST_TOKEN` only to the finished binary (never to `cargo`, on the command line, or in shell history):
+
+```bash
+(
+  unset CADET_TODOIST_TEST_TOKEN
+  cargo build --locked -p cadet-sources --example todoist_live_write --features fixture-adapter || exit 1
+  token=
+  IFS= read -r token < /path/to/private-token-file || exit 2
+  [ -n "$token" ] || exit 2
+  CADET_TODOIST_TEST_TOKEN="$token" timeout 900 ./target/debug/examples/todoist_live_write --write
+)
+```
+
+(If you set `CARGO_TARGET_DIR`, run the binary from that directory instead of `./target`. The token file should end with a newline so `read` succeeds.)
+
+It requires the sole argument `--write`, exits `1` on usage, verification, or cleanup failures, exits `2` when `CADET_TODOIST_TEST_TOKEN` is missing or empty, and prints only counts and outcomes. It runs its phases synchronously against a 13-minute-30-second deadline budget (reserving 3 minutes 30 seconds for cleanup; each HTTP request has a 30-second timeout, and an already in-flight adapter call can finish after a phase check). Wrapping the run in `timeout 900` adds a 15-minute outer timeout; if it stops the process early, remove any leftover `cadet-todoist-write-*` directory from your temp folder and inspect the test account manually. Otherwise it deletes its private temporary directory only after all work returns. Real Todoist sources remain read-only; this example has been verified against synthetic fixtures only, and should only be pointed at a dedicated non-shared test account because uncertain outcomes or refused cleanup intentionally leave the synthetic fixture behind rather than guessing.

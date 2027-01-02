@@ -3,6 +3,8 @@ mod api;
 pub mod check;
 #[cfg(feature = "fixture-adapter")]
 pub mod fake;
+#[cfg(feature = "fixture-adapter")]
+pub mod live_write;
 mod mirror;
 mod projection;
 pub mod writes;
