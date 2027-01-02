@@ -232,6 +232,16 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
             w.active_requests() == 0 && queue.waiting_changes().unwrap().is_empty()
         });
         assert!(queue.problems().unwrap().is_empty());
+        desk.wait("the window to read the delivered queue", |w| {
+            w.active_requests() == 0
+                && [WORK, BASE].into_iter().all(|project| {
+                    w.model()
+                        .project_snapshot(project)
+                        .and_then(|p| p.remote.as_ref())
+                        .is_some_and(|remote| !remote.queue.has_waiting())
+                })
+        });
+        desk.wait_control_gone("titlebar-sync-status");
     };
 
     for project in [WORK, BASE] {
