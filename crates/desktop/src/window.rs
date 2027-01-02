@@ -192,6 +192,19 @@ struct ToastState {
     is_error: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailLoadError {
+    project_id: String,
+    uid: String,
+    message: String,
+}
+
+impl DetailLoadError {
+    fn matches(&self, project_id: &str, uid: &str) -> bool {
+        self.project_id == project_id && self.uid == uid
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PersistentAlert {
     id: u64,
@@ -794,6 +807,7 @@ pub struct CadetWindow {
     route_context: &'static str,
     route_context_guard: Option<ActiveContextGuard>,
     detail_editor: Option<DetailEditorState>,
+    detail_load_error: Option<DetailLoadError>,
     pending_detail_saves: HashMap<u64, PendingDetailSave>,
     queued_detail_save: Option<(TaskChanges, PendingDetailSave)>,
     detail_force_reload: Option<PendingDetailReload>,
@@ -1165,6 +1179,7 @@ impl CadetWindow {
             route_context: CTX_LIST,
             route_context_guard,
             detail_editor: None,
+            detail_load_error: None,
             pending_detail_saves: HashMap::new(),
             queued_detail_save: None,
             detail_force_reload: None,
@@ -1456,6 +1471,7 @@ impl CadetWindow {
                 return;
             }
             self.detail_editor = None;
+            self.detail_load_error = None;
             self.model.active_detail = None;
             self.pending_detail_saves.clear();
             self.queued_detail_save = None;
@@ -1542,6 +1558,7 @@ impl CadetWindow {
 
     fn page_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.detail_editor = None;
+        self.detail_load_error = None;
         self.pending_detail_saves.clear();
         self.queued_detail_save = None;
         self.detail_force_reload = None;
@@ -2297,6 +2314,38 @@ impl CadetWindow {
         }
         self.push_detail(target_ref, window, cx);
         self.focus_handle.focus(window, cx);
+    }
+
+    pub(crate) fn retry_detail_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_control = is_cadet_control_context(window);
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let has_matching_error = self.detail_editor.is_none()
+            && self
+                .detail_load_error
+                .as_ref()
+                .is_some_and(|err| err.matches(&task_ref.project_id, &task_ref.uid));
+        if !has_matching_error {
+            return;
+        }
+        self.detail_load_error = None;
+        let generation = self.model.next_detail_gen();
+        self.bump_detail_min_gen(generation);
+        if !self.load_detail(task_ref.clone(), generation, true) {
+            self.detail_load_error = Some(DetailLoadError {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                message: "Could not start reloading this task.".into(),
+            });
+            cx.notify();
+            return;
+        }
+        if was_control && !window.has_active_dialog(cx) {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
+        }
+        cx.notify();
     }
 
     pub(crate) fn retry_detail_conflict_load(
@@ -5147,6 +5196,7 @@ impl CadetWindow {
                         if !applied {
                             return;
                         }
+                        self.detail_load_error = None;
                         if authoritative {
                             self.detail_fetched_gen = self.detail_fetched_gen.max(generation);
                             self.detail_fresh_at_gen =
@@ -5216,14 +5266,24 @@ impl CadetWindow {
                             editor.conflict_load_gone = matches!(err, ServiceError::TaskGone);
                             editor.conflict_load_error = Some(err.to_string());
                         }
-                        if err.is_internal() {
+                        let message = if err.is_internal() {
                             let label = self.task_label(&project_id, &uid);
-                            self.push_persistent_alert(
-                                format!("An internal error stopped loading {label}."),
-                                cx,
-                            );
+                            format!("An internal error stopped loading {label}.")
                         } else {
-                            self.show_toast(err.to_string(), true, cx);
+                            err.to_string()
+                        };
+                        let is_open = matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid);
+                        if authoritative && is_open && self.detail_editor.is_none() {
+                            self.detail_load_error = Some(DetailLoadError {
+                                project_id,
+                                uid,
+                                message: message.clone(),
+                            });
+                        }
+                        if err.is_internal() {
+                            self.push_persistent_alert(message, cx);
+                        } else {
+                            self.show_toast(message, true, cx);
                         }
                     }
                 }
@@ -7375,10 +7435,16 @@ impl CadetWindow {
         let proj = self.model.project_snapshot(&task_ref.project_id);
         let project_tasks = proj.map(|p| p.tasks.as_slice()).unwrap_or(&[]);
         let weak = cx.weak_entity();
+        let load_error = self
+            .detail_load_error
+            .as_ref()
+            .filter(|err| err.matches(&task_ref.project_id, &task_ref.uid))
+            .map(|err| err.message.as_str());
         render_detail_view(DetailViewProps {
             model: &self.model,
             task_ref: &task_ref,
             editor: self.detail_editor.as_ref(),
+            load_error,
             project_tasks,
             today: self.today(),
             blocked: self.render_edit_block(&task_ref.project_id, &weak),
@@ -17364,5 +17430,430 @@ type = "list<string>"
             .expect("detail loading key node");
         assert_eq!(loading_key["aria"]["role"], "Label");
         assert_eq!(loading_key["aria"]["value"], "Waiting for a task number");
+    }
+
+    #[gpui::test]
+    fn failed_local_detail_load_survives_unrelated_task_move_and_recovers_on_retry(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let parent = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Plan quarterly release".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let sibling = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Draft release notes".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let move_outcome = svc
+            .move_task("md", &sibling.uid, "done", test_today())
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        vcx.simulate_accessibility_activation();
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        let read_tree = |vcx: &mut VisualTestContext| -> serde_json::Value {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            let raw = vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        fn elem_id(node: &serde_json::Value) -> Option<&str> {
+            let s = node.get("element_id")?.as_str()?;
+            Some(
+                s.strip_prefix("Name(\"")
+                    .and_then(|r| r.strip_suffix("\")"))
+                    .unwrap_or(s),
+            )
+        }
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(parent.clone(), window, cx);
+                let err_gen = w.model.next_detail_gen();
+                w.bump_detail_min_gen(err_gen);
+                let move_gen = w.model.next_project_gen("md");
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: parent.uid.clone(),
+                        generation: err_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("database is locked".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    w.toast.as_ref().map(|t| (t.message.as_str(), t.is_error)),
+                    Some(("database is locked", true))
+                );
+                w.handle_worker_event(
+                    WorkerEvent::TaskMoved {
+                        project_id: "md".into(),
+                        uid: sibling.uid.clone(),
+                        generation: move_gen,
+                        result: Ok(move_outcome),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    w.toast.as_ref().map(|t| (t.message.as_str(), t.is_error)),
+                    Some(("MD-1 done", false))
+                );
+                assert!(w.detail_editor.is_none());
+                assert_eq!(
+                    w.detail_load_error.as_ref().map(|e| (
+                        e.project_id.as_str(),
+                        e.uid.as_str(),
+                        e.message.as_str()
+                    )),
+                    Some(("db", parent.uid.as_str(), "database is locked"))
+                );
+            });
+        });
+
+        let tree = read_tree(&mut vcx);
+        let nodes = tree["nodes"].as_object().unwrap();
+        let err_region = nodes
+            .values()
+            .find(|n| elem_id(n) == Some("detail-load-error"))
+            .expect("error region");
+        assert_eq!(err_region["aria"]["role"], "Region");
+        assert_eq!(err_region["aria"]["label"], "Task load error");
+        let err_heading = nodes
+            .values()
+            .find(|n| elem_id(n) == Some("detail-load-error-heading"))
+            .expect("error heading");
+        assert_eq!(err_heading["aria"]["role"], "Heading");
+        assert_eq!(err_heading["aria"]["label"], "Could not load task");
+        let err_msg = nodes
+            .values()
+            .find(|n| elem_id(n) == Some("detail-load-error-message"))
+            .expect("persistent load error message");
+        assert_eq!(err_msg["aria"]["role"], "Status");
+        assert_eq!(err_msg["aria"]["value"], "database is locked");
+        let retry_btn = nodes
+            .values()
+            .find(|n| elem_id(n) == Some("detail-load-retry-btn"))
+            .expect("retry button must be present");
+        assert_eq!(retry_btn["aria"]["role"], "Button");
+        assert_eq!(retry_btn["aria"]["label"], "Retry loading task");
+        assert!(
+            nodes
+                .values()
+                .any(|n| elem_id(n) == Some("detail-back-btn")),
+            "back button must remain present"
+        );
+        assert!(
+            nodes
+                .values()
+                .all(|n| elem_id(n) != Some("detail-loading-status")),
+            "loading status must be replaced by the error state"
+        );
+
+        let press = |vcx: &mut VisualTestContext, spec: &'static str| {
+            let key = Keystroke::parse(spec).unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+            vcx.run_until_parked();
+        };
+        let mut reached_retry = false;
+        for _ in 0..25 {
+            press(&mut vcx, "tab");
+            let t = read_tree(&mut vcx);
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && elem_id(&t["nodes"][fk]) == Some("detail-load-retry-btn")
+            {
+                reached_retry = true;
+                break;
+            }
+        }
+        assert!(
+            reached_retry,
+            "Tab must reach detail-load-retry-btn on the failed detail page"
+        );
+        press(&mut vcx, "enter");
+        vcx.read(|cx| {
+            assert!(
+                view.read(cx).detail_load_error.is_none(),
+                "activating Retry via keyboard must clear the error and start reloading"
+            );
+        });
+        assert!(
+            vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)),
+            "focus must return to the root window when Retry unmounts"
+        );
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.active_requests == 0 && w.detail_editor.is_some()
+            })
+        });
+        vcx.read(|cx| {
+            let w = view.read(cx);
+            assert!(w.detail_load_error.is_none());
+            assert!(
+                w.detail_editor
+                    .as_ref()
+                    .is_some_and(|e| e.matches("db", &parent.uid))
+            );
+        });
+        assert!(
+            vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)),
+            "focus must stay on the root window after the retried detail loads"
+        );
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert_eq!(view.read(cx).model.route, Route::List);
+        });
+    }
+
+    #[gpui::test]
+    fn detail_load_error_respects_generation_target_editor_and_internal_privacy(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "First DB task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let second = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Second MD task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+        let second_detail = svc.load_task_detail("md", &second.uid).unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(first.clone(), window, cx);
+                let stale_gen = w.model.detail_gen;
+                let current_gen = w.model.next_detail_gen();
+                w.bump_detail_min_gen(current_gen);
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: first.uid.clone(),
+                        generation: stale_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("stale failure".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_none());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: first.uid.clone(),
+                        generation: current_gen,
+                        cached: true,
+                        result: Err(ServiceError::Message("cached failure".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_none());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: second.uid.clone(),
+                        generation: current_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("other task failure".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_none());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: first.uid.clone(),
+                        generation: current_gen,
+                        cached: false,
+                        result: Err(ServiceError::Internal {
+                            detail: "secret-internal-sqlite-detail".into(),
+                            was_write: false,
+                            may_be_saved: false,
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                let err_message = w
+                    .detail_load_error
+                    .as_ref()
+                    .expect("sanitized error saved")
+                    .message
+                    .clone();
+                assert!(err_message.contains("An internal error stopped loading"));
+                assert!(!err_message.contains("secret-internal-sqlite-detail"));
+                assert_eq!(w.persistent_alerts(), vec![err_message]);
+
+                w.push_detail(second.clone(), window, cx);
+                assert!(w.detail_load_error.is_none());
+                let second_gen = w.model.detail_gen;
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: first.uid.clone(),
+                        generation: current_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("late first failure".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_none());
+
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: second.uid.clone(),
+                        generation: second_gen,
+                        cached: false,
+                        result: Ok(second_detail),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor.as_mut().expect("editor created");
+                let title = editor.title_input.clone();
+                title.update(cx, |input, cx| input.set_value("Unsaved title", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+
+                let conflict_err_gen = w.model.next_detail_gen();
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: second.uid.clone(),
+                        generation: conflict_err_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("reload failed".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_none());
+                let editor = w.detail_editor.as_ref().expect("editor preserved");
+                assert!(editor.title_dirty);
+                assert_eq!(editor.title_input.read(cx).value(), "Unsaved title");
+                assert_eq!(editor.conflict_load_error.as_deref(), Some("reload failed"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn failed_local_detail_load_escape_navigates_back_and_clears_error(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Blocked task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap()
+            .created;
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        vcx.simulate_accessibility_activation();
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(task.clone(), window, cx);
+                let err_gen = w.model.next_detail_gen();
+                w.bump_detail_min_gen(err_gen);
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "db".into(),
+                        uid: task.uid.clone(),
+                        generation: err_gen,
+                        cached: false,
+                        result: Err(ServiceError::Message("disk read error".into())),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.detail_load_error.is_some());
+            });
+        });
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let w = view.read(cx);
+            assert_eq!(w.model.route, Route::List);
+            assert!(w.detail_load_error.is_none());
+        });
     }
 }
