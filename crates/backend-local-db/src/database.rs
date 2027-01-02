@@ -9,6 +9,44 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const SIDECARS: [&str; 2] = ["-wal", "-journal"];
+const MAX_WAL_CHURN_ATTEMPTS: usize = 4;
+
+enum InspectError {
+    WalChurn,
+    Fatal(BackendError),
+}
+
+#[cfg(test)]
+impl InspectError {
+    fn into_backend(self, file: &DatabaseFile) -> BackendError {
+        match self {
+            Self::WalChurn => file.probe_changed(),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InspectPoint {
+    BeforeWalCopy,
+    AfterCopy,
+}
+
+fn is_empty_wal(state: &Option<FileState>) -> bool {
+    state.as_ref().is_none_or(|state| state.size == 0)
+}
+
+fn is_empty_wal_churn(
+    main_unchanged: bool,
+    before: &[Option<FileState>; 2],
+    after: &[Option<FileState>; 2],
+) -> bool {
+    main_unchanged
+        && before[1] == after[1]
+        && before[0] != after[0]
+        && is_empty_wal(&before[0])
+        && is_empty_wal(&after[0])
+}
 
 pub(crate) struct DatabaseFile {
     pub(crate) path: PathBuf,
@@ -103,69 +141,140 @@ impl DatabaseFile {
     }
 
     pub(crate) fn inspect(&self, nofollow: bool) -> Result<Schema, BackendError> {
+        self.inspect_with_hook(nofollow, |_, _| {})
+    }
+
+    fn inspect_with_hook(
+        &self,
+        nofollow: bool,
+        mut on_point: impl FnMut(usize, InspectPoint),
+    ) -> Result<Schema, BackendError> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         flags.set(OpenFlags::SQLITE_OPEN_NOFOLLOW, nofollow);
-        let before = self.file_state(&self.path)?;
-        let companions = self.companion_states()?;
+        for attempt in 0..MAX_WAL_CHURN_ATTEMPTS {
+            if attempt > 0 {
+                self.check()?;
+            }
+            match self.inspect_once(flags, &mut |point| on_point(attempt, point)) {
+                Ok(schema) => return Ok(schema),
+                Err(InspectError::WalChurn) => continue,
+                Err(InspectError::Fatal(error)) => return Err(error),
+            }
+        }
+        Err(self.probe_changed())
+    }
+
+    fn inspect_once(
+        &self,
+        flags: OpenFlags,
+        on_point: &mut dyn FnMut(InspectPoint),
+    ) -> Result<Schema, InspectError> {
+        let before = self.file_state(&self.path).map_err(InspectError::Fatal)?;
+        let companions = self.companion_states().map_err(InspectError::Fatal)?;
         let schema = if companions.iter().any(Option::is_some) {
-            self.inspect_copy(flags, before, companions)?
+            self.inspect_copy_once(flags, before, companions, on_point)?
         } else {
             let schema = inspect_path(
                 Path::new(&immutable_uri(&self.path)),
                 flags | OpenFlags::SQLITE_OPEN_URI,
             );
-            let companions = self.companion_states()?;
+            let companions = self.companion_states().map_err(InspectError::Fatal)?;
             if companions.iter().any(Option::is_some) {
-                self.inspect_copy(flags, before, companions)?
-            } else if before == self.file_state(&self.path)? {
-                schema.map_err(|error| self.error(error))?
+                self.inspect_copy_once(flags, before, companions, on_point)?
+            } else if before == self.file_state(&self.path).map_err(InspectError::Fatal)? {
+                schema.map_err(|error| InspectError::Fatal(self.error(error)))?
             } else {
-                return Err(self.probe_changed());
+                return Err(InspectError::Fatal(self.probe_changed()));
             }
         };
-        self.check()?;
-        schema.ok_or_else(|| self.error("file is not a Cadet project database"))
+        self.check().map_err(InspectError::Fatal)?;
+        schema
+            .ok_or_else(|| InspectError::Fatal(self.error("file is not a Cadet project database")))
     }
 
-    fn companion_states(&self) -> Result<[Option<FileState>; 2], BackendError> {
-        let state = |suffix| match FileState::read(&sidecar(&self.path, suffix)) {
+    fn companion_state(&self, suffix: &str) -> Result<Option<FileState>, BackendError> {
+        match FileState::read(&sidecar(&self.path, suffix)) {
             Ok(state) => Ok(Some(state)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(self.error(error)),
-        };
-        Ok([state(SIDECARS[0])?, state(SIDECARS[1])?])
+        }
     }
 
+    fn companion_states(&self) -> Result<[Option<FileState>; 2], BackendError> {
+        Ok([
+            self.companion_state(SIDECARS[0])?,
+            self.companion_state(SIDECARS[1])?,
+        ])
+    }
+
+    #[cfg(test)]
     fn inspect_copy(
         &self,
         flags: OpenFlags,
         main: FileState,
         companions: [Option<FileState>; 2],
     ) -> Result<Option<Schema>, BackendError> {
+        self.inspect_copy_once(flags, main, companions, &mut |_| {})
+            .map_err(|error| error.into_backend(self))
+    }
+
+    fn inspect_copy_once(
+        &self,
+        flags: OpenFlags,
+        main: FileState,
+        companions: [Option<FileState>; 2],
+        on_point: &mut dyn FnMut(InspectPoint),
+    ) -> Result<Option<Schema>, InspectError> {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let scratch = builder.tempdir().map_err(|error| self.error(error))?;
+        let scratch = builder
+            .tempdir()
+            .map_err(|error| InspectError::Fatal(self.error(error)))?;
         let copy = scratch
             .path()
             .canonicalize()
-            .map_err(|error| self.error(error))?
+            .map_err(|error| InspectError::Fatal(self.error(error)))?
             .join("store.db");
-        self.copy_main(&copy, flags, main.size)?;
+        self.copy_main(&copy, flags, main.size)
+            .map_err(InspectError::Fatal)?;
         for (suffix, state) in SIDECARS.into_iter().zip(&companions) {
             if state.is_some() {
-                fs::copy(sidecar(&self.path, suffix), sidecar(&copy, suffix))
-                    .map_err(|error| self.probe_error(error))?;
+                if suffix == SIDECARS[0] {
+                    on_point(InspectPoint::BeforeWalCopy);
+                }
+                if let Err(error) = fs::copy(sidecar(&self.path, suffix), sidecar(&copy, suffix)) {
+                    if suffix == SIDECARS[0]
+                        && error.kind() == io::ErrorKind::NotFound
+                        && is_empty_wal(&companions[0])
+                    {
+                        let main_after =
+                            self.file_state(&self.path).map_err(InspectError::Fatal)?;
+                        let journal_after = self
+                            .companion_state(SIDECARS[1])
+                            .map_err(InspectError::Fatal)?;
+                        if main == main_after && companions[1] == journal_after {
+                            return Err(InspectError::WalChurn);
+                        }
+                    }
+                    return Err(InspectError::Fatal(self.probe_error(error)));
+                }
             }
         }
-        if main != self.file_state(&self.path)? || companions != self.companion_states()? {
-            return Err(self.probe_changed());
+        on_point(InspectPoint::AfterCopy);
+        let main_after = self.file_state(&self.path).map_err(InspectError::Fatal)?;
+        let companions_after = self.companion_states().map_err(InspectError::Fatal)?;
+        if main != main_after || companions != companions_after {
+            if is_empty_wal_churn(main == main_after, &companions, &companions_after) {
+                return Err(InspectError::WalChurn);
+            }
+            return Err(InspectError::Fatal(self.probe_changed()));
         }
         let flags = (flags - OpenFlags::SQLITE_OPEN_READ_ONLY) | OpenFlags::SQLITE_OPEN_READ_WRITE;
-        inspect_path(&copy, flags).map_err(|error| self.error(error))
+        inspect_path(&copy, flags).map_err(|error| InspectError::Fatal(self.error(error)))
     }
 
     fn copy_main(
@@ -417,5 +526,284 @@ mod tests {
         file.check().unwrap();
         let transfers = opened.list_transfers().unwrap();
         assert_eq!(transfers.records[0].from_key.number, 7);
+    }
+
+    fn init_wal_db() -> (tempfile::TempDir, Place, DatabaseFile, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let place = Place::new(root.join("work.db"), root.join("work.toml"));
+        drop(LocalDbBackend::initialize(&place).unwrap());
+        let file = DatabaseFile::new(&place.store).unwrap();
+        let wal = sidecar(&place.store, "-wal");
+        fs::write(&wal, []).unwrap();
+        (dir, place, file, wal)
+    }
+
+    fn replace_empty_wal(wal: &Path, held: &mut Vec<fs::File>) {
+        let prev = fs::File::open(wal).unwrap();
+        let next = wal.with_extension("wal.next");
+        fs::write(&next, []).unwrap();
+        fs::rename(&next, wal).unwrap();
+        held.push(prev);
+    }
+
+    #[test]
+    fn empty_wal_replaced_restarts_inspection_and_succeeds() {
+        let (_dir, _place, file, wal) = init_wal_db();
+        let mut held = Vec::new();
+        let mut attempts = 0;
+        let schema = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    if attempt == 0 {
+                        replace_empty_wal(&wal, &mut held);
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(schema.has("tasks"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_wal_ctime_only_change_classifies_as_wal_churn() {
+        let base = SystemTime::UNIX_EPOCH;
+        let wal_before = Some(FileState {
+            size: 0,
+            modified: base,
+            device_inode: (1, 10),
+            changed: (100, 1),
+        });
+        let wal_after = Some(FileState {
+            size: 0,
+            modified: base,
+            device_inode: (1, 10),
+            changed: (100, 2),
+        });
+        let before = [wal_before, None];
+        let after = [wal_after, None];
+        assert!(is_empty_wal_churn(true, &before, &after));
+        assert!(!is_empty_wal_churn(false, &before, &after));
+
+        let non_empty_before = [
+            Some(FileState {
+                size: 4096,
+                modified: base,
+                device_inode: (1, 10),
+                changed: (100, 1),
+            }),
+            None,
+        ];
+        let non_empty_after = [
+            Some(FileState {
+                size: 4096,
+                modified: base,
+                device_inode: (1, 10),
+                changed: (100, 2),
+            }),
+            None,
+        ];
+        assert!(!is_empty_wal_churn(
+            true,
+            &non_empty_before,
+            &non_empty_after
+        ));
+    }
+
+    #[test]
+    fn empty_wal_removed_after_copy_restarts_inspection_and_succeeds() {
+        let (_dir, _place, file, wal) = init_wal_db();
+        let mut seen = Vec::new();
+        let schema = file
+            .inspect_with_hook(false, |attempt, point| {
+                let after = matches!(point, InspectPoint::AfterCopy);
+                seen.push((attempt, after));
+                if attempt == 0 && after {
+                    fs::remove_file(&wal).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, [(0, false), (0, true)]);
+        assert!(schema.has("tasks"));
+    }
+
+    #[test]
+    fn empty_wal_removed_before_copy_restarts_inspection_and_succeeds() {
+        let (_dir, _place, file, wal) = init_wal_db();
+        let mut seen = Vec::new();
+        let schema = file
+            .inspect_with_hook(false, |attempt, point| {
+                seen.push((attempt, matches!(point, InspectPoint::BeforeWalCopy)));
+                if attempt == 0 && matches!(point, InspectPoint::BeforeWalCopy) {
+                    fs::remove_file(&wal).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, [(0, true)]);
+        assert!(schema.has("tasks"));
+    }
+
+    #[test]
+    fn continued_empty_wal_churn_fails_closed_after_bound() {
+        let (_dir, place, file, wal) = init_wal_db();
+        let mut held = Vec::new();
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    replace_empty_wal(&wal, &mut held);
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, MAX_WAL_CHURN_ATTEMPTS);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[test]
+    fn non_empty_wal_removed_before_copy_fails_without_restart() {
+        let (_dir, place, file, wal) = init_wal_db();
+        let writer = Connection::open(&place.store).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET v = '1' WHERE k = 'change_seq';",
+            )
+            .unwrap();
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::BeforeWalCopy) {
+                    attempts = attempt + 1;
+                    fs::remove_file(&wal).unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[test]
+    fn non_empty_wal_change_fails_without_restart() {
+        let (_dir, place, file, _wal) = init_wal_db();
+        let writer = Connection::open(&place.store).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET v = '1' WHERE k = 'change_seq';",
+            )
+            .unwrap();
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    writer
+                        .execute_batch("UPDATE meta SET v = '2' WHERE k = 'change_seq';")
+                        .unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[test]
+    fn journal_change_during_empty_wal_churn_fails_without_restart() {
+        let (_dir, place, file, wal) = init_wal_db();
+        let journal = sidecar(&place.store, "-journal");
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    fs::remove_file(&wal).unwrap();
+                    fs::write(&journal, []).unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[test]
+    fn empty_wal_growing_non_empty_after_copy_fails_without_restart() {
+        let (_dir, place, file, _wal) = init_wal_db();
+        let writer = Connection::open(&place.store).unwrap();
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    writer
+                        .execute_batch("UPDATE meta SET v = '1' WHERE k = 'change_seq';")
+                        .unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[test]
+    fn empty_wal_removed_before_copy_with_journal_change_fails_without_restart() {
+        let (_dir, place, file, wal) = init_wal_db();
+        let journal = sidecar(&place.store, "-journal");
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::BeforeWalCopy) {
+                    attempts = attempt + 1;
+                    fs::remove_file(&wal).unwrap();
+                    fs::write(&journal, []).unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_database_during_empty_wal_churn_fails_without_restart() {
+        let (_dir, place, file, wal) = init_wal_db();
+        let replacement = place.store.with_extension("replacement.db");
+        fs::copy(&place.store, &replacement).unwrap();
+        let mut attempts = 0;
+        let err = file
+            .inspect_with_hook(false, |attempt, point| {
+                if matches!(point, InspectPoint::AfterCopy) {
+                    attempts = attempt + 1;
+                    fs::remove_file(&wal).unwrap();
+                    fs::rename(&replacement, &place.store).unwrap();
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, BackendError::Unavailable(message) if message.contains(&*place.store.to_string_lossy()))
+        );
     }
 }
