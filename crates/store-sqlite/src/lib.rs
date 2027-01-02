@@ -372,7 +372,7 @@ fn wal_retry_jitter(attempt: u32) -> Duration {
 }
 
 // Concurrent WAL switches on a new file can return SQLITE_BUSY without waiting on busy_timeout.
-fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+pub fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let deadline = Instant::now() + timeout;
     conn.busy_timeout(Duration::ZERO)?;
     if let Ok(mode) = conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
