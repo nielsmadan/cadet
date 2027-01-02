@@ -18,8 +18,9 @@ use crate::identity::{ProviderTaskId, derive_task_uid, map_provider_tasks};
 use crate::{SourceError, credentials};
 use api::{ApiError, Client, CommandError, CommandStatus, SyncAnswer};
 use cadet_core::{
-    Backend, BackendError, Capability, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
-    Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, WriteOperation, revision,
+    Backend, BackendError, Capability, ChangeSet, Cursor, Observed, Priority, ProjectConfig,
+    PutOptions, Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, WriteOperation,
+    revision,
 };
 use cadet_registry::{Registry, SourceConfig};
 use cadet_store_sqlite::{
@@ -53,23 +54,12 @@ struct Engine {
     fresh_ms: i64,
     now: Clock,
     before_commit: Option<Hook>,
-    allow_title_write: bool,
-    allow_description_write: bool,
+    capabilities: SourceCapabilities,
     before_write_send: Option<Hook>,
     // Which account each token belongs to, asked once per process and never stored.
     accounts: Mutex<BTreeMap<String, String>>,
     // One per account, so a slow one holds up no other.
     pulling: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-}
-
-impl Engine {
-    fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities {
-            edit_title: self.allow_title_write,
-            edit_description: self.allow_description_write,
-            ..SourceCapabilities::read_only()
-        }
-    }
 }
 
 pub struct TodoistAdapter {
@@ -83,8 +73,7 @@ impl Default for TodoistAdapter {
             FRESH_MS,
             Arc::new(|| jiff::Timestamp::now().as_millisecond()),
             None,
-            false,
-            false,
+            SourceCapabilities::read_only(),
             None,
         )
     }
@@ -108,13 +97,28 @@ impl TodoistAdapter {
 
     #[cfg(feature = "fixture-adapter")]
     pub fn for_test_with_description(options: TestOptions, allow_description_write: bool) -> Self {
+        let fields = allow_description_write.then_some(WriteField::Description);
+        Self::for_test_with_fields(options, fields)
+    }
+
+    // `fields` can be written in addition to the title, which `options` decides.
+    #[cfg(feature = "fixture-adapter")]
+    pub fn for_test_with_fields(
+        options: TestOptions,
+        fields: impl IntoIterator<Item = WriteField>,
+    ) -> Self {
+        let fields: Vec<_> = fields.into_iter().collect();
         Self::new(
             options.url,
             options.fresh_ms,
             options.now,
             options.before_commit,
-            options.allow_title_write,
-            allow_description_write,
+            SourceCapabilities {
+                edit_title: options.allow_title_write || fields.contains(&WriteField::Title),
+                edit_description: fields.contains(&WriteField::Description),
+                edit_priority: fields.contains(&WriteField::Priority),
+                ..SourceCapabilities::read_only()
+            },
             options.before_write_send,
         )
     }
@@ -124,8 +128,7 @@ impl TodoistAdapter {
         fresh_ms: i64,
         now: Clock,
         before_commit: Option<Hook>,
-        allow_title_write: bool,
-        allow_description_write: bool,
+        capabilities: SourceCapabilities,
         before_write_send: Option<Hook>,
     ) -> Self {
         Self {
@@ -134,8 +137,7 @@ impl TodoistAdapter {
                 fresh_ms,
                 now,
                 before_commit,
-                allow_title_write,
-                allow_description_write,
+                capabilities,
                 before_write_send,
                 accounts: Mutex::default(),
                 pulling: Mutex::default(),
@@ -160,7 +162,7 @@ impl SourceAdapter for TodoistAdapter {
             requires_url: false,
             default_url: Some(self.engine.endpoint.clone()),
             requires_explicit_account: true,
-            capabilities: self.engine.capabilities(),
+            capabilities: self.engine.capabilities,
         }
     }
 
@@ -512,7 +514,7 @@ impl TodoistConnection {
             }
             let new = advance.mirror.to_records()?;
             let (upserts, deletes) = record_changes(old, &new);
-            let caps = self.engine.capabilities();
+            let caps = self.engine.capabilities;
             let listed: Vec<_> = discovered(&advance.mirror, caps)
                 .iter()
                 .map(listing_record)
@@ -711,7 +713,7 @@ impl SourceConnection for TodoistConnection {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        self.engine.capabilities()
+        self.engine.capabilities
     }
 
     fn account_id(&self) -> Result<Option<String>, SourceError> {
@@ -732,7 +734,7 @@ impl SourceConnection for TodoistConnection {
             self.preview(&account)
         }
         .map_err(|err| self.source_error(&err))?;
-        let caps = self.engine.capabilities();
+        let caps = self.engine.capabilities;
         Ok(SourceDiscovery {
             projects: discovered(&mirror, caps),
             account: Some(account),
@@ -849,6 +851,7 @@ fn field_capability(field: WriteField) -> Capability {
     match field {
         WriteField::Title => Capability::EditTitle,
         WriteField::Description => Capability::EditDescription,
+        WriteField::Priority => Capability::EditPriority,
     }
 }
 
@@ -856,7 +859,18 @@ fn task_field_value(task: &Task, field: WriteField) -> &str {
     match field {
         WriteField::Title => &task.title,
         WriteField::Description => &task.body,
+        WriteField::Priority => task.priority.as_str(),
     }
+}
+
+fn check_known_priority(field: WriteField, task: &mirror::Task) -> Result<(), BackendError> {
+    if field == WriteField::Priority && projection::priority_name(task.priority).is_none() {
+        return Err(BackendError::Refused(format!(
+            "Todoist reports priority {}, which Cadet does not know; change it in Todoist first",
+            task.priority
+        )));
+    }
+    Ok(())
 }
 
 fn requested_field(set: &BTreeSet<String>) -> Result<Option<WriteField>, BackendError> {
@@ -869,15 +883,15 @@ fn requested_field(set: &BTreeSet<String>) -> Result<Option<WriteField>, Backend
     match set.iter().next().map(String::as_str) {
         Some("title") => Ok(Some(WriteField::Title)),
         Some("body") => Ok(Some(WriteField::Description)),
+        Some("priority") => Ok(Some(WriteField::Priority)),
         _ => Err(TodoistProject::unsupported(Capability::Edit.label())),
     }
 }
 
-fn non_text_fields_unchanged(before: &Task, after: &Task) -> bool {
+fn other_fields_unchanged(before: &Task, after: &Task) -> bool {
     before.uid == after.uid
         && before.state == after.state
         && before.due == after.due
-        && before.priority == after.priority
         && before.tags == after.tags
         && before.parent == after.parent
         && before.depends_on == after.depends_on
@@ -888,6 +902,7 @@ fn expected_field_value(options: &PutOptions, field: WriteField) -> Option<&str>
     match field {
         WriteField::Title => options.expected_title.as_deref(),
         WriteField::Description => options.expected_body.as_deref(),
+        WriteField::Priority => options.expected_priority.as_ref().map(Priority::as_str),
     }
 }
 
@@ -896,19 +911,18 @@ fn only_requested_field_may_differ(live: &Task, edited: &Task, req: WriteField) 
     match req {
         WriteField::Title => untouched.title.clone_from(&live.title),
         WriteField::Description => untouched.body.clone_from(&live.body),
+        WriteField::Priority => untouched.priority.clone_from(&live.priority),
     }
     revision(&untouched) == revision(live)
 }
 
 fn inferred_field(before: &Task, after: &Task) -> Result<Option<WriteField>, BackendError> {
-    if !non_text_fields_unchanged(before, after) {
-        return Err(TodoistProject::unsupported(Capability::Edit.label()));
-    }
-    match (before.title != after.title, before.body != after.body) {
-        (true, true) => Err(TodoistProject::unsupported(Capability::Edit.label())),
-        (true, false) => Ok(Some(WriteField::Title)),
-        (false, true) => Ok(Some(WriteField::Description)),
-        (false, false) => Ok(None),
+    let mut changed = WriteField::ALL
+        .into_iter()
+        .filter(|field| task_field_value(before, *field) != task_field_value(after, *field));
+    match (changed.next(), changed.next()) {
+        (field, None) if other_fields_unchanged(before, after) => Ok(field),
+        _ => Err(TodoistProject::unsupported(Capability::Edit.label())),
     }
 }
 
@@ -930,7 +944,7 @@ fn format_command_error(field: WriteField, err: &CommandError) -> String {
 
 impl SourceBackend for TodoistProject {
     fn source_capabilities(&self) -> SourceCapabilities {
-        self.conn.engine.capabilities()
+        self.conn.engine.capabilities
     }
 
     fn with_command(self: Box<Self>, _command: TaskUid) -> Box<dyn SourceBackend> {
@@ -960,7 +974,7 @@ impl SourceBackend for TodoistProject {
 
 impl Backend for TodoistProject {
     fn capabilities(&self) -> SourceCapabilities {
-        self.conn.engine.capabilities()
+        self.conn.engine.capabilities
     }
 
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
@@ -995,7 +1009,10 @@ impl Backend for TodoistProject {
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
         let caps = self.capabilities();
-        if !caps.supports(Capability::EditTitle) && !caps.supports(Capability::EditDescription) {
+        if !WriteField::ALL
+            .into_iter()
+            .any(|field| caps.supports(field_capability(field)))
+        {
             return Err(Self::unsupported("writing tasks"));
         }
         if options.create_new
@@ -1012,7 +1029,7 @@ impl Backend for TodoistProject {
             }
             if expected_field_value(&options, field).is_none() {
                 return Err(Self::unsupported(
-                    "Todoist edits without the expected current text",
+                    "Todoist edits without the expected current value",
                 ));
             }
         }
@@ -1096,8 +1113,10 @@ impl Backend for TodoistProject {
                 if !caps.supports(needed) {
                     return Err(Self::unsupported(needed.label()));
                 }
-                let live_value = task_field_value(&live_task, field);
+                check_known_priority(field, &mirror_task)?;
                 let desired_value = task_field_value(&task, field);
+                field.api_value(desired_value)?;
+                let live_value = task_field_value(&live_task, pending.field);
                 match evaluate_pending_retry(
                     &pending,
                     &RetryCheck {
@@ -1229,6 +1248,7 @@ impl Backend for TodoistProject {
                         field.label()
                     )));
                 }
+                check_known_priority(field, &mirror_task)?;
                 let live_value = task_field_value(&live_task, field);
                 let expected_value = expected_field_value(&options, field);
                 if field == WriteField::Description && expected_value.is_none() {

@@ -1,8 +1,11 @@
-use cadet_core::{BackendError, Capability, PutOptions, SourceCapabilities, Task};
+use cadet_core::{
+    BackendError, Capability, Priority, PutOptions, SourceCapabilities, Task, revision,
+};
 use cadet_registry::{Registry, SourceConfig};
 use cadet_sources::fixture_adapter::mock_server::MockResponse;
 use cadet_sources::todoist::check;
 use cadet_sources::todoist::fake::{FakeTodoist, item, project, with};
+use cadet_sources::todoist::writes::{WriteField, WriteState, pending_writes};
 use cadet_sources::{
     AdapterRegistry, SourceError, check_source_with_adapters, open_project_with_adapters,
     open_remote_with_adapters, refresh_source_with_adapters, remove_source,
@@ -10,6 +13,7 @@ use cadet_sources::{
 };
 use cadet_store_sqlite::{DiscoveryRecord, SavedListingCompleteness, SqliteIndex};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2847,4 +2851,439 @@ fn same_field_normalized_stale_edit_and_journal_error_fail_closed() {
         matches!(list_err, Err(BackendError::Io(ref msg)) if msg.contains("writes.sqlite3")),
         "expected Io error naming writes.sqlite3, got {list_err:?}"
     );
+}
+
+const PROVIDER_PRIORITIES: [(&str, u8); 4] = [("p4", 1), ("p3", 2), ("p2", 3), ("p1", 4)];
+
+fn priority_edit(task: &Task, priority: &str) -> (Task, PutOptions) {
+    let mut edited = task.clone();
+    edited.priority = Priority::from(priority.to_string());
+    let options = PutOptions {
+        set: BTreeSet::from(["priority".to_string()]),
+        expected_priority: Some(task.priority.clone()),
+        ..Default::default()
+    };
+    (edited, options)
+}
+
+fn put_priority(
+    backend: &dyn cadet_sources::SourceBackend,
+    task: &Task,
+    priority: &str,
+) -> Result<cadet_core::Revision, BackendError> {
+    let (edited, options) = priority_edit(task, priority);
+    backend.put(edited, Some(revision(task)), options)
+}
+
+fn cached_task(reg: &Registry, title: &str) -> Task {
+    SqliteIndex::open(&reg.index_path())
+        .unwrap()
+        .list_cached_tasks("todo/p-A")
+        .unwrap()
+        .into_iter()
+        .find(|task| task.title == title)
+        .unwrap()
+}
+
+#[test]
+fn every_priority_is_sent_as_its_provider_number_alone_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    fake.set_full("c1", rich_todoist_snapshot());
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    let adapters = fake.adapters_with_fields(0, &[WriteField::Priority], None);
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters, &|_| {}).unwrap();
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    let before = fake.raw_item("u-alpha", "t-rich").unwrap();
+
+    for (name, number) in PROVIDER_PRIORITIES {
+        fake.advance_clock(1_000);
+        let task = cached_task(&reg, "Rich scheduled task");
+        let written = put_priority(&*backend, &task, name).unwrap();
+
+        let sent = fake.take_write_commands();
+        assert_eq!(sent.len(), 1, "{name}");
+        assert_eq!(sent[0].command_type, "item_update");
+        assert_eq!(sent[0].args, json!({"id": "t-rich", "priority": number}));
+        let after = fake.raw_item("u-alpha", "t-rich").unwrap();
+        let expected = with(
+            before.clone(),
+            json!({"priority": number, "updated_at": after["updated_at"]}),
+        );
+        assert_eq!(after, expected, "{name}");
+        let shown = cached_task(&reg, "Rich scheduled task");
+        assert_eq!(shown.priority.as_str(), name);
+        assert_eq!(revision(&shown), written);
+        assert!(pending_writes(dir.path()).unwrap().is_empty());
+    }
+    assert_no_outbox_changes(dir.path());
+}
+
+#[test]
+fn a_priority_write_keeps_what_others_changed_after_the_preflight() {
+    let home = Home::started();
+    let fake = Arc::new(home.fake);
+    let remote = Arc::clone(&fake);
+    let adapters = fake.adapters_with_fields(
+        0,
+        &[WriteField::Priority],
+        once(move || {
+            remote.set_item_content("u-alpha", "t-04", "Pay rent  ");
+            remote.set_item_description("u-alpha", "t-04", "Line 1\r\n");
+        }),
+    );
+    let reg = Registry::load_from(home.dir.path().to_path_buf()).unwrap();
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters, &|_| {}).unwrap();
+    let task = cached_task(&reg, "Pay rent");
+    put_priority(&*open_todoist_backend(&reg, "p-A", &adapters), &task, "p1").unwrap();
+
+    let after = fake.raw_item("u-alpha", "t-04").unwrap();
+    assert_eq!(after["priority"], 4);
+    assert_eq!(after["content"], "Pay rent  ");
+    assert_eq!(after["description"], "Line 1\r\n");
+}
+
+#[test]
+fn a_priority_write_without_the_capability_asks_todoist_nothing() {
+    let home = Home::started();
+    let reg = home.reg();
+    let task = cached_task(&reg, "Pay rent");
+    let project = reg.source_project("todo", "p-A").unwrap();
+    for adapters in [
+        home.fake.adapters(),
+        home.fake.adapters_writable(),
+        home.fake.adapters_description_writable(),
+        home.fake.adapters_title_and_description_writable(),
+    ] {
+        home.refresh_with(&adapters).unwrap();
+        let backend = open_todoist_backend(&reg, "p-A", &adapters);
+        home.fake.take_asked();
+        let refused = require_project_capability_with_adapters(
+            &reg,
+            &project,
+            Capability::EditPriority,
+            &adapters,
+        );
+        assert!(matches!(refused, Err(SourceError::Unsupported(_))));
+        let refused = put_priority(&*backend, &task, "p1");
+        assert!(
+            matches!(refused, Err(BackendError::Unsupported { .. })),
+            "{refused:?}"
+        );
+        assert!(home.fake.take_asked().is_empty());
+    }
+    assert!(home.fake.take_write_commands().is_empty());
+}
+
+#[test]
+fn a_mixed_invalid_or_stale_priority_edit_changes_nothing() {
+    let home = Home::started();
+    let reg = home.reg();
+    let all = home.fake.adapters_with_fields(0, &WriteField::ALL, None);
+    home.refresh_with(&all).unwrap();
+    let backend = open_todoist_backend(&reg, "p-A", &all);
+    let task = cached_task(&reg, "Pay rent");
+    let before = home.fake.raw_item("u-alpha", "t-04").unwrap();
+    let rev = Some(revision(&task));
+
+    let (edited, options) = priority_edit(&task, "p1");
+    let with_title = Task {
+        title: "Mixed".into(),
+        ..edited.clone()
+    };
+    let with_tags = Task {
+        tags: vec!["mixed".into()],
+        ..edited.clone()
+    };
+    let named = |more: &str| PutOptions {
+        set: BTreeSet::from(["priority".to_string(), more.to_string()]),
+        expected_title: Some(task.title.clone()),
+        ..options.clone()
+    };
+    for (edit, options) in [
+        (with_title.clone(), named("title")),
+        (with_title.clone(), options.clone()),
+        (with_title, PutOptions::default()),
+        (with_tags.clone(), named("tags")),
+        (with_tags, PutOptions::default()),
+        (
+            edited.clone(),
+            PutOptions {
+                expected_priority: None,
+                ..options.clone()
+            },
+        ),
+    ] {
+        let refused = backend.put(edit, rev.clone(), options);
+        assert!(
+            matches!(refused, Err(BackendError::Unsupported { .. })),
+            "{refused:?}"
+        );
+    }
+
+    for invalid in ["P1", "p0", "p5", "4", "high", ""] {
+        let refused = put_priority(&*backend, &task, invalid);
+        assert!(
+            matches!(refused, Err(BackendError::Refused(_))),
+            "{invalid}: {refused:?}"
+        );
+    }
+
+    home.fake.advance_clock(1_000);
+    home.fake.set_item_priority("u-alpha", "t-04", 3);
+    assert!(matches!(
+        backend.put(edited, rev, options),
+        Err(BackendError::RevisionMismatch)
+    ));
+    assert!(home.fake.take_write_commands().is_empty());
+    assert!(pending_writes(home.dir.path()).unwrap().is_empty());
+    let after = home.fake.raw_item("u-alpha", "t-04").unwrap();
+    assert_eq!(
+        after,
+        with(
+            before,
+            json!({"priority": 3, "updated_at": after["updated_at"]})
+        )
+    );
+}
+
+#[test]
+fn a_priority_todoist_reports_outside_its_range_is_not_written_over() {
+    let home = Home::started();
+    let adapters = home
+        .fake
+        .adapters_with_fields(0, &[WriteField::Priority], None);
+    home.fake.set_item_priority("u-alpha", "t-04", 7);
+    home.refresh_with(&adapters).unwrap();
+    let reg = home.reg();
+    let task = cached_task(&reg, "Pay rent");
+    let backend = open_todoist_backend(&reg, "p-A", &adapters);
+    for name in ["p1", "p4"] {
+        let refused = put_priority(&*backend, &task, name);
+        assert!(
+            matches!(&refused, Err(BackendError::Refused(reason)) if reason.contains("priority 7")),
+            "{refused:?}"
+        );
+    }
+    assert!(home.fake.take_write_commands().is_empty());
+}
+
+#[test]
+fn a_priority_command_todoist_rejects_is_forgotten() {
+    let home = Home::started();
+    let adapters = home
+        .fake
+        .adapters_with_fields(0, &[WriteField::Priority], None);
+    home.refresh_with(&adapters).unwrap();
+    let reg = home.reg();
+    let task = cached_task(&reg, "Pay rent");
+    home.fake
+        .fail_next_write_status(json!({"error": "Forbidden", "error_code": 32, "http_code": 403}));
+    let refused = put_priority(&*open_todoist_backend(&reg, "p-A", &adapters), &task, "p1");
+    assert!(
+        matches!(&refused, Err(BackendError::Refused(reason)) if reason.contains("priority edit")),
+        "{refused:?}"
+    );
+    assert!(pending_writes(home.dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn a_lost_priority_reply_is_repeated_with_the_same_bytes_only_for_the_same_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTodoist::start(TOKEN, "u-alpha");
+    for (user, token) in [("u-alpha", "a1"), ("u-beta", "b1")] {
+        fake.set_user_full(
+            user,
+            token,
+            json!({
+                "projects": [project("p-A", "Home")],
+                "items": [item("t-01", "p-A", "Shared task")],
+            }),
+        );
+    }
+    save(dir.path(), &fake, "todo", "u-alpha");
+    let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+    let adapters = || fake.adapters_with_fields(0, &[WriteField::Priority], None);
+    refresh_source_with_adapters(&reg, "todo", NOW_MS, &adapters(), &|_| {}).unwrap();
+    let task = cached_task(&reg, "Shared task");
+
+    fake.lose_next_write_reply(false, false);
+    let lost = put_priority(
+        &*open_todoist_backend(&reg, "p-A", &adapters()),
+        &task,
+        "p1",
+    );
+    assert!(
+        matches!(lost, Err(BackendError::WriteUncertain(_))),
+        "{lost:?}"
+    );
+    let first = fake.take_write_commands();
+    let kept = pending_writes(dir.path()).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].field, WriteField::Priority);
+    assert_eq!(
+        (kept[0].base_value.as_str(), kept[0].target_value.as_str()),
+        ("p4", "p1")
+    );
+
+    let restarted = open_todoist_backend(&reg, "p-A", &adapters());
+    fake.answer_as("u-beta");
+    let rebound = put_priority(&*restarted, &task, "p1");
+    assert!(
+        matches!(rebound, Err(BackendError::Refused(_))),
+        "{rebound:?}"
+    );
+    assert!(fake.take_write_commands().is_empty());
+
+    fake.answer_as("u-alpha");
+    put_priority(&*restarted, &task, "p1").unwrap();
+    let second = fake.take_write_commands();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(fake.apply_count("u-alpha", "t-01"), 1);
+    assert_eq!(fake.raw_item("u-beta", "t-01").unwrap()["priority"], 1);
+    assert!(pending_writes(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn a_priority_that_changed_after_a_lost_reply_is_never_written_over() {
+    for (applied, remote) in [(true, None), (false, Some(2))] {
+        let home = Home::started();
+        let adapters = home
+            .fake
+            .adapters_with_fields(0, &[WriteField::Priority], None);
+        home.refresh_with(&adapters).unwrap();
+        let reg = home.reg();
+        let task = cached_task(&reg, "Pay rent");
+        let backend = open_todoist_backend(&reg, "p-A", &adapters);
+        home.fake.lose_next_write_reply(applied, false);
+        put_priority(&*backend, &task, "p1").unwrap_err();
+        home.fake.take_write_commands();
+        home.fake.advance_clock(1_000);
+        if let Some(number) = remote {
+            home.fake.set_item_priority("u-alpha", "t-04", number);
+        }
+
+        let blocked = put_priority(&*backend, &task, "p1");
+        assert!(
+            matches!(blocked, Err(BackendError::WriteUncertain(_))),
+            "{blocked:?}"
+        );
+        assert!(home.fake.take_write_commands().is_empty());
+        let kept = pending_writes(home.dir.path()).unwrap();
+        assert_eq!(kept[0].state, WriteState::NeedsReconciliation);
+        let shown = if applied { "p1" } else { "p3" };
+        assert_eq!(kept[0].observed_value.as_deref(), Some(shown));
+    }
+}
+
+#[test]
+fn a_pending_edit_survives_an_edit_of_another_field_and_can_still_be_repeated() {
+    let edit = |task: &Task, field: WriteField| {
+        let mut edited = task.clone();
+        let mut options = PutOptions::default();
+        match field {
+            WriteField::Title => {
+                edited.title = "Pending title".into();
+                options.expected_title = Some(task.title.clone());
+                options.set.insert("title".into());
+            }
+            WriteField::Description => {
+                edited.body = "Pending\r\nbody".into();
+                options.expected_body = Some(task.body.clone());
+                options.set.insert("body".into());
+            }
+            WriteField::Priority => return priority_edit(task, "p2"),
+        }
+        (edited, options)
+    };
+    for (pending, other) in [
+        (WriteField::Title, WriteField::Priority),
+        (WriteField::Description, WriteField::Priority),
+        (WriteField::Priority, WriteField::Title),
+        (WriteField::Priority, WriteField::Description),
+    ] {
+        let home = Home::started();
+        let adapters = || home.fake.adapters_with_fields(0, &WriteField::ALL, None);
+        home.refresh_with(&adapters()).unwrap();
+        let reg = home.reg();
+        let task = cached_task(&reg, "Pay rent");
+        let rev = Some(revision(&task));
+        let put = |field| {
+            let (edited, options) = edit(&task, field);
+            open_todoist_backend(&reg, "p-A", &adapters()).put(edited, rev.clone(), options)
+        };
+        home.fake.lose_next_write_reply(false, false);
+        put(pending).unwrap_err();
+        let first = home.fake.take_write_commands();
+        let kept = pending_writes(home.dir.path()).unwrap();
+
+        let blocked = put(other);
+        assert!(
+            matches!(blocked, Err(BackendError::WriteUncertain(_))),
+            "{pending:?}: {blocked:?}"
+        );
+        assert!(home.fake.take_write_commands().is_empty());
+        assert_eq!(pending_writes(home.dir.path()).unwrap(), kept);
+
+        put(pending).unwrap();
+        let second = home.fake.take_write_commands();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].raw_body, first[0].raw_body, "{pending:?}");
+        assert!(pending_writes(home.dir.path()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_pending_edit_that_needs_a_decision_keeps_its_own_field_when_another_is_edited() {
+    let home = Home::started();
+    let adapters = || home.fake.adapters_with_fields(0, &WriteField::ALL, None);
+    home.refresh_with(&adapters()).unwrap();
+    let reg = home.reg();
+    let task = cached_task(&reg, "Pay rent");
+    home.fake.lose_next_write_reply(false, false);
+    put_priority(
+        &*open_todoist_backend(&reg, "p-A", &adapters()),
+        &task,
+        "p1",
+    )
+    .unwrap_err();
+    home.fake.advance_clock(1_000);
+    home.fake.set_item_priority("u-alpha", "t-04", 3);
+    put_priority(
+        &*open_todoist_backend(&reg, "p-A", &adapters()),
+        &task,
+        "p1",
+    )
+    .unwrap_err();
+    let decided = pending_writes(home.dir.path()).unwrap();
+    assert_eq!(decided[0].state, WriteState::NeedsReconciliation);
+    home.fake.take_write_commands();
+
+    let live = cached_task(&reg, "Pay rent");
+    let retitled = Task {
+        title: "Another field".into(),
+        ..live.clone()
+    };
+    let blocked = open_todoist_backend(&reg, "p-A", &adapters()).put(
+        retitled,
+        Some(revision(&live)),
+        PutOptions {
+            set: BTreeSet::from(["title".to_string()]),
+            expected_title: Some(live.title.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(blocked, Err(BackendError::WriteUncertain(_))),
+        "{blocked:?}"
+    );
+    assert!(home.fake.take_write_commands().is_empty());
+
+    let kept = pending_writes(home.dir.path()).unwrap();
+    assert_eq!(kept[0].field, WriteField::Priority);
+    assert_eq!(kept[0].command_json, decided[0].command_json);
+    assert_eq!(kept[0].target_value, "p1");
+    assert_eq!(kept[0].observed_value.as_deref(), Some("p2"));
 }

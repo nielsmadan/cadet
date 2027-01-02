@@ -414,7 +414,7 @@ fn cli_runs_cadet_and_fixture_side_by_side_and_gates_writes_with_zero_requests()
                 "FIX-1",
                 "priority=high",
             ],
-            Some(Capability::Edit),
+            Some(Capability::EditPriority),
         ),
         (
             vec!["--project", "readonly/alpha", "mv", "FIX-1", "doing"],
@@ -1446,7 +1446,7 @@ fn cli_claim_and_release_succeed_with_claim_and_change_state_without_edit_capabi
     assert!(
         blocked_edit
             .stderr
-            .contains("does not support editing tasks"),
+            .contains("does not support editing task priorities"),
         "{}",
         blocked_edit.stderr
     );

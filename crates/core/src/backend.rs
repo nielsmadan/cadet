@@ -2,7 +2,8 @@ use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
 use crate::model::{
-    RemoteTransferLookup, Task, TaskKey, TaskUid, TransferExtra, TransferRecord, TransferRecords,
+    Priority, RemoteTransferLookup, Task, TaskKey, TaskUid, TransferExtra, TransferRecord,
+    TransferRecords,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -54,6 +55,7 @@ pub enum Capability {
     Edit,
     EditTitle,
     EditDescription,
+    EditPriority,
     Delete,
     ChangeState,
     ChangeParent,
@@ -72,6 +74,7 @@ impl Capability {
             Self::Edit => "editing tasks",
             Self::EditTitle => "editing task titles",
             Self::EditDescription => "editing task descriptions",
+            Self::EditPriority => "editing task priorities",
             Self::Delete => "deleting tasks",
             Self::ChangeState => "changing task state",
             Self::ChangeParent => "changing task parent",
@@ -90,6 +93,7 @@ impl Capability {
             Self::Edit => "edit",
             Self::EditTitle => "edit_title",
             Self::EditDescription => "edit_description",
+            Self::EditPriority => "edit_priority",
             Self::Delete => "delete",
             Self::ChangeState => "change_state",
             Self::ChangeParent => "change_parent",
@@ -108,6 +112,7 @@ impl Capability {
             "edit" => Some(Self::Edit),
             "edit_title" => Some(Self::EditTitle),
             "edit_description" => Some(Self::EditDescription),
+            "edit_priority" => Some(Self::EditPriority),
             "delete" => Some(Self::Delete),
             "change_state" => Some(Self::ChangeState),
             "change_parent" => Some(Self::ChangeParent),
@@ -128,6 +133,7 @@ pub struct SourceCapabilities {
     pub edit: bool,
     pub edit_title: bool,
     pub edit_description: bool,
+    pub edit_priority: bool,
     pub delete: bool,
     pub change_state: bool,
     pub change_parent: bool,
@@ -146,6 +152,7 @@ impl SourceCapabilities {
             edit: false,
             edit_title: false,
             edit_description: false,
+            edit_priority: false,
             delete: false,
             change_state: false,
             change_parent: false,
@@ -164,6 +171,7 @@ impl SourceCapabilities {
             edit: true,
             edit_title: false,
             edit_description: false,
+            edit_priority: false,
             delete: true,
             change_state: true,
             change_parent: true,
@@ -182,6 +190,7 @@ impl SourceCapabilities {
             Capability::Edit => self.edit,
             Capability::EditTitle => self.edit || self.edit_title,
             Capability::EditDescription => self.edit || self.edit_description,
+            Capability::EditPriority => self.edit || self.edit_priority,
             Capability::Delete => self.delete,
             Capability::ChangeState => self.change_state,
             Capability::ChangeParent => self.change_parent,
@@ -199,6 +208,7 @@ impl SourceCapabilities {
             || self.edit
             || self.edit_title
             || self.edit_description
+            || self.edit_priority
             || self.delete
             || self.change_state
             || self.change_parent
@@ -219,11 +229,14 @@ impl SourceCapabilities {
             !edit && (self.edit || self.edit_title) && (other.edit || other.edit_title);
         let edit_description =
             !edit && (self.edit || self.edit_description) && (other.edit || other.edit_description);
+        let edit_priority =
+            !edit && (self.edit || self.edit_priority) && (other.edit || other.edit_priority);
         Self {
             create: self.create && other.create,
             edit,
             edit_title,
             edit_description,
+            edit_priority,
             delete: self.delete && other.delete,
             change_state: self.change_state && other.change_state,
             change_parent: self.change_parent && other.change_parent,
@@ -242,6 +255,7 @@ impl SourceCapabilities {
             Capability::Edit,
             Capability::EditTitle,
             Capability::EditDescription,
+            Capability::EditPriority,
             Capability::Delete,
             Capability::ChangeState,
             Capability::ChangeParent,
@@ -257,6 +271,7 @@ impl SourceCapabilities {
             .filter(|cap| match **cap {
                 Capability::EditTitle => self.edit_title && !self.edit,
                 Capability::EditDescription => self.edit_description && !self.edit,
+                Capability::EditPriority => self.edit_priority && !self.edit,
                 other => self.supports(other),
             })
             .map(Capability::token)
@@ -288,6 +303,7 @@ impl SourceCapabilities {
                 Capability::Edit => caps.edit = true,
                 Capability::EditTitle => caps.edit_title = true,
                 Capability::EditDescription => caps.edit_description = true,
+                Capability::EditPriority => caps.edit_priority = true,
                 Capability::Delete => caps.delete = true,
                 Capability::ChangeState => caps.change_state = true,
                 Capability::ChangeParent => caps.change_parent = true,
@@ -302,6 +318,7 @@ impl SourceCapabilities {
         if caps.edit {
             caps.edit_title = false;
             caps.edit_description = false;
+            caps.edit_priority = false;
         }
         Some(caps)
     }
@@ -402,6 +419,7 @@ pub struct PutOptions {
     pub set: BTreeSet<String>,
     pub expected_title: Option<String>,
     pub expected_body: Option<String>,
+    pub expected_priority: Option<Priority>,
     pub operation: WriteOperation,
     pub create_new: bool,
     pub transfer_from: Option<String>,
@@ -843,6 +861,31 @@ mod tests {
         assert_eq!(title_and_desc.intersect(&desc_only), desc_only);
         assert_eq!(
             SourceCapabilities::decode_token("v1:edit,edit_description"),
+            Some(edit_only)
+        );
+        let priority_only = SourceCapabilities {
+            edit_priority: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(priority_only.encode_token(), "v1:edit_priority");
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit_priority"),
+            Some(priority_only)
+        );
+        assert!(priority_only.supports(Capability::EditPriority));
+        assert!(!priority_only.supports(Capability::EditTitle));
+        assert!(!priority_only.supports(Capability::EditDescription));
+        assert!(!priority_only.supports(Capability::Edit));
+        assert!(priority_only.any_write());
+        assert!(!title_and_desc.supports(Capability::EditPriority));
+        assert!(edit_only.supports(Capability::EditPriority));
+        assert_eq!(edit_only.intersect(&priority_only), priority_only);
+        assert_eq!(
+            title_and_desc.intersect(&priority_only),
+            SourceCapabilities::read_only()
+        );
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit,edit_priority"),
             Some(edit_only)
         );
         assert_eq!(

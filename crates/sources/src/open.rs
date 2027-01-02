@@ -724,6 +724,7 @@ impl Backend for ScopedCapabilitiesBackend {
                     if !(caps.edit
                         || caps.edit_title
                         || caps.edit_description
+                        || caps.edit_priority
                         || caps.change_state
                         || caps.change_parent
                         || caps.change_dependencies

@@ -3,6 +3,7 @@ use cadet_registry::Registry;
 use cadet_sources::credentials;
 use cadet_sources::fixture_adapter::mock_server::MockResponse;
 use cadet_sources::todoist::fake::{FakeTodoist, START_MS, item, project};
+use cadet_sources::todoist::writes::WriteField;
 use cadet_sources::todoist::{TestOptions, TodoistAdapter};
 use cadet_sources::{AdapterRegistry, SourceAdapter};
 use serde_json::{Value, json};
@@ -1000,4 +1001,140 @@ fn cli_todoist_description_edit_preserves_exact_text_clears_guards_mixed_and_rec
         fake.raw_item("u-alpha", "t-ord").unwrap()["description"],
         "a\r\n"
     );
+}
+
+struct PriorityHome {
+    dir: tempfile::TempDir,
+    fake: FakeTodoist,
+    task: String,
+    adapters: AdapterRegistry,
+}
+
+impl PriorityHome {
+    fn new(fields: &[WriteField]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+        fake.first_snapshot();
+        save_token(dir.path(), "todo", &fake, None, ALPHA_TOKEN);
+        let adapters = fake.adapters_with_fields(0, fields, None);
+        let add = ["source", "add", "todo", "--type", "todoist"];
+        ok(dir.path(), &add, &adapters);
+        let tasks = list(dir.path(), "todo/p-A", &adapters);
+        let key = named(&tasks, "Pay rent").unwrap()["key"].as_str().unwrap();
+        let task = format!("todo/p-A/{key}");
+        fake.take_asked();
+        Self {
+            dir,
+            fake,
+            task,
+            adapters,
+        }
+    }
+
+    fn set(&self, assignments: &[&str]) -> CliRunResult {
+        let args: Vec<&str> = ["set", self.task.as_str()]
+            .into_iter()
+            .chain(assignments.iter().copied())
+            .collect();
+        run(self.dir.path(), &args, &self.adapters)
+    }
+
+    fn shown_priority(&self) -> String {
+        let tasks = list(self.dir.path(), "todo/p-A", &self.adapters);
+        named(&tasks, "Pay rent").unwrap()["priority"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+#[test]
+fn set_sends_each_priority_as_its_provider_number_alone() {
+    let home = PriorityHome::new(&[WriteField::Priority]);
+    for (name, number) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
+        home.fake.advance_clock(1_000);
+        let set = home.set(&[&format!("priority={name}")]);
+        assert!(set.ok, "{name}: {}", set.stderr);
+        let sent = home.fake.take_write_commands();
+        assert_eq!(sent.len(), 1, "{name}");
+        assert_eq!(sent[0].args, json!({"id": "t-04", "priority": number}));
+        assert_eq!(home.shown_priority(), name);
+    }
+}
+
+#[test]
+fn set_refuses_a_priority_the_source_cannot_write_without_a_request() {
+    for fields in [
+        &[][..],
+        &[WriteField::Title],
+        &[WriteField::Description],
+        &[WriteField::Title, WriteField::Description],
+    ] {
+        let home = PriorityHome::new(fields);
+        let refused = home.set(&["priority=p1"]);
+        assert!(!refused.ok, "{fields:?}");
+        assert!(
+            refused.stderr.contains("does not support") || refused.stderr.contains("read-only"),
+            "{}",
+            refused.stderr
+        );
+        assert!(home.fake.take_asked().is_empty());
+    }
+}
+
+#[test]
+fn set_refuses_mixed_and_unknown_priority_values_without_a_write() {
+    let home = PriorityHome::new(&WriteField::ALL);
+    let before = home.fake.raw_item("u-alpha", "t-04").unwrap();
+    for mixed in [
+        ["priority=p1", "title=Mixed"],
+        ["body=Mixed", "priority=p1"],
+        ["priority=p1", "tags=mixed"],
+        ["state=done", "priority=p1"],
+    ] {
+        let refused = home.set(&mixed);
+        assert!(!refused.ok, "{mixed:?}");
+        assert!(
+            refused.stderr.contains("does not support"),
+            "{}",
+            refused.stderr
+        );
+    }
+    for unknown in ["priority=p0", "priority=p5", "priority=4", "priority=high"] {
+        let refused = home.set(&[unknown]);
+        assert!(!refused.ok, "{unknown}");
+        assert!(refused.stderr.contains("p1"), "{}", refused.stderr);
+    }
+    assert!(home.fake.take_write_commands().is_empty());
+    assert_eq!(home.fake.raw_item("u-alpha", "t-04").unwrap(), before);
+}
+
+#[test]
+fn set_repeats_a_priority_whose_reply_was_lost_until_somebody_else_changes_it() {
+    let home = PriorityHome::new(&[WriteField::Priority]);
+    let set = |name: &str| home.set(&[&format!("priority={name}")]);
+    home.fake.lose_next_write_reply(false, false);
+    assert!(!set("p1").ok);
+    let first = home.fake.take_write_commands();
+    let again = set("p1");
+    assert!(again.ok, "{}", again.stderr);
+    let second = home.fake.take_write_commands();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(home.fake.apply_count("u-alpha", "t-04"), 1);
+
+    home.fake.lose_next_write_reply(false, false);
+    assert!(!set("p2").ok);
+    home.fake.take_write_commands();
+    home.fake.advance_clock(1_000);
+    home.fake.set_item_priority("u-alpha", "t-04", 2);
+    let blocked = set("p2");
+    assert!(!blocked.ok);
+    assert!(
+        blocked.stderr.contains("changed after an uncertain write"),
+        "{}",
+        blocked.stderr
+    );
+    assert!(home.fake.take_write_commands().is_empty());
+    assert_eq!(home.shown_priority(), "p3");
 }

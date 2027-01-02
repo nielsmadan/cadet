@@ -112,24 +112,10 @@ impl TaskChanges {
         .collect()
     }
 
-    pub fn is_title_only(&self) -> bool {
-        self.title.is_some()
-            && self.state.is_none()
-            && self.due.is_none()
-            && self.priority.is_none()
-            && self.tags.is_none()
-            && self.body.is_none()
-            && self.fields.is_empty()
-    }
-
-    pub fn is_description_only(&self) -> bool {
-        self.body.is_some()
-            && self.title.is_none()
-            && self.state.is_none()
-            && self.due.is_none()
-            && self.priority.is_none()
-            && self.tags.is_none()
-            && self.fields.is_empty()
+    // What these changes need beside `ChangeState`: one field alone its own right, a mix `Edit`.
+    pub fn edit_capability(&self) -> Option<Capability> {
+        let named = self.named();
+        edit_capability_for(named.iter().map(String::as_str))
     }
 
     fn is_empty(&self) -> bool {
@@ -142,15 +128,6 @@ impl TaskChanges {
             && self.fields.is_empty()
     }
 
-    fn has_non_state_edits(&self) -> bool {
-        self.title.is_some()
-            || self.due.is_some()
-            || self.priority.is_some()
-            || self.tags.is_some()
-            || self.body.is_some()
-            || !self.fields.is_empty()
-    }
-
     fn has_non_state_edits_ignoring_owner(&self) -> bool {
         self.title.is_some()
             || self.due.is_some()
@@ -158,6 +135,18 @@ impl TaskChanges {
             || self.tags.is_some()
             || self.body.is_some()
             || self.fields.keys().any(|k| k != "owner")
+    }
+}
+
+pub fn edit_capability_for<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Capability> {
+    let names: BTreeSet<&str> = names.into_iter().collect();
+    let mut names = names.into_iter();
+    match (names.next(), names.next()) {
+        (None | Some("state"), None) => None,
+        (Some("title"), None) => Some(Capability::EditTitle),
+        (Some("body"), None) => Some(Capability::EditDescription),
+        (Some("priority"), None) => Some(Capability::EditPriority),
+        _ => Some(Capability::Edit),
     }
 }
 
@@ -1213,12 +1202,8 @@ impl App {
         if changes.state.is_some() {
             self.require_capability(Capability::ChangeState)?;
         }
-        if changes.is_title_only() {
-            self.require_capability(Capability::EditTitle)?;
-        } else if changes.is_description_only() {
-            self.require_capability(Capability::EditDescription)?;
-        } else if changes.has_non_state_edits() {
-            self.require_capability(Capability::Edit)?;
+        if let Some(needed) = changes.edit_capability() {
+            self.require_capability(needed)?;
         }
         let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
         if &revision(&task) != expected_revision {
@@ -1279,17 +1264,17 @@ impl App {
         } else if changes.state.is_some() {
             self.require_capability(Capability::ChangeState)?;
         }
-        let needs_edit = if ownership_with_state {
-            changes.has_non_state_edits_ignoring_owner()
+        let needed = if ownership_with_state {
+            changes
+                .has_non_state_edits_ignoring_owner()
+                .then_some(Capability::Edit)
+        } else if ownership {
+            changes.edit_capability().map(|_| Capability::Edit)
         } else {
-            changes.has_non_state_edits()
+            changes.edit_capability()
         };
-        if !ownership && changes.is_title_only() {
-            self.require_capability(Capability::EditTitle)?;
-        } else if !ownership && changes.is_description_only() {
-            self.require_capability(Capability::EditDescription)?;
-        } else if needs_edit {
-            self.require_capability(Capability::Edit)?;
+        if let Some(needed) = needed {
+            self.require_capability(needed)?;
         }
 
         let cfg = self.backend.load_project()?;
@@ -1389,6 +1374,10 @@ impl App {
         let set = changes.named();
         let expected_title = changes.title.is_some().then(|| previous.title.clone());
         let expected_body = changes.body.is_some().then(|| previous.body.clone());
+        let expected_priority = changes
+            .priority
+            .is_some()
+            .then(|| previous.priority.clone());
 
         changes.apply_to(&mut task);
         task.updated = Self::now();
@@ -1424,6 +1413,7 @@ impl App {
                 set,
                 expected_title,
                 expected_body,
+                expected_priority,
                 operation,
                 allow_open_sub_tasks,
                 ..Default::default()

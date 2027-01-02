@@ -233,6 +233,7 @@ fn a_priority_set_just_before_the_window_closes_is_kept(cx: &mut TestAppContext)
     shared.desk.act(|w, window, cx| {
         let command = WindowCommand::SetTaskPriority {
             task: task.clone(),
+            seen: vec![Priority::Normal],
             priority: Priority::High,
         };
         w.dispatch_window_command(command, Some(window), cx);
@@ -242,6 +243,27 @@ fn a_priority_set_just_before_the_window_closes_is_kept(cx: &mut TestAppContext)
     cx.quit();
 
     assert_eq!(shared.stored(OWN, &task).priority, Priority::High);
+}
+
+#[gpui::test]
+fn a_priority_replaces_what_another_program_set_on_a_fully_editable_project(
+    cx: &mut TestAppContext,
+) {
+    let mut shared = Shared::open(cx);
+    let task = shared.open_task(SHELF);
+    let (service, id) = writer(&shared.machines, SHELF);
+    let theirs = TaskChanges {
+        priority: Some(Priority::High),
+        ..Default::default()
+    };
+    service
+        .change_task(id, &task.uid, theirs, &Default::default(), today())
+        .unwrap();
+    shared.desk.act(|w, _, cx| {
+        w.request_priority_change(task.clone(), vec![Priority::Normal], Priority::Low, cx);
+    });
+    shared.settle();
+    assert_eq!(shared.stored(SHELF, &task).priority, Priority::Low);
 }
 
 #[gpui::test]
@@ -276,6 +298,7 @@ fn a_body_typed_while_another_program_wrote_one_does_not_replace_it(cx: &mut Tes
         ("priority: high", |shared, task| {
             let command = WindowCommand::SetTaskPriority {
                 task: task.clone(),
+                seen: vec![Priority::Normal],
                 priority: Priority::High,
             };
             shared
