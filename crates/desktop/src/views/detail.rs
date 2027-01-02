@@ -1780,6 +1780,7 @@ pub struct DetailViewProps<'a> {
     pub model: &'a crate::state::AppModel,
     pub task_ref: &'a TaskRef,
     pub editor: Option<&'a DetailEditorState>,
+    pub load_error: Option<&'a str>,
     pub project_tasks: &'a [TaskRow],
     pub today: jiff::civil::Date,
     // Why the task cannot be changed right now, as a banner.
@@ -1799,6 +1800,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         model,
         task_ref,
         editor,
+        load_error,
         project_tasks,
         today,
         blocked,
@@ -1812,7 +1814,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
     let rights = model.detail_rights(&task_ref.project_id);
 
     let Some(editor) = editor else {
-        return render_loading_detail(task_ref, palette, shortcuts, weak, cx);
+        return render_loading_detail(task_ref, load_error, palette, shortcuts, weak, cx);
     };
 
     let pane_width = f32::from(pane_size.width);
@@ -1958,11 +1960,91 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
 
 fn render_loading_detail(
     task_ref: &TaskRef,
+    load_error: Option<&str>,
     palette: &CadetPalette,
     shortcuts: &ShortcutRuntime,
     weak: WeakEntity<CadetWindow>,
     cx: &App,
 ) -> AnyElement {
+    let weak_retry = weak.clone();
+    let body = match load_error {
+        Some(message) => div()
+            .p(px(32.))
+            .child(
+                v_flex()
+                    .id("detail-load-error")
+                    .debug_selector(|| "detail-load-error".to_string())
+                    .role(Role::Region)
+                    .aria_label("Task load error")
+                    .max_w(px(520.))
+                    .p(px(16.))
+                    .gap(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(palette.danger.alpha(0.35))
+                    .bg(palette
+                        .danger
+                        .alpha(if palette.is_dark { 0.1 } else { 0.06 }))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(svg_icon("icons/triangle-alert.svg", 15., palette.danger))
+                            .child(
+                                accessible_heading(
+                                    "detail-load-error-heading",
+                                    2,
+                                    "Could not load task",
+                                )
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary),
+                            ),
+                    )
+                    .child(
+                        live_alert("detail-load-error-message", message.to_string())
+                            .whitespace_normal()
+                            .text_size(px(13.))
+                            .text_color(palette.text_secondary),
+                    )
+                    .child(
+                        h_flex().pt(px(2.)).gap(px(8.)).items_center().child(
+                            accessible_button(
+                                h_flex()
+                                    .id("detail-load-retry-btn")
+                                    .debug_selector(|| "detail-load-retry-btn".to_string()),
+                                "Retry loading task",
+                                true,
+                                palette,
+                                move |window, cx| {
+                                    let _ = weak_retry.update(cx, |this, cx| {
+                                        this.retry_detail_load(window, cx);
+                                    });
+                                },
+                            )
+                            .h(px(26.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .bg(palette.surface_elevated)
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child("Retry"),
+                        ),
+                    ),
+            )
+            .into_any_element(),
+        None => live_status("detail-loading-status", "Loading task…")
+            .p(px(32.))
+            .text_size(px(13.))
+            .text_color(palette.text_muted)
+            .into_any_element(),
+    };
     v_flex()
         .flex_1()
         .min_w_0()
@@ -2006,12 +2088,7 @@ fn render_loading_detail(
                         )),
                 ),
         )
-        .child(
-            live_status("detail-loading-status", "Loading task…")
-                .p(px(32.))
-                .text_size(px(13.))
-                .text_color(palette.text_muted),
-        )
+        .child(body)
         .into_any_element()
 }
 
