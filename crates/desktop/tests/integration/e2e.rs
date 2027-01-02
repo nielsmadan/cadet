@@ -240,10 +240,11 @@ fn command_palette_filters_jumps_project_and_executes_state_change(cx: &mut Test
 
     wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
         win.read_with(vcx, |w, _| {
-            w.model()
-                .project_snapshot("db")
-                .and_then(|p| p.tasks.first())
-                .is_some_and(|t| t.summary.state == "doing")
+            w.active_requests() == 0
+                && w.model()
+                    .project_snapshot("db")
+                    .and_then(|p| p.tasks.first())
+                    .is_some_and(|t| t.summary.state == "doing")
         })
     });
 
