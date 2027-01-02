@@ -354,11 +354,9 @@ impl WriteJournal {
         let db_path = dir.join(DB_NAME);
         let mut conn = Connection::open(&db_path).map_err(sqlite_err)?;
         set_private_file(&db_path)?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(sqlite_err)?;
+        cadet_store_sqlite::enable_wal(&conn, Duration::from_secs(5)).map_err(sqlite_err)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+            "PRAGMA synchronous = FULL;
              PRAGMA secure_delete = ON;",
         )
         .map_err(sqlite_err)?;
@@ -1162,12 +1160,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let todoist_dir = dir.path().join("todoist");
-        std::fs::create_dir_all(&todoist_dir).unwrap();
-        let db_path = todoist_dir.join(DB_NAME);
+    fn write_legacy_journal(home: &Path) -> (&'static str, String) {
+        let db_path = WriteJournal::db_path(home);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let uuid = "11111111-2222-4333-8444-555555555555";
         let cmd_json =
             item_update_command_json(WriteField::Title, uuid, "t-01", "Legacy new").unwrap();
@@ -1202,7 +1197,83 @@ mod tests {
             params![binding, uid.as_str(), uuid, cmd_json],
         )
         .unwrap();
-        drop(conn);
+        (binding, cmd_json)
+    }
+
+    fn open_concurrently(home: &Path) -> Vec<Vec<PendingWrite>> {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let journal = WriteJournal::open(home).unwrap();
+                        let pragma = |name: &str| -> String {
+                            journal
+                                .conn
+                                .query_row(
+                                    &format!("SELECT CAST({name} AS TEXT) FROM pragma_{name}"),
+                                    [],
+                                    |row| row.get(0),
+                                )
+                                .unwrap()
+                        };
+                        assert_eq!(pragma("journal_mode"), "wal");
+                        assert_eq!(pragma("synchronous"), "2");
+                        assert_eq!(pragma("secure_delete"), "1");
+                        journal.list_all().unwrap()
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_missing_journal_succeed() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(open_concurrently(dir.path()), vec![Vec::new(); 8]);
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_legacy_journal_read_the_same_intact_row() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            let (binding, command_json) = write_legacy_journal(dir.path());
+            let legacy = PendingWrite {
+                binding_key: binding.into(),
+                task_uid: TaskUid::derived(&["test", "t-01"]).as_str().into(),
+                account_id: "u-alpha".into(),
+                source: "todo".into(),
+                project_id: "p-A".into(),
+                provider_task_id: "t-01".into(),
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                field: WriteField::Title,
+                base_value: "Legacy old".into(),
+                base_revision: "rev-1".into(),
+                target_value: "Legacy new".into(),
+                command_json,
+                earliest_send_ms: 1000,
+                last_synced_ms: 2000,
+                state: WriteState::Uncertain,
+                reason: Some("lost".into()),
+                observed_value: None,
+                observed_revision: None,
+            };
+            assert_eq!(open_concurrently(dir.path()), vec![vec![legacy]; 8]);
+        }
+    }
+
+    #[test]
+    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binding, cmd_json) = write_legacy_journal(dir.path());
+        let db_path = WriteJournal::db_path(dir.path());
 
         {
             let mut conn = Connection::open(&db_path).unwrap();
