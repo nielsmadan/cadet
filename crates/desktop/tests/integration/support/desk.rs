@@ -286,6 +286,12 @@ impl Desk {
         });
     }
 
+    pub fn wait_control_gone(&mut self, id: &str) {
+        self.wait_until(&format!("`{id}` to go"), Duration::from_secs(25), |desk| {
+            desk.control_bounds(id).is_none()
+        });
+    }
+
     pub fn click(&mut self, id: &str) {
         let bounds = self.control_bounds(id).expect(id);
         self.cx
