@@ -1800,6 +1800,35 @@ fn bracket_tags_conflict_with_set_tags() {
 }
 
 #[test]
+fn a_new_tag_list_replaces_a_handwritten_tag_with_a_comma() {
+    let h = project_harness();
+    h.cadet(&["add", "Hand edited", "--tag", "home"])
+        .assert()
+        .success();
+    let path = h.vault.path().join("hand-edited.md");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    for (list, tags) in [("tags=home,new", &["home", "new"][..]), ("tags=,", &[])] {
+        let by_hand = with_tags_line(&raw, r#"tags: ["a, b", home]"#);
+        std::fs::write(&path, by_hand).unwrap();
+        h.cadet(&["set", "T-1", list]).assert().success();
+        let shown: serde_json::Value =
+            serde_json::from_str(&stdout_of(h.cadet(&["show", "T-1", "--json"]))).unwrap();
+        assert_eq!(shown["task"]["tags"], serde_json::json!(tags), "{list}");
+    }
+}
+
+fn with_tags_line(raw: &str, tags: &str) -> String {
+    let start = raw.find("tags:").unwrap();
+    let rest = &raw[start..];
+    let end = rest
+        .match_indices('\n')
+        .map(|(at, _)| at + 1)
+        .find(|at| !rest[*at..].starts_with([' ', '-']) || rest[*at..].starts_with("---"))
+        .unwrap();
+    format!("{}{tags}\n{}", &raw[..start], &rest[end..])
+}
+
+#[test]
 fn literal_disables_all_title_shorthand() {
     let h = project_harness();
     h.cadet(&[

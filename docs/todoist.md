@@ -48,9 +48,26 @@ If Todoist asks Cadet to slow down, no process sends a request for that account 
 
 What is missing or uncertain is in [limitations.md](limitations.md#todoist).
 
+## Labels as tags
+
+Real sources are read-only, so these rules apply only to the synthetic test adapter for now. A task's labels are its tags, and the usual tag controls edit them: `cadet set <key> tags=…` and, in `cadet-desktop`, `T`, the picker and the `x` on a tag. An edit of the labels changes nothing else on the task, and cannot be combined with a change to another field.
+
+```bash
+cadet set todo/p-A/HOME-3 tags=home,errand   # exactly these two
+cadet set todo/p-A/HOME-3 tags=              # none
+```
+
+- Names are kept exactly as Todoist sends them: Cadet treats `Home` and `home` as two labels, and also `home` and `home` with a space after it.
+- Labels are a set. Another order or a repeated name is no change and sends nothing. A write keeps Todoist's order for the labels that stay, adds new ones at the end and sends each name once.
+- A comma-separated list cannot name a label that holds a comma or starts or ends with a space. While a task has such a label, `tags=` with a list is refused, because it would split or drop that label. `tags=` without a value still removes all labels, and `tags=,` is refused. `cadet-desktop` keeps such a label and can remove it, but a name typed there follows the same rule.
+- `cadet set` replaces the whole list. `cadet-desktop` applies what was added and removed to the labels it has just read, so a label somebody else added before that stays. Todoist only takes full lists, so one added in the moment of sending is lost.
+- After a lost reply, repeating the same edit sends the same command again, also after a restart. If the labels changed in between, or already show the result, Cadet stops and reports it.
+
+Label definitions, such as colours, names and order in Todoist's label list, are not managed.
+
 ## Checking against a real account
 
-`just check` uses only synthetic data. It also exercises single-field title, description and priority edits against a local fake server (keeping exact text including line breaks, clearing with empty text, sending `p1` to `p4` as Todoist's `4` to `1`, rejecting stale, mixed or invalid edits, retrying lost replies inside the deduplication window, and refusing writes after account rebinding). Real Todoist sources stay read-only. To see whether the real service still answers as Cadet expects:
+`just check` uses only synthetic data. It also exercises single-field title, description, priority and label edits against a local fake server (keeping exact text including line breaks, clearing with empty text, sending `p1` to `p4` as Todoist's `4` to `1`, following the [label rules](#labels-as-tags), rejecting stale, mixed or invalid edits, retrying lost replies inside the deduplication window, and refusing writes after account rebinding). Real Todoist sources stay read-only. To see whether the real service still answers as Cadet expects:
 
 ```bash
 CADET_TODOIST_TEST_TOKEN=… just test-todoist-live

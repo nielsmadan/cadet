@@ -470,6 +470,10 @@ impl Backend for Box<dyn SourceBackend> {
         (**self).exact_body()
     }
 
+    fn exact_tags(&self) -> bool {
+        (**self).exact_tags()
+    }
+
     fn has_pending_write(&self, uid: TaskUid) -> Result<bool, BackendError> {
         (**self).has_pending_write(uid)
     }

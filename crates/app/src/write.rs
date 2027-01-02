@@ -146,6 +146,7 @@ pub fn edit_capability_for<'a>(names: impl IntoIterator<Item = &'a str>) -> Opti
         (Some("title"), None) => Some(Capability::EditTitle),
         (Some("body"), None) => Some(Capability::EditDescription),
         (Some("priority"), None) => Some(Capability::EditPriority),
+        (Some("tags"), None) => Some(Capability::EditTags),
         _ => Some(Capability::Edit),
     }
 }
@@ -1124,6 +1125,10 @@ impl App {
         self.backend.exact_body()
     }
 
+    pub fn exact_tags(&self) -> bool {
+        self.backend.exact_tags()
+    }
+
     pub fn edit_body(&self, key: &TaskKey, edit: BodyEdit) -> Result<bool, AppError> {
         let required = match edit {
             BodyEdit::Replace { .. } => Capability::EditDescription,
@@ -1188,15 +1193,23 @@ impl App {
         expected_revision: &Revision,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
-        self.update_with_expected_revision_and_text(uid, expected_revision, None, None, changes)
+        self.update_with_expected_revision_and_values(
+            uid,
+            expected_revision,
+            None,
+            None,
+            None,
+            changes,
+        )
     }
 
-    pub fn update_with_expected_revision_and_text(
+    pub fn update_with_expected_revision_and_values(
         &self,
         uid: &TaskUid,
         expected_revision: &Revision,
         expected_title: Option<&str>,
         expected_body: Option<&str>,
+        expected_tags: Option<&[String]>,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
         if changes.state.is_some() {
@@ -1212,6 +1225,10 @@ impl App {
         if self.backend.exact_body()
             && (expected_title.is_some_and(|expected| task.title != expected)
                 || expected_body.is_some_and(|expected| task.body != expected))
+        {
+            return Err(BackendError::RevisionMismatch.into());
+        }
+        if self.backend.exact_tags() && expected_tags.is_some_and(|expected| task.tags != expected)
         {
             return Err(BackendError::RevisionMismatch.into());
         }
@@ -1378,6 +1395,7 @@ impl App {
             .priority
             .is_some()
             .then(|| previous.priority.clone());
+        let expected_tags = changes.tags.is_some().then(|| previous.tags.clone());
 
         changes.apply_to(&mut task);
         task.updated = Self::now();
@@ -1414,6 +1432,7 @@ impl App {
                 expected_title,
                 expected_body,
                 expected_priority,
+                expected_tags,
                 operation,
                 allow_open_sub_tasks,
                 ..Default::default()

@@ -3646,6 +3646,30 @@ fn apply_assignment(
     Ok(())
 }
 
+// Where tags are a provider's labels, a name can hold what a comma-separated list cannot.
+fn check_tag_list(raw: &str, current: &[String]) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.split(',').all(|name| name.trim().is_empty()) {
+        return Err(format!(
+            "`tags={raw}` names no tag — use `tags=` to remove all tags"
+        ));
+    }
+    match current
+        .iter()
+        .find(|tag| parse_tag(tag).ok().as_ref() != Some(*tag))
+    {
+        Some(tag) => Err(format!(
+            "this task has the tag {tag:?}, which a comma-separated list cannot name, so a new \
+             list would lose it — nothing was changed. Use `tags=` to remove all tags, or edit \
+             them in cadet-desktop"
+        )),
+        None => Ok(()),
+    }
+}
+
 struct CommandOutput {
     stdout: String,
     post_stderr: Vec<String>,
@@ -5704,7 +5728,25 @@ fn run_in_project(
                             app.exact_body(),
                         )?;
                     }
-                    let t = app.update(&k, changes)?;
+                    let tag_list = assignments
+                        .iter()
+                        .filter_map(|pair| pair.split_once('='))
+                        .find_map(|(name, raw)| (name.trim() == "tags").then_some(raw));
+                    let t = match tag_list {
+                        Some(raw) if app.exact_tags() => {
+                            let current = app.get_by_key(&k)?;
+                            check_tag_list(raw, &current.tags)?;
+                            app.update_with_expected_revision_and_values(
+                                &current.uid,
+                                &revision(&current),
+                                None,
+                                None,
+                                Some(&current.tags),
+                                changes,
+                            )?
+                        }
+                        _ => app.update(&k, changes)?,
+                    };
                     let stdout = format!(
                         "{}  {}\n",
                         format_write_key(names, &k, foreign_write),
