@@ -589,6 +589,7 @@ fn fixture_adapter_stable_identity_partial_task_refresh_and_zero_request_write_g
         Capability::Create,
         Capability::Edit,
         Capability::EditTitle,
+        Capability::EditDescription,
         Capability::Delete,
         Capability::ChangeState,
         Capability::ChangeParent,

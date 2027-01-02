@@ -29,9 +29,8 @@ use mirror::{Access, Mirror, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use writes::{
-    PendingWrite, RetryCheck, RetryDecision, StateUpdate, WriteJournal, WriteState,
-    evaluate_pending_retry, generate_uuid_v4, item_update_title_command_json,
-    retry_clock_rejection,
+    PendingWrite, RetryCheck, RetryDecision, StateUpdate, WriteField, WriteJournal, WriteState,
+    evaluate_pending_retry, generate_uuid_v4, item_update_command_json, retry_clock_rejection,
 };
 
 pub const TODOIST_SOURCE: &str = "todoist";
@@ -53,6 +52,7 @@ struct Engine {
     now: Clock,
     before_commit: Option<Hook>,
     allow_title_write: bool,
+    allow_description_write: bool,
     before_write_send: Option<Hook>,
     // Which account each token belongs to, asked once per process and never stored.
     accounts: Mutex<BTreeMap<String, String>>,
@@ -62,13 +62,10 @@ struct Engine {
 
 impl Engine {
     fn capabilities(&self) -> SourceCapabilities {
-        if self.allow_title_write {
-            SourceCapabilities {
-                edit_title: true,
-                ..SourceCapabilities::read_only()
-            }
-        } else {
-            SourceCapabilities::read_only()
+        SourceCapabilities {
+            edit_title: self.allow_title_write,
+            edit_description: self.allow_description_write,
+            ..SourceCapabilities::read_only()
         }
     }
 }
@@ -84,6 +81,7 @@ impl Default for TodoistAdapter {
             FRESH_MS,
             Arc::new(|| jiff::Timestamp::now().as_millisecond()),
             None,
+            false,
             false,
             None,
         )
@@ -103,12 +101,18 @@ pub struct TestOptions {
 impl TodoistAdapter {
     #[cfg(feature = "fixture-adapter")]
     pub fn for_test(options: TestOptions) -> Self {
+        Self::for_test_with_description(options, false)
+    }
+
+    #[cfg(feature = "fixture-adapter")]
+    pub fn for_test_with_description(options: TestOptions, allow_description_write: bool) -> Self {
         Self::new(
             options.url,
             options.fresh_ms,
             options.now,
             options.before_commit,
             options.allow_title_write,
+            allow_description_write,
             options.before_write_send,
         )
     }
@@ -119,6 +123,7 @@ impl TodoistAdapter {
         now: Clock,
         before_commit: Option<Hook>,
         allow_title_write: bool,
+        allow_description_write: bool,
         before_write_send: Option<Hook>,
     ) -> Self {
         Self {
@@ -128,6 +133,7 @@ impl TodoistAdapter {
                 now,
                 before_commit,
                 allow_title_write,
+                allow_description_write,
                 before_write_send,
                 accounts: Mutex::default(),
                 pulling: Mutex::default(),
@@ -837,7 +843,35 @@ impl TodoistProject {
     }
 }
 
-fn only_title_changed(before: &Task, after: &Task) -> bool {
+fn field_capability(field: WriteField) -> Capability {
+    match field {
+        WriteField::Title => Capability::EditTitle,
+        WriteField::Description => Capability::EditDescription,
+    }
+}
+
+fn task_field_value(task: &Task, field: WriteField) -> &str {
+    match field {
+        WriteField::Title => &task.title,
+        WriteField::Description => &task.body,
+    }
+}
+
+fn requested_field(set: &BTreeSet<String>) -> Result<Option<WriteField>, BackendError> {
+    if set.is_empty() {
+        return Ok(None);
+    }
+    if set.len() != 1 {
+        return Err(TodoistProject::unsupported(Capability::Edit.label()));
+    }
+    match set.iter().next().map(String::as_str) {
+        Some("title") => Ok(Some(WriteField::Title)),
+        Some("body") => Ok(Some(WriteField::Description)),
+        _ => Err(TodoistProject::unsupported(Capability::Edit.label())),
+    }
+}
+
+fn non_text_fields_unchanged(before: &Task, after: &Task) -> bool {
     before.uid == after.uid
         && before.state == after.state
         && before.due == after.due
@@ -846,10 +880,37 @@ fn only_title_changed(before: &Task, after: &Task) -> bool {
         && before.parent == after.parent
         && before.depends_on == after.depends_on
         && before.fields == after.fields
-        && before.body == after.body
 }
 
-fn format_command_error(err: &CommandError) -> String {
+fn expected_field_value(options: &PutOptions, field: WriteField) -> Option<&str> {
+    match field {
+        WriteField::Title => options.expected_title.as_deref(),
+        WriteField::Description => options.expected_body.as_deref(),
+    }
+}
+
+fn only_requested_field_may_differ(live: &Task, edited: &Task, req: WriteField) -> bool {
+    let mut untouched = edited.clone();
+    match req {
+        WriteField::Title => untouched.title.clone_from(&live.title),
+        WriteField::Description => untouched.body.clone_from(&live.body),
+    }
+    revision(&untouched) == revision(live)
+}
+
+fn inferred_field(before: &Task, after: &Task) -> Result<Option<WriteField>, BackendError> {
+    if !non_text_fields_unchanged(before, after) {
+        return Err(TodoistProject::unsupported(Capability::Edit.label()));
+    }
+    match (before.title != after.title, before.body != after.body) {
+        (true, true) => Err(TodoistProject::unsupported(Capability::Edit.label())),
+        (true, false) => Ok(Some(WriteField::Title)),
+        (false, true) => Ok(Some(WriteField::Description)),
+        (false, false) => Ok(None),
+    }
+}
+
+fn format_command_error(field: WriteField, err: &CommandError) -> String {
     let code = match (err.http_code, err.error_code) {
         (Some(http), Some(code)) => format!("HTTP {http}, code {code}"),
         (Some(http), None) => format!("HTTP {http}"),
@@ -862,7 +923,7 @@ fn format_command_error(err: &CommandError) -> String {
         .filter(|text| !text.trim().is_empty())
         .or(err.error_tag.as_deref())
         .unwrap_or("Todoist rejected the command");
-    format!("Todoist rejected title edit ({code}): {detail}")
+    format!("Todoist rejected {} edit ({code}): {detail}", field.label())
 }
 
 impl SourceBackend for TodoistProject {
@@ -931,7 +992,8 @@ impl Backend for TodoistProject {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
-        if !self.capabilities().supports(Capability::EditTitle) {
+        let caps = self.capabilities();
+        if !caps.supports(Capability::EditTitle) && !caps.supports(Capability::EditDescription) {
             return Err(Self::unsupported("writing tasks"));
         }
         if options.create_new
@@ -940,8 +1002,17 @@ impl Backend for TodoistProject {
         {
             return Err(Self::unsupported(Capability::Edit.label()));
         }
-        if !options.set.is_empty() && !options.set.iter().all(|field| field == "title") {
-            return Err(Self::unsupported(Capability::Edit.label()));
+        let requested = requested_field(&options.set)?;
+        if let Some(field) = requested {
+            let needed = field_capability(field);
+            if !caps.supports(needed) {
+                return Err(Self::unsupported(needed.label()));
+            }
+            if expected_field_value(&options, field).is_none() {
+                return Err(Self::unsupported(
+                    "Todoist edits without the expected current text",
+                ));
+            }
         }
         let Some(expected_rev) = expected else {
             return Err(Self::unsupported("unconditional Todoist writes"));
@@ -961,11 +1032,12 @@ impl Backend for TodoistProject {
         let found = self.live_task_in_mirror(&mirror, &task.uid)?;
 
         struct SendPlan {
+            field: WriteField,
             uuid: String,
             command_json: String,
             earliest_send_ms: i64,
             observed_ms: i64,
-            live_title: String,
+            live_value: String,
             live_revision: String,
             was_retry: bool,
         }
@@ -983,7 +1055,7 @@ impl Backend for TodoistProject {
                         StateUpdate {
                             state: WriteState::NeedsReconciliation,
                             reason: Some(reason),
-                            observed_title: None,
+                            observed_value: None,
                             observed_revision: None,
                             observed_time_ms: observed_check,
                         },
@@ -1000,7 +1072,7 @@ impl Backend for TodoistProject {
                         StateUpdate {
                             state: WriteState::NeedsReconciliation,
                             reason: Some(reason),
-                            observed_title: Some(&live_task.title),
+                            observed_value: Some(task_field_value(&live_task, pending.field)),
                             observed_revision: Some(live_rev.as_str()),
                             observed_time_ms: observed_check,
                         },
@@ -1008,6 +1080,22 @@ impl Backend for TodoistProject {
                     return Err(BackendError::WriteUncertain(reason.into()));
                 }
                 let live_rev = revision(&live_task);
+                let field = match requested {
+                    Some(req) => req,
+                    None if live_rev.as_str() == pending.base_revision => {
+                        match inferred_field(&live_task, &task)? {
+                            Some(inf) => inf,
+                            None => pending.field,
+                        }
+                    }
+                    None => pending.field,
+                };
+                let needed = field_capability(field);
+                if !caps.supports(needed) {
+                    return Err(Self::unsupported(needed.label()));
+                }
+                let live_value = task_field_value(&live_task, field);
+                let desired_value = task_field_value(&task, field);
                 match evaluate_pending_retry(
                     &pending,
                     &RetryCheck {
@@ -1016,18 +1104,33 @@ impl Backend for TodoistProject {
                         source: &self.conn.source,
                         project_id: &self.project_id,
                         provider_task_id: &provider_id,
-                        desired_title: &task.title,
-                        live_title: &live_task.title,
+                        desired_field: field,
+                        desired_value,
+                        live_value,
                         live_revision: &live_rev,
                         now_ms: check_now,
                         live_synced_ms,
                     },
                 ) {
                     RetryDecision::Replay => {
-                        if live_rev != expected_rev {
+                        let expected_value = expected_field_value(&options, field);
+                        if live_rev != expected_rev
+                            || expected_value.is_some_and(|expected| expected != live_value)
+                        {
                             return Err(BackendError::RevisionMismatch);
                         }
-                        if !only_title_changed(&live_task, &task) {
+                        if field == WriteField::Description && expected_value.is_none() {
+                            return Err(Self::unsupported(
+                                "Todoist description edits without the expected current text",
+                            ));
+                        }
+                        let allowed = match requested {
+                            Some(req) => only_requested_field_may_differ(&live_task, &task, req),
+                            None => {
+                                inferred_field(&live_task, &task)?.is_none_or(|inf| inf == field)
+                            }
+                        };
+                        if !allowed {
                             return Err(Self::unsupported(Capability::Edit.label()));
                         }
                         self.conn.check_rate_limit(&self.account)?;
@@ -1039,18 +1142,30 @@ impl Backend for TodoistProject {
                             observed_ms,
                         )?;
                         SendPlan {
+                            field,
                             uuid: pending.uuid,
                             command_json: pending.command_json,
                             earliest_send_ms: pending.earliest_send_ms,
                             observed_ms,
-                            live_title: live_task.title,
+                            live_value: live_value.to_string(),
                             live_revision: live_rev.as_str().to_string(),
                             was_retry: true,
                         }
                     }
+                    RetryDecision::DifferentField { reason } => {
+                        if let Some(observed_ms) = observed_check {
+                            journal.record_observed_time(
+                                &self.key,
+                                &task.uid,
+                                &pending.uuid,
+                                observed_ms,
+                            )?;
+                        }
+                        return Err(BackendError::WriteUncertain(reason));
+                    }
                     RetryDecision::NeedsReconciliation {
                         reason,
-                        observed_title,
+                        observed_value,
                         observed_revision,
                     } => {
                         journal.mark_state(
@@ -1060,7 +1175,7 @@ impl Backend for TodoistProject {
                             StateUpdate {
                                 state: WriteState::NeedsReconciliation,
                                 reason: Some(&reason),
-                                observed_title: observed_title.as_deref(),
+                                observed_value: observed_value.as_deref(),
                                 observed_revision: observed_revision.as_deref(),
                                 observed_time_ms: observed_check,
                             },
@@ -1077,15 +1192,53 @@ impl Backend for TodoistProject {
                 if live_rev != expected_rev {
                     return Err(BackendError::RevisionMismatch);
                 }
-                if !only_title_changed(&live_task, &task) {
-                    return Err(Self::unsupported(Capability::Edit.label()));
+                let field = match requested {
+                    Some(req) => {
+                        if !only_requested_field_may_differ(&live_task, &task, req) {
+                            return Err(Self::unsupported(Capability::Edit.label()));
+                        }
+                        req
+                    }
+                    None => {
+                        if options
+                            .expected_title
+                            .as_deref()
+                            .is_some_and(|expected| expected != live_task.title)
+                            || options
+                                .expected_body
+                                .as_deref()
+                                .is_some_and(|expected| expected != live_task.body)
+                        {
+                            return Err(BackendError::RevisionMismatch);
+                        }
+                        match inferred_field(&live_task, &task)? {
+                            Some(inf) => inf,
+                            None => return Ok(live_rev),
+                        }
+                    }
+                };
+                let needed = field_capability(field);
+                if !caps.supports(needed) {
+                    return Err(Self::unsupported(needed.label()));
                 }
                 if mirror_task.status != Status::Active {
-                    return Err(BackendError::Refused(
-                        "only active Todoist tasks can have their title edited".into(),
+                    return Err(BackendError::Refused(format!(
+                        "only active Todoist tasks can have their {} edited",
+                        field.label()
+                    )));
+                }
+                let live_value = task_field_value(&live_task, field);
+                let expected_value = expected_field_value(&options, field);
+                if field == WriteField::Description && expected_value.is_none() {
+                    return Err(Self::unsupported(
+                        "Todoist description edits without the expected current text",
                     ));
                 }
-                if task.title == live_task.title {
+                if expected_value.is_some_and(|expected| expected != live_value) {
+                    return Err(BackendError::RevisionMismatch);
+                }
+                let desired_value = task_field_value(&task, field);
+                if desired_value == live_value {
                     return Ok(live_rev);
                 }
                 self.conn.check_rate_limit(&self.account)?;
@@ -1098,7 +1251,7 @@ impl Backend for TodoistProject {
                 let observed_ms = live_synced_ms.max(now);
                 let uuid = generate_uuid_v4();
                 let command_json =
-                    item_update_title_command_json(&uuid, &provider_id, &task.title)?;
+                    item_update_command_json(field, &uuid, &provider_id, desired_value)?;
                 let pending = PendingWrite {
                     binding_key: self.key.clone(),
                     task_uid: task.uid.as_str().to_string(),
@@ -1107,24 +1260,26 @@ impl Backend for TodoistProject {
                     project_id: self.project_id.clone(),
                     provider_task_id: provider_id,
                     uuid: uuid.clone(),
-                    base_title: live_task.title.clone(),
+                    field,
+                    base_value: live_value.to_string(),
                     base_revision: live_rev.as_str().to_string(),
-                    target_title: task.title.clone(),
+                    target_value: desired_value.to_string(),
                     command_json: command_json.clone(),
                     earliest_send_ms: now,
                     last_synced_ms: observed_ms,
                     state: WriteState::InFlight,
                     reason: None,
-                    observed_title: None,
+                    observed_value: None,
                     observed_revision: None,
                 };
                 journal.insert_in_flight(&pending)?;
                 SendPlan {
+                    field,
                     uuid,
                     command_json,
                     earliest_send_ms: now,
                     observed_ms,
-                    live_title: live_task.title,
+                    live_value: live_value.to_string(),
                     live_revision: live_rev.as_str().to_string(),
                     was_retry: false,
                 }
@@ -1152,7 +1307,7 @@ impl Backend for TodoistProject {
                             StateUpdate {
                                 state: WriteState::NeedsReconciliation,
                                 reason: Some(reason),
-                                observed_title: Some(&plan.live_title),
+                                observed_value: Some(&plan.live_value),
                                 observed_revision: Some(&plan.live_revision),
                                 observed_time_ms: (send_now > 0).then_some(send_now),
                             },
@@ -1184,6 +1339,7 @@ impl Backend for TodoistProject {
             let now = self.conn.now();
             (now > 0).then_some(now)
         };
+        let label = plan.field.label();
 
         match send_result {
             Ok(answer) => match answer.sync_status.get(&plan.uuid) {
@@ -1198,7 +1354,7 @@ impl Backend for TodoistProject {
                     Ok(revision(&task))
                 }
                 Some(CommandStatus::Err(err)) => {
-                    let message = format_command_error(err);
+                    let message = format_command_error(plan.field, err);
                     let terminal = err.http_code.is_some_and(|code| {
                         (400..500).contains(&code) && !matches!(code, 408 | 429)
                     });
@@ -1213,7 +1369,7 @@ impl Backend for TodoistProject {
                             StateUpdate {
                                 state: WriteState::Uncertain,
                                 reason: Some(&message),
-                                observed_title: None,
+                                observed_value: None,
                                 observed_revision: None,
                                 observed_time_ms: post_observed(),
                             },
@@ -1222,8 +1378,9 @@ impl Backend for TodoistProject {
                     }
                 }
                 Some(CommandStatus::Ok(other)) => {
-                    let message =
-                        format!("Todoist returned unexpected sync_status `{other}` for title edit");
+                    let message = format!(
+                        "Todoist returned unexpected sync_status `{other}` for {label} edit"
+                    );
                     journal.mark_state(
                         &self.key,
                         &task.uid,
@@ -1231,7 +1388,7 @@ impl Backend for TodoistProject {
                         StateUpdate {
                             state: WriteState::Uncertain,
                             reason: Some(&message),
-                            observed_title: None,
+                            observed_value: None,
                             observed_revision: None,
                             observed_time_ms: post_observed(),
                         },
@@ -1239,21 +1396,22 @@ impl Backend for TodoistProject {
                     Err(BackendError::WriteUncertain(message))
                 }
                 None => {
-                    let message =
-                        "Todoist response omitted sync_status for the submitted title command";
+                    let message = format!(
+                        "Todoist response omitted sync_status for the submitted {label} command"
+                    );
                     journal.mark_state(
                         &self.key,
                         &task.uid,
                         &plan.uuid,
                         StateUpdate {
                             state: WriteState::Uncertain,
-                            reason: Some(message),
-                            observed_title: None,
+                            reason: Some(&message),
+                            observed_value: None,
                             observed_revision: None,
                             observed_time_ms: post_observed(),
                         },
                     )?;
-                    Err(BackendError::WriteUncertain(message.into()))
+                    Err(BackendError::WriteUncertain(message))
                 }
             },
             Err((api_err, sent)) => {
@@ -1275,7 +1433,7 @@ impl Backend for TodoistProject {
                             StateUpdate {
                                 state: WriteState::NeedsReconciliation,
                                 reason: Some(&reason),
-                                observed_title: None,
+                                observed_value: None,
                                 observed_revision: None,
                                 observed_time_ms: post_observed(),
                             },
@@ -1285,8 +1443,10 @@ impl Backend for TodoistProject {
                     }
                     Err(api_err.error)
                 } else {
-                    let message =
-                        format!("Todoist title edit outcome is uncertain: {}", api_err.error);
+                    let message = format!(
+                        "Todoist {label} edit outcome is uncertain: {}",
+                        api_err.error
+                    );
                     journal.mark_state(
                         &self.key,
                         &task.uid,
@@ -1294,7 +1454,7 @@ impl Backend for TodoistProject {
                         StateUpdate {
                             state: WriteState::Uncertain,
                             reason: Some(&message),
-                            observed_title: None,
+                            observed_value: None,
                             observed_revision: None,
                             observed_time_ms: post_observed(),
                         },
@@ -1405,6 +1565,19 @@ impl Backend for TodoistProject {
 
     fn is_remote(&self) -> bool {
         true
+    }
+
+    fn exact_body(&self) -> bool {
+        true
+    }
+
+    fn has_pending_write(&self, uid: TaskUid) -> Result<bool, BackendError> {
+        if !writes::journal_exists(&self.conn.registry.root)? {
+            return Ok(false);
+        }
+        Ok(WriteJournal::open(&self.conn.registry.root)?
+            .get(&self.key, &uid)?
+            .is_some())
     }
 
     fn store_id(&self) -> Result<Option<String>, BackendError> {

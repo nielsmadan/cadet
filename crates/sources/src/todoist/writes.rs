@@ -1,6 +1,7 @@
 use cadet_core::{BackendError, Revision, TaskUid};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,6 +44,45 @@ impl WriteState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteField {
+    Title,
+    Description,
+}
+
+impl WriteField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Description => "description",
+        }
+    }
+
+    pub const fn api_arg(self) -> &'static str {
+        match self {
+            Self::Title => "content",
+            Self::Description => "description",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Description => "description",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, BackendError> {
+        match raw {
+            "title" => Ok(Self::Title),
+            "description" => Ok(Self::Description),
+            other => Err(BackendError::Io(format!(
+                "unknown Todoist write journal field `{other}`"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWrite {
     pub binding_key: String,
@@ -52,24 +92,28 @@ pub struct PendingWrite {
     pub project_id: String,
     pub provider_task_id: String,
     pub uuid: String,
-    pub base_title: String,
+    pub field: WriteField,
+    pub base_value: String,
     pub base_revision: String,
-    pub target_title: String,
+    pub target_value: String,
     pub command_json: String,
     pub earliest_send_ms: i64,
     pub last_synced_ms: i64,
     pub state: WriteState,
     pub reason: Option<String>,
-    pub observed_title: Option<String>,
+    pub observed_value: Option<String>,
     pub observed_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryDecision {
     Replay,
+    DifferentField {
+        reason: String,
+    },
     NeedsReconciliation {
         reason: String,
-        observed_title: Option<String>,
+        observed_value: Option<String>,
         observed_revision: Option<String>,
     },
 }
@@ -104,27 +148,29 @@ pub fn generate_uuid_v4() -> String {
     )
 }
 
-pub fn item_update_title_command_json(
+pub fn item_update_command_json(
+    field: WriteField,
     uuid: &str,
     provider_task_id: &str,
-    content: &str,
+    value: &str,
 ) -> Result<String, BackendError> {
+    let mut args = serde_json::Map::new();
+    args.insert("id".into(), Value::String(provider_task_id.to_string()));
+    args.insert(field.api_arg().into(), Value::String(value.to_string()));
     let commands = json!([{
         "type": "item_update",
         "uuid": uuid,
-        "args": {
-            "id": provider_task_id,
-            "content": content,
-        }
+        "args": Value::Object(args),
     }]);
     serde_json::to_string(&commands).map_err(|err| BackendError::Io(err.to_string()))
 }
 
-pub fn verify_immutable_title_command(
+pub fn verify_immutable_command(
+    field: WriteField,
     command_json: &str,
     uuid: &str,
     provider_task_id: &str,
-    content: &str,
+    value: &str,
 ) -> bool {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(command_json) else {
         return false;
@@ -143,7 +189,7 @@ pub fn verify_immutable_title_command(
     };
     args.len() == 2
         && args.get("id").and_then(Value::as_str) == Some(provider_task_id)
-        && args.get("content").and_then(Value::as_str) == Some(content)
+        && args.get(field.api_arg()).and_then(Value::as_str) == Some(value)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,8 +199,9 @@ pub struct RetryCheck<'a> {
     pub source: &'a str,
     pub project_id: &'a str,
     pub provider_task_id: &'a str,
-    pub desired_title: &'a str,
-    pub live_title: &'a str,
+    pub desired_field: WriteField,
+    pub desired_value: &'a str,
+    pub live_value: &'a str,
     pub live_revision: &'a Revision,
     pub now_ms: i64,
     pub live_synced_ms: i64,
@@ -164,7 +211,7 @@ pub struct RetryCheck<'a> {
 pub struct StateUpdate<'a> {
     pub state: WriteState,
     pub reason: Option<&'a str>,
-    pub observed_title: Option<&'a str>,
+    pub observed_value: Option<&'a str>,
     pub observed_revision: Option<&'a str>,
     pub observed_time_ms: Option<i64>,
 }
@@ -195,9 +242,10 @@ pub fn retry_clock_rejection(
 
 pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) -> RetryDecision {
     let live_rev = check.live_revision.as_str().to_string();
+    let label = pending.field.label();
     let blocked = |reason: String| RetryDecision::NeedsReconciliation {
         reason,
-        observed_title: Some(check.live_title.to_string()),
+        observed_value: Some(check.live_value.to_string()),
         observed_revision: Some(live_rev.clone()),
     };
 
@@ -207,10 +255,9 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
         || pending.project_id != check.project_id
         || pending.provider_task_id != check.provider_task_id
     {
-        return blocked(
-            "pending Todoist title edit belongs to a different binding or task; reconcile before writing"
-                .into(),
-        );
+        return blocked(format!(
+            "pending Todoist {label} edit belongs to a different binding or task; reconcile before writing"
+        ));
     }
 
     if pending.state == WriteState::NeedsReconciliation {
@@ -218,22 +265,30 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
             pending
                 .reason
                 .clone()
-                .unwrap_or_else(|| "pending Todoist title edit requires reconciliation".into()),
+                .unwrap_or_else(|| format!("pending Todoist {label} edit requires reconciliation")),
         );
     }
 
-    if check.desired_title != pending.target_title {
-        return blocked(
-            "previous Todoist title edit outcome is uncertain for a different title; never reusing its UUID — reconcile first"
-                .into(),
-        );
+    if check.desired_field != pending.field {
+        return RetryDecision::DifferentField {
+            reason: format!(
+                "previous Todoist {label} edit outcome is uncertain for a different field; reconcile or retry that {label} edit first"
+            ),
+        };
     }
 
-    if !verify_immutable_title_command(
+    if check.desired_value != pending.target_value {
+        return blocked(format!(
+            "previous Todoist {label} edit outcome is uncertain for a different {label}; never reusing its UUID — reconcile first"
+        ));
+    }
+
+    if !verify_immutable_command(
+        pending.field,
         &pending.command_json,
         &pending.uuid,
         &pending.provider_task_id,
-        &pending.target_title,
+        &pending.target_value,
     ) {
         return blocked(
             "persisted Todoist command bytes failed integrity verification; reconcile before writing"
@@ -250,14 +305,13 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
         return blocked(reason.into());
     }
 
-    if check.live_title == pending.target_title {
-        return blocked(
-            "Todoist already shows the requested title after an uncertain write; Cadet cannot confirm authorship and will not replay — reconcile to continue"
-                .into(),
-        );
+    if check.live_value == pending.target_value {
+        return blocked(format!(
+            "Todoist already shows the requested {label} after an uncertain write; Cadet cannot confirm authorship and will not replay — reconcile to continue"
+        ));
     }
 
-    if check.live_title != pending.base_title || live_rev != pending.base_revision {
+    if check.live_value != pending.base_value || live_rev != pending.base_revision {
         return blocked(
             "Todoist task changed after an uncertain write; automatic retry refused even inside the deduplication window — reconcile and decide again"
                 .into(),
@@ -281,36 +335,17 @@ impl WriteJournal {
         let dir = cadet_home.join("todoist");
         create_private_dir(&dir)?;
         let db_path = dir.join(DB_NAME);
-        let conn = Connection::open(&db_path).map_err(sqlite_err)?;
+        let mut conn = Connection::open(&db_path).map_err(sqlite_err)?;
         set_private_file(&db_path)?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
-             PRAGMA secure_delete = ON;
-             CREATE TABLE IF NOT EXISTS pending_writes (
-                 binding_key       TEXT NOT NULL,
-                 task_uid          TEXT NOT NULL,
-                 account_id        TEXT NOT NULL,
-                 source            TEXT NOT NULL,
-                 project_id        TEXT NOT NULL,
-                 provider_task_id  TEXT NOT NULL,
-                 uuid              TEXT NOT NULL UNIQUE,
-                 base_title        TEXT NOT NULL,
-                 base_revision     TEXT NOT NULL,
-                 target_title      TEXT NOT NULL,
-                 command_json      TEXT NOT NULL,
-                 earliest_send_ms  INTEGER NOT NULL,
-                 last_synced_ms    INTEGER NOT NULL,
-                 state             TEXT NOT NULL,
-                 reason            TEXT,
-                 observed_title    TEXT,
-                 observed_revision TEXT,
-                 PRIMARY KEY (binding_key, task_uid)
-             ) STRICT;",
+             PRAGMA secure_delete = ON;",
         )
         .map_err(sqlite_err)?;
+        migrate_schema(&mut conn)?;
         Ok(Self { root: dir, conn })
     }
 
@@ -359,77 +394,16 @@ impl WriteJournal {
                 "SELECT binding_key, task_uid, account_id, source, project_id, provider_task_id,
                         uuid, base_title, base_revision, target_title, command_json,
                         earliest_send_ms, last_synced_ms, state, reason, observed_title,
-                        observed_revision
+                        observed_revision, field, base_value, target_value, observed_value
                  FROM pending_writes
                  WHERE binding_key = ?1 AND task_uid = ?2",
             )
             .map_err(sqlite_err)?;
-        let row = stmt
-            .query_row(params![binding_key, task_uid.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                ))
-            })
+        stmt.query_row(params![binding_key, task_uid.as_str()], read_pending_row)
             .optional()
-            .map_err(sqlite_err)?;
-        row.map(
-            |(
-                binding_key,
-                task_uid,
-                account_id,
-                source,
-                project_id,
-                provider_task_id,
-                uuid,
-                base_title,
-                base_revision,
-                target_title,
-                command_json,
-                earliest_send_ms,
-                last_synced_ms,
-                state,
-                reason,
-                observed_title,
-                observed_revision,
-            )| {
-                Ok(PendingWrite {
-                    binding_key,
-                    task_uid,
-                    account_id,
-                    source,
-                    project_id,
-                    provider_task_id,
-                    uuid,
-                    base_title,
-                    base_revision,
-                    target_title,
-                    command_json,
-                    earliest_send_ms,
-                    last_synced_ms,
-                    state: WriteState::parse(&state)?,
-                    reason,
-                    observed_title,
-                    observed_revision,
-                })
-            },
-        )
-        .transpose()
+            .map_err(sqlite_err)?
+            .map(decode_pending_row)
+            .transpose()
     }
 
     pub fn list_all(&self) -> Result<Vec<PendingWrite>, BackendError> {
@@ -439,81 +413,39 @@ impl WriteJournal {
                 "SELECT binding_key, task_uid, account_id, source, project_id, provider_task_id,
                         uuid, base_title, base_revision, target_title, command_json,
                         earliest_send_ms, last_synced_ms, state, reason, observed_title,
-                        observed_revision
+                        observed_revision, field, base_value, target_value, observed_value
                  FROM pending_writes
                  ORDER BY earliest_send_ms, binding_key, task_uid",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        rows.map(|row| {
-            let (
-                binding_key,
-                task_uid,
-                account_id,
-                source,
-                project_id,
-                provider_task_id,
-                uuid,
-                base_title,
-                base_revision,
-                target_title,
-                command_json,
-                earliest_send_ms,
-                last_synced_ms,
-                state,
-                reason,
-                observed_title,
-                observed_revision,
-            ) = row.map_err(sqlite_err)?;
-            Ok(PendingWrite {
-                binding_key,
-                task_uid,
-                account_id,
-                source,
-                project_id,
-                provider_task_id,
-                uuid,
-                base_title,
-                base_revision,
-                target_title,
-                command_json,
-                earliest_send_ms,
-                last_synced_ms,
-                state: WriteState::parse(&state)?,
-                reason,
-                observed_title,
-                observed_revision,
-            })
-        })
-        .collect()
+        let rows = stmt.query_map([], read_pending_row).map_err(sqlite_err)?;
+        rows.map(|row| decode_pending_row(row.map_err(sqlite_err)?))
+            .collect()
     }
 
     pub fn insert_in_flight(&mut self, record: &PendingWrite) -> Result<(), BackendError> {
+        let (base_title, target_title, observed_title, base_value, target_value, observed_value) =
+            match record.field {
+                WriteField::Title => (
+                    record.base_value.as_str(),
+                    record.target_value.as_str(),
+                    record.observed_value.as_deref(),
+                    None,
+                    None,
+                    None,
+                ),
+                WriteField::Description => (
+                    "",
+                    "",
+                    None,
+                    Some(record.base_value.as_str()),
+                    Some(record.target_value.as_str()),
+                    record.observed_value.as_deref(),
+                ),
+            };
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
         let inserted = tx
             .execute(
@@ -521,8 +453,8 @@ impl WriteJournal {
                      binding_key, task_uid, account_id, source, project_id, provider_task_id,
                      uuid, base_title, base_revision, target_title, command_json,
                      earliest_send_ms, last_synced_ms, state, reason, observed_title,
-                     observed_revision
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     observed_revision, field, base_value, target_value, observed_value
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     record.binding_key,
                     record.task_uid,
@@ -531,16 +463,20 @@ impl WriteJournal {
                     record.project_id,
                     record.provider_task_id,
                     record.uuid,
-                    record.base_title,
+                    base_title,
                     record.base_revision,
-                    record.target_title,
+                    target_title,
                     record.command_json,
                     record.earliest_send_ms,
                     record.last_synced_ms,
                     record.state.as_str(),
                     record.reason,
-                    record.observed_title,
+                    observed_title,
                     record.observed_revision,
+                    record.field.as_str(),
+                    base_value,
+                    target_value,
+                    observed_value,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -562,20 +498,21 @@ impl WriteJournal {
         let observed = update.observed_time_ms.filter(|ms| *ms > 0);
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
         tx.execute(
             "UPDATE pending_writes
              SET state = ?1,
                  reason = ?2,
-                 observed_title = ?3,
+                 observed_title = CASE WHEN field = 'title' THEN ?3 ELSE observed_title END,
+                 observed_value = CASE WHEN field = 'description' THEN ?3 ELSE observed_value END,
                  observed_revision = ?4,
                  last_synced_ms = MAX(last_synced_ms, COALESCE(?5, last_synced_ms))
              WHERE binding_key = ?6 AND task_uid = ?7 AND uuid = ?8",
             params![
                 update.state.as_str(),
                 update.reason,
-                update.observed_title,
+                update.observed_value,
                 update.observed_revision,
                 observed,
                 binding_key,
@@ -661,8 +598,20 @@ impl WriteJournal {
     }
 }
 
+pub(crate) fn journal_exists(cadet_home: &Path) -> Result<bool, BackendError> {
+    let path = WriteJournal::db_path(cadet_home);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(BackendError::Io(format!(
+            "could not inspect Todoist write journal at `{}`: {err}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn pending_writes(cadet_home: &Path) -> Result<Vec<PendingWrite>, BackendError> {
-    if !WriteJournal::db_path(cadet_home).exists() {
+    if !journal_exists(cadet_home)? {
         return Ok(Vec::new());
     }
     WriteJournal::open(cadet_home)?.list_all()
@@ -677,6 +626,185 @@ pub fn reconcile_pending_write(
     let mut journal = WriteJournal::open(cadet_home)?;
     let _lock = journal.try_lock_task(binding_key, task_uid)?;
     journal.resolve_and_scrub(binding_key, task_uid, expected_uuid)
+}
+
+type PendingRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn read_pending_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+        row.get(20)?,
+    ))
+}
+
+fn decode_pending_row(row: PendingRow) -> Result<PendingWrite, BackendError> {
+    let (
+        binding_key,
+        task_uid,
+        account_id,
+        source,
+        project_id,
+        provider_task_id,
+        uuid,
+        base_title,
+        base_revision,
+        target_title,
+        command_json,
+        earliest_send_ms,
+        last_synced_ms,
+        state,
+        reason,
+        observed_title,
+        observed_revision,
+        field,
+        base_value,
+        target_value,
+        observed_value,
+    ) = row;
+    let field = WriteField::parse(&field)?;
+    let (base_value, target_value, observed_value) = match field {
+        WriteField::Title => (base_title, target_title, observed_title),
+        WriteField::Description => (
+            base_value.ok_or_else(|| {
+                BackendError::Io(
+                    "Todoist description write journal entry is missing base_value".into(),
+                )
+            })?,
+            target_value.ok_or_else(|| {
+                BackendError::Io(
+                    "Todoist description write journal entry is missing target_value".into(),
+                )
+            })?,
+            observed_value,
+        ),
+    };
+    Ok(PendingWrite {
+        binding_key,
+        task_uid,
+        account_id,
+        source,
+        project_id,
+        provider_task_id,
+        uuid,
+        field,
+        base_value,
+        base_revision,
+        target_value,
+        command_json,
+        earliest_send_ms,
+        last_synced_ms,
+        state: WriteState::parse(&state)?,
+        reason,
+        observed_value,
+        observed_revision,
+    })
+}
+
+fn migrate_schema(conn: &mut Connection) -> Result<(), BackendError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_err)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_writes (
+             binding_key       TEXT NOT NULL,
+             task_uid          TEXT NOT NULL,
+             account_id        TEXT NOT NULL,
+             source            TEXT NOT NULL,
+             project_id        TEXT NOT NULL,
+             provider_task_id  TEXT NOT NULL,
+             uuid              TEXT NOT NULL UNIQUE,
+             base_title        TEXT NOT NULL,
+             base_revision     TEXT NOT NULL,
+             target_title      TEXT NOT NULL,
+             command_json      TEXT NOT NULL,
+             earliest_send_ms  INTEGER NOT NULL,
+             last_synced_ms    INTEGER NOT NULL,
+             state             TEXT NOT NULL,
+             reason            TEXT,
+             observed_title    TEXT,
+             observed_revision TEXT,
+             field             TEXT NOT NULL DEFAULT 'title',
+             base_value        TEXT,
+             target_value      TEXT,
+             observed_value    TEXT,
+             PRIMARY KEY (binding_key, task_uid)
+         ) STRICT;",
+    )
+    .map_err(sqlite_err)?;
+    let existing: BTreeSet<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(pending_writes)")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<BTreeSet<_>, _>>()
+            .map_err(sqlite_err)?
+    };
+    for (col, ddl) in [
+        (
+            "field",
+            "ALTER TABLE pending_writes ADD COLUMN field TEXT NOT NULL DEFAULT 'title'",
+        ),
+        (
+            "base_value",
+            "ALTER TABLE pending_writes ADD COLUMN base_value TEXT",
+        ),
+        (
+            "target_value",
+            "ALTER TABLE pending_writes ADD COLUMN target_value TEXT",
+        ),
+        (
+            "observed_value",
+            "ALTER TABLE pending_writes ADD COLUMN observed_value TEXT",
+        ),
+    ] {
+        if !existing.contains(col) {
+            tx.execute_batch(ddl).map_err(sqlite_err)?;
+        }
+    }
+    tx.commit().map_err(sqlite_err)
 }
 
 fn sqlite_err(err: rusqlite::Error) -> BackendError {
@@ -713,7 +841,8 @@ mod tests {
 
     fn sample_pending() -> PendingWrite {
         let uuid = "11111111-2222-4333-8444-555555555555".to_string();
-        let command_json = item_update_title_command_json(&uuid, "t-01", "New title").unwrap();
+        let command_json =
+            item_update_command_json(WriteField::Title, &uuid, "t-01", "New title").unwrap();
         PendingWrite {
             binding_key: "source:v1:todo:todoist:http://127.0.0.1:1:u-alpha".into(),
             task_uid: TaskUid::derived(&["test", "t-01"]).as_str().into(),
@@ -722,15 +851,16 @@ mod tests {
             project_id: "p-A".into(),
             provider_task_id: "t-01".into(),
             uuid,
-            base_title: "Old title".into(),
+            field: WriteField::Title,
+            base_value: "Old title".into(),
             base_revision: "rev-1".into(),
-            target_title: "New title".into(),
+            target_value: "New title".into(),
             command_json,
             earliest_send_ms: 1_000_000,
             last_synced_ms: 1_000_000,
             state: WriteState::Uncertain,
             reason: None,
-            observed_title: None,
+            observed_value: None,
             observed_revision: None,
         }
     }
@@ -766,8 +896,9 @@ mod tests {
             source: "todo",
             project_id: "p-A",
             provider_task_id: "t-01",
-            desired_title: "New title",
-            live_title: "Old title",
+            desired_field: WriteField::Title,
+            desired_value: "New title",
+            live_value: "Old title",
             live_revision: &rev1,
             now_ms: 1_000_000 + MAX_SAFE_RETRY_AGE_MS - 1,
             live_synced_ms: 1_000_000,
@@ -814,7 +945,21 @@ mod tests {
             evaluate_pending_retry(
                 &p,
                 &RetryCheck {
-                    desired_title: "Changed intent",
+                    desired_field: WriteField::Description,
+                    desired_value: "New description",
+                    live_value: "",
+                    now_ms: 1_001_000,
+                    ..base_check
+                },
+            ),
+            RetryDecision::DifferentField { .. }
+        ));
+
+        assert!(matches!(
+            evaluate_pending_retry(
+                &p,
+                &RetryCheck {
+                    desired_value: "Changed intent",
                     now_ms: 1_001_000,
                     ..base_check
                 },
@@ -826,7 +971,7 @@ mod tests {
             evaluate_pending_retry(
                 &p,
                 &RetryCheck {
-                    live_title: "New title",
+                    live_value: "New title",
                     live_revision: &rev2,
                     now_ms: 1_001_000,
                     ..base_check
@@ -839,7 +984,7 @@ mod tests {
             evaluate_pending_retry(
                 &p,
                 &RetryCheck {
-                    live_title: "Competing title",
+                    live_value: "Competing title",
                     live_revision: &rev2,
                     now_ms: 1_001_000,
                     ..base_check
@@ -894,7 +1039,7 @@ mod tests {
                 StateUpdate {
                     state: WriteState::NeedsReconciliation,
                     reason: Some("expired"),
-                    observed_title: Some("Other"),
+                    observed_value: Some("Other"),
                     observed_revision: Some("rev-2"),
                     observed_time_ms: Some(1_010_000),
                 },
@@ -918,5 +1063,212 @@ mod tests {
         );
         assert!(journal.list_all().unwrap().is_empty());
         drop(lock);
+    }
+
+    #[test]
+    fn command_verification_distinguishes_title_and_description_bytes() {
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let desc = "Line 1\r\n  indented\n\n";
+        let desc_cmd =
+            item_update_command_json(WriteField::Description, uuid, "t-01", desc).unwrap();
+        assert!(verify_immutable_command(
+            WriteField::Description,
+            &desc_cmd,
+            uuid,
+            "t-01",
+            desc
+        ));
+        assert!(!verify_immutable_command(
+            WriteField::Description,
+            &desc_cmd,
+            uuid,
+            "t-01",
+            "Line 1\n  indented\n\n"
+        ));
+        assert!(!verify_immutable_command(
+            WriteField::Title,
+            &desc_cmd,
+            uuid,
+            "t-01",
+            desc
+        ));
+        let empty_cmd =
+            item_update_command_json(WriteField::Description, uuid, "t-01", "").unwrap();
+        assert!(verify_immutable_command(
+            WriteField::Description,
+            &empty_cmd,
+            uuid,
+            "t-01",
+            ""
+        ));
+        assert!(!verify_immutable_command(
+            WriteField::Title,
+            &empty_cmd,
+            uuid,
+            "t-01",
+            ""
+        ));
+        assert!(!verify_immutable_command(
+            WriteField::Description,
+            &format!(
+                r#"[{{"type":"item_update","uuid":"{uuid}","args":{{"id":"t-01","description":"","content":"x"}}}}]"#
+            ),
+            uuid,
+            "t-01",
+            ""
+        ));
+    }
+
+    #[test]
+    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let todoist_dir = dir.path().join("todoist");
+        std::fs::create_dir_all(&todoist_dir).unwrap();
+        let db_path = todoist_dir.join(DB_NAME);
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let cmd_json =
+            item_update_command_json(WriteField::Title, uuid, "t-01", "Legacy new").unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_writes (
+                 binding_key       TEXT NOT NULL,
+                 task_uid          TEXT NOT NULL,
+                 account_id        TEXT NOT NULL,
+                 source            TEXT NOT NULL,
+                 project_id        TEXT NOT NULL,
+                 provider_task_id  TEXT NOT NULL,
+                 uuid              TEXT NOT NULL UNIQUE,
+                 base_title        TEXT NOT NULL,
+                 base_revision     TEXT NOT NULL,
+                 target_title      TEXT NOT NULL,
+                 command_json      TEXT NOT NULL,
+                 earliest_send_ms  INTEGER NOT NULL,
+                 last_synced_ms    INTEGER NOT NULL,
+                 state             TEXT NOT NULL,
+                 reason            TEXT,
+                 observed_title    TEXT,
+                 observed_revision TEXT,
+                 PRIMARY KEY (binding_key, task_uid)
+             ) STRICT;",
+        )
+        .unwrap();
+        let uid = TaskUid::derived(&["test", "t-01"]);
+        let binding = "source:v1:todo:todoist:http://127.0.0.1:1:u-alpha";
+        conn.execute(
+            "INSERT INTO pending_writes VALUES (?1,?2,'u-alpha','todo','p-A','t-01',?3,'Legacy old','rev-1','Legacy new',?4,1000,2000,'uncertain','lost',NULL,NULL)",
+            params![binding, uid.as_str(), uuid, cmd_json],
+        )
+        .unwrap();
+        drop(conn);
+
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute_batch(
+                "ALTER TABLE pending_writes ADD COLUMN field TEXT NOT NULL DEFAULT 'title'",
+            )
+            .unwrap();
+            drop(tx);
+        }
+        let check_conn = Connection::open(&db_path).unwrap();
+        let col_count: usize = check_conn
+            .prepare("PRAGMA table_info(pending_writes)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .count();
+        assert_eq!(col_count, 17);
+        drop(check_conn);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let journal = WriteJournal::open(&path).unwrap();
+                    journal.list_all().unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            let rows = handle.join().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].field, WriteField::Title);
+            assert_eq!(rows[0].base_value, "Legacy old");
+            assert_eq!(rows[0].target_value, "Legacy new");
+            assert_eq!(rows[0].command_json, cmd_json);
+            assert_eq!(rows[0].earliest_send_ms, 1000);
+            assert_eq!(rows[0].last_synced_ms, 2000);
+            assert_eq!(rows[0].state, WriteState::Uncertain);
+        }
+
+        let mut journal = WriteJournal::open(dir.path()).unwrap();
+        let desc_uid = TaskUid::derived(&["test", "t-02"]);
+        let desc_uuid = "22222222-3333-4444-8555-666666666666";
+        let desc_cmd =
+            item_update_command_json(WriteField::Description, desc_uuid, "t-02", "Body\r\nline")
+                .unwrap();
+        journal
+            .insert_in_flight(&PendingWrite {
+                binding_key: binding.into(),
+                task_uid: desc_uid.as_str().into(),
+                account_id: "u-alpha".into(),
+                source: "todo".into(),
+                project_id: "p-A".into(),
+                provider_task_id: "t-02".into(),
+                uuid: desc_uuid.into(),
+                field: WriteField::Description,
+                base_value: "Old\n".into(),
+                base_revision: "rev-d".into(),
+                target_value: "Body\r\nline".into(),
+                command_json: desc_cmd,
+                earliest_send_ms: 3000,
+                last_synced_ms: 3000,
+                state: WriteState::Uncertain,
+                reason: None,
+                observed_value: None,
+                observed_revision: None,
+            })
+            .unwrap();
+        let raw_conn = Connection::open(&db_path).unwrap();
+        let (bt, tt, ot): (String, String, Option<String>) = raw_conn
+            .query_row(
+                "SELECT base_title, target_title, observed_title FROM pending_writes WHERE uuid = ?1",
+                params![desc_uuid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((bt.as_str(), tt.as_str(), ot), ("", "", None));
+        journal
+            .mark_state(
+                binding,
+                &desc_uid,
+                desc_uuid,
+                StateUpdate {
+                    state: WriteState::NeedsReconciliation,
+                    reason: Some("changed"),
+                    observed_value: Some("Remote\nbody"),
+                    observed_revision: Some("rev-d2"),
+                    observed_time_ms: Some(4000),
+                },
+            )
+            .unwrap();
+        let loaded = journal.get(binding, &desc_uid).unwrap().unwrap();
+        assert_eq!(loaded.observed_value.as_deref(), Some("Remote\nbody"));
+        assert_eq!(loaded.last_synced_ms, 4000);
+        raw_conn
+            .execute(
+                "UPDATE pending_writes SET base_value = NULL WHERE uuid = ?1",
+                params![desc_uuid],
+            )
+            .unwrap();
+        assert!(matches!(
+            journal.get(binding, &desc_uid),
+            Err(BackendError::Io(_))
+        ));
     }
 }

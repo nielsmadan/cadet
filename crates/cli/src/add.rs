@@ -182,6 +182,7 @@ fn resolve_seed(
             pair,
             config_path,
             AssignmentMode::NewTask,
+            false,
         )?;
     }
     let title = scratch.title.take().unwrap_or(title);

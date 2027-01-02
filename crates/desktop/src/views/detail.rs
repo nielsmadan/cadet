@@ -986,7 +986,9 @@ impl DetailEditorState {
         }
         if !self.is_dirty() {
             let is_same = detail.revision == self.base_revision
-                && detail.config.fields == self.detail.config.fields;
+                && detail.config.fields == self.detail.config.fields
+                && detail.task.title == self.detail.task.title
+                && detail.task.body == self.detail.task.body;
             if is_same {
                 // Leaves the inputs alone, with the cursor and selection the user has in them.
                 self.detail = detail;
@@ -2887,7 +2889,7 @@ fn render_main_column(
     weak: &WeakEntity<CadetWindow>,
     cx: &App,
 ) -> AnyElement {
-    let can_edit_body = rights.edit || editor.body_dirty;
+    let can_edit_body = rights.description || editor.body_dirty;
     let body_shortcut =
         shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::ToggleBodyEdit.id(), cx);
     let weak_title_save = weak.clone();
@@ -3142,7 +3144,7 @@ fn render_main_column(
                                 ),
                         )
                         .child(if editor.body_editing {
-                            let hint_text = if !rights.edit {
+                            let hint_text = if !rights.description {
                                 "Saving is off for now · Esc for preview"
                             } else {
                                 "⌘Enter to save · Esc for preview"
@@ -3157,7 +3159,7 @@ fn render_main_column(
                                             "detail-body-textarea-wrap",
                                             Textarea::new(&editor.body_textarea)
                                                 .aria_label("Task description")
-                                                .readonly(!rights.edit && !editor.body_dirty)
+                                                .readonly(!rights.description && !editor.body_dirty)
                                                 .h(px(if stacked { 220. } else { 300. })),
                                         ),
                                     ),
@@ -3229,8 +3231,8 @@ fn render_main_column(
                                                     "detail-body-save-btn",
                                                     "Save",
                                                     "Save description",
-                                                    editor.body_dirty && rights.edit,
-                                                    rights.edit,
+                                                    editor.body_dirty && rights.description,
+                                                    rights.description,
                                                     reveal,
                                                     palette,
                                                     move |window, cx| {
@@ -3339,8 +3341,8 @@ fn render_main_column(
                                                 "detail-preview-save-btn",
                                                 "Save Description",
                                                 "Save description",
-                                                rights.edit,
-                                                rights.edit,
+                                                rights.description,
+                                                rights.description,
                                                 reveal,
                                                 palette,
                                                 move |window, cx| {

@@ -1847,14 +1847,26 @@ impl CadetService {
         changes: TaskChanges,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.update_task_with_wait(project_id, uid, expected_revision, changes, today, &|_| {})
+        self.update_task_with_wait(
+            project_id,
+            uid,
+            expected_revision,
+            None,
+            None,
+            changes,
+            today,
+            &|_| {},
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_task_with_wait(
         &self,
         project_id: &str,
         uid: &str,
         expected_revision: &Revision,
+        expected_title: Option<&str>,
+        expected_body: Option<&str>,
         changes: TaskChanges,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
@@ -1873,6 +1885,8 @@ impl CadetService {
             || !changes.fields.is_empty();
         if changes.is_title_only() {
             self.require_capability(&reg, &project, Capability::EditTitle)?;
+        } else if changes.is_description_only() {
+            self.require_capability(&reg, &project, Capability::EditDescription)?;
         } else if has_non_state || changes.state.is_none() {
             self.require_capability(&reg, &project, Capability::Edit)?;
         }
@@ -1881,7 +1895,13 @@ impl CadetService {
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
         mark_write_started();
-        let updated_task = opened.update(&task_uid, expected_revision, changes)?;
+        let updated_task = opened.update(
+            &task_uid,
+            expected_revision,
+            expected_title,
+            expected_body,
+            changes,
+        )?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
         let outcome = opened.updated(cfg, updated_task, expected_revision.clone(), today);
@@ -1927,6 +1947,8 @@ impl CadetService {
             || !tags.remove.is_empty();
         if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
             self.require_capability(&reg, &project, Capability::EditTitle)?;
+        } else if changes.is_description_only() && tags.add.is_empty() && tags.remove.is_empty() {
+            self.require_capability(&reg, &project, Capability::EditDescription)?;
         } else if has_non_state || changes.state.is_none() {
             self.require_capability(&reg, &project, Capability::Edit)?;
         }
@@ -1949,7 +1971,7 @@ impl CadetService {
             #[cfg(test)]
             self.maybe_crash(CrashMoment::Before, project_id);
             mark_write_started();
-            match opened.update(&task_uid, &before_revision, changes) {
+            match opened.update(&task_uid, &before_revision, None, None, changes) {
                 Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {
                     reset_write_started();
                 }
@@ -3251,10 +3273,18 @@ impl Opened {
         &self,
         uid: &TaskUid,
         expected: &Revision,
+        expected_title: Option<&str>,
+        expected_body: Option<&str>,
         changes: TaskChanges,
     ) -> Result<Task, ServiceError> {
         self.app()
-            .update_with_expected_revision(uid, expected, changes)
+            .update_with_expected_revision_and_text(
+                uid,
+                expected,
+                expected_title,
+                expected_body,
+                changes,
+            )
             .map_err(|err| match err {
                 AppError::Backend(BackendError::RevisionMismatch) => {
                     ServiceError::RevisionConflict {
@@ -4038,6 +4068,8 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         expected_revision: Revision,
+        expected_title: Option<String>,
+        expected_body: Option<String>,
         changes: TaskChanges,
         today: jiff::civil::Date,
         detail_generation: Option<u64>,
@@ -4381,6 +4413,8 @@ pub(crate) fn execute_command_with_wait(
             project_id,
             uid,
             expected_revision,
+            expected_title,
+            expected_body,
             changes,
             today,
             detail_generation,
@@ -4390,6 +4424,8 @@ pub(crate) fn execute_command_with_wait(
                 &project_id,
                 &uid,
                 &expected_revision,
+                expected_title.as_deref(),
+                expected_body.as_deref(),
                 changes,
                 today,
                 on_lock_wait,

@@ -619,7 +619,8 @@ fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppCo
         "the E shortcut must not enter body edit mode"
     );
     assert!(
-        desk.toast().contains("does not support editing tasks"),
+        desk.toast()
+            .contains("does not support editing task descriptions"),
         "{}",
         desk.toast()
     );
@@ -667,7 +668,8 @@ fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppCo
         "the body must not enter edit mode on a title-only source"
     );
     assert!(
-        desk.toast().contains("does not support editing tasks"),
+        desk.toast()
+            .contains("does not support editing task descriptions"),
         "{}",
         desk.toast()
     );
@@ -779,4 +781,442 @@ fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppCo
         );
     }
     assert!(fake.take_write_commands().is_empty());
+}
+
+#[gpui::test]
+fn desktop_todoist_description_only_detail_controls_and_exact_edit(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+    use cadet_desktop::state::DetailRights;
+    use cadet_sources::todoist::fake::with;
+    use cadet_sources::todoist::writes::{WriteField, WriteState, pending_writes};
+    use std::sync::Arc;
+
+    let machines = Machines::new();
+    let fake = Arc::new(FakeTodoist::start(ALPHA_TOKEN, "u-alpha"));
+    fake.also_answer_for(BETA_TOKEN, "u-beta");
+    let rich = with(
+        item("t-01", "p-A", "Shared desktop task"),
+        json!({
+            "description": "Original desktop body",
+            "priority": 4,
+            "labels": ["desk", "keep"],
+            "due": {
+                "date": "2026-03-28T07:00:00Z",
+                "timezone": "Europe/Berlin",
+                "string": "every day at 08:00",
+                "lang": "en",
+                "is_recurring": true,
+            },
+            "deadline": {"date": "2026-04-25"},
+            "duration": {"amount": 25, "unit": "minute"},
+            "section_id": "s-1",
+            "responsible_uid": "u-collab",
+            "comments": [{"id": "c-1", "content": "Desktop comment"}],
+            "x_unknown_desktop": {"keep": 42},
+        }),
+    );
+    fake.set_user_full(
+        "u-alpha",
+        "a1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "sections": [{"id": "s-1", "name": "Desk", "project_id": "p-A", "is_deleted": false}],
+            "items": [rich],
+        }),
+    );
+    fake.set_user_full(
+        "u-beta",
+        "b1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "sections": [],
+            "items": [item("t-01", "p-A", "Shared desktop task")],
+        }),
+    );
+
+    let desc_only = fake.adapters_description_writable();
+    save(
+        &machines,
+        todoist_form("todo", &fake, "u-alpha", ALPHA_TOKEN),
+        &desc_only,
+    );
+    let mut desk = start(&machines, &desc_only, cx);
+    let task_a = desk.task(HOME, "Shared desktop task");
+    desk.open_task(&task_a);
+    settle(&mut desk);
+    fake.take_write_commands();
+
+    assert_eq!(
+        desk.read(|w| w.model().detail_rights(HOME)),
+        DetailRights {
+            description: true,
+            ..DetailRights::NONE
+        }
+    );
+
+    desk.cx.simulate_accessibility_activation();
+    let tree = a11y::wait_for_tree(&mut desk.cx, "the description-only detail", |tree| {
+        a11y::find_node(tree, "detail-body-edit-btn").is_some()
+    });
+    let edit_btn = a11y::find_node(&tree, "detail-body-edit-btn").unwrap();
+    assert!(a11y::node_is_actionable(edit_btn));
+    for id in [
+        "detail-prop-state",
+        "detail-prop-priority",
+        "detail-prop-due",
+        "detail-edit-tags-btn",
+        "detail-add-prereq-btn",
+        "detail-delete-btn",
+        "detail-field-clear-deadline",
+        "detail-field-clear-duration",
+        "detail-field-clear-section",
+        "detail-field-clear-assignee",
+    ] {
+        let node = a11y::find_node(&tree, id)
+            .unwrap_or_else(|| panic!("{id} should be rendered in the detail view"));
+        assert!(
+            !a11y::node_is_actionable(node),
+            "{id} must not be actionable on a description-only source"
+        );
+    }
+
+    desk.type_title("Blocked title edit");
+    desk.act(|w, _, cx| {
+        let e = w.detail_editor().unwrap();
+        assert_eq!(
+            (e.title_input.read(cx).value().to_string(), e.title_dirty),
+            ("Shared desktop task".into(), false),
+            "typing into a readonly title input on a description-only source must be ignored"
+        );
+    });
+    desk.act(|w, window, cx| {
+        let input = w.detail_editor().unwrap().title_input.clone();
+        input.update(cx, |state, cx| {
+            state.set_value("Blocked title edit", window, cx)
+        });
+        w.commit_detail_title(window, cx);
+    });
+    settle(&mut desk);
+    assert!(
+        desk.toast()
+            .contains("does not support editing task titles"),
+        "{}",
+        desk.toast()
+    );
+    assert!(fake.take_write_commands().is_empty());
+    desk.act(|w, window, cx| w.discard_detail_title(window, cx));
+    desk.pass(std::time::Duration::from_secs(5));
+
+    let raw_before = fake.raw_item("u-alpha", "t-01").unwrap();
+    desk.keys("e");
+    settle(&mut desk);
+    assert!(desk.read(|w| w.detail_editor().unwrap().body_editing()));
+
+    let multiline = "\r\nLine 1  \r\n\n  indented café\nlast line\n";
+    desk.act(|w, window, cx| {
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| state.set_value(multiline, window, cx));
+        w.commit_detail_body(true, window, cx);
+    });
+    desk.wait("desktop description edit saved", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.body == multiline && !e.body_dirty)
+    });
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    let mut keys: Vec<&str> = cmds[0]
+        .args
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["description", "id"]);
+    assert_eq!(cmds[0].args["description"], multiline);
+    let raw_after = fake.raw_item("u-alpha", "t-01").unwrap();
+    assert_eq!(raw_after["description"], multiline);
+    for untouched in [
+        "content",
+        "priority",
+        "labels",
+        "due",
+        "deadline",
+        "duration",
+        "section_id",
+        "responsible_uid",
+        "comments",
+        "x_unknown_desktop",
+    ] {
+        assert_eq!(raw_after[untouched], raw_before[untouched], "{untouched}");
+    }
+    assert!(pending_writes(&machines.mac()).unwrap().is_empty());
+
+    fake.advance_clock(1_000);
+    fake.set_item_description("u-alpha", "t-01", "Remote description edit");
+    desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Stale desktop body", window, cx)
+        });
+    });
+    desk.act(|w, window, cx| w.commit_detail_body(true, window, cx));
+    settle(&mut desk);
+    assert!(fake.take_write_commands().is_empty());
+    assert!(
+        desk.read(|w| w.detail_editor().unwrap().conflict.is_some()),
+        "toast={}",
+        desk.toast()
+    );
+    desk.act(|w, window, cx| {
+        w.discard_detail_body(window, cx);
+        w.pop_detail(window, cx);
+    });
+    refresh(&mut desk);
+
+    let norm_adapters = fake.adapters_description_writable();
+    let mut norm_desk = start(&machines, &norm_adapters, cx);
+    fake.set_item_description("u-alpha", "t-01", "a");
+    refresh(&mut norm_desk);
+    norm_desk.open_task(&norm_desk.task(HOME, "Shared desktop task"));
+    settle(&mut norm_desk);
+    fake.set_item_description("u-alpha", "t-01", "a  ");
+    norm_desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| state.set_value("b", window, cx));
+    });
+    norm_desk.act(|w, window, cx| w.commit_detail_body(true, window, cx));
+    settle(&mut norm_desk);
+    assert!(fake.take_write_commands().is_empty());
+    assert!(norm_desk.read(|w| w.detail_editor().unwrap().conflict.is_some()));
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-01").unwrap()["description"],
+        "a  "
+    );
+    norm_desk.act(|w, window, cx| w.keep_mine_detail_edits(window, cx));
+    norm_desk.wait("keep mine saved after trailing-space conflict", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.body == "b" && !e.body_dirty && e.conflict.is_none())
+    });
+    let keep_cmds = fake.take_write_commands();
+    assert_eq!(keep_cmds.len(), 1);
+    assert_eq!(keep_cmds[0].args["description"], "b");
+
+    fake.set_item_description("u-alpha", "t-01", "Line 1\n");
+    norm_desk.act(|w, window, cx| {
+        w.discard_detail_body(window, cx);
+        w.pop_detail(window, cx);
+    });
+    refresh(&mut norm_desk);
+    norm_desk.open_task(&norm_desk.task(HOME, "Shared desktop task"));
+    settle(&mut norm_desk);
+    fake.set_item_description("u-alpha", "t-01", "Line 1\r\n");
+    norm_desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| state.set_value("Line 2", window, cx));
+    });
+    norm_desk.act(|w, window, cx| w.commit_detail_body(true, window, cx));
+    settle(&mut norm_desk);
+    assert!(fake.take_write_commands().is_empty());
+    assert!(norm_desk.read(|w| w.detail_editor().unwrap().conflict.is_some()));
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-01").unwrap()["description"],
+        "Line 1\r\n"
+    );
+    drop(norm_desk);
+
+    let fake_for_hook = Arc::clone(&fake);
+    let concurrent_adapters = fake.adapters_description_writable_with(
+        0,
+        Some(Arc::new(move || {
+            fake_for_hook.advance_clock(500);
+            fake_for_hook.set_item_content("u-alpha", "t-01", "Concurrent desktop title");
+        })),
+    );
+    let mut conc_desk = start(&machines, &concurrent_adapters, cx);
+    conc_desk.open_task(&conc_desk.task(HOME, "Shared desktop task"));
+    settle(&mut conc_desk);
+    conc_desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| state.set_value("", window, cx));
+        w.commit_detail_body(true, window, cx);
+    });
+    conc_desk.wait("desktop clear description saved", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.body.is_empty() && !e.body_dirty)
+    });
+    let clear_cmds = fake.take_write_commands();
+    assert_eq!(clear_cmds.len(), 1);
+    assert_eq!(clear_cmds[0].args["description"], "");
+    let cleared_raw = fake.raw_item("u-alpha", "t-01").unwrap();
+    assert_eq!(cleared_raw["description"], "");
+    assert_eq!(cleared_raw["content"], "Concurrent desktop title");
+
+    fake.lose_next_write_reply(false, false);
+    conc_desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Retry desktop\nbody", window, cx)
+        });
+        w.commit_detail_body(true, window, cx);
+    });
+    settle(&mut conc_desk);
+    let first = fake.take_write_commands();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        pending_writes(&machines.mac()).unwrap()[0].field,
+        WriteField::Description
+    );
+    drop(conc_desk);
+
+    let mut restarted = start(&machines, &fake.adapters_description_writable(), cx);
+    restarted.open_task(&restarted.task(HOME, "Concurrent desktop title"));
+    settle(&mut restarted);
+    restarted.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Retry desktop\nbody", window, cx)
+        });
+        w.commit_detail_body(true, window, cx);
+    });
+    restarted.wait("desktop description retry succeeded", |w| {
+        w.active_requests() == 0
+            && w.detail_editor()
+                .is_some_and(|e| e.detail.task.body == "Retry desktop\nbody" && !e.body_dirty)
+    });
+    let retry = fake.take_write_commands();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].uuid, first[0].uuid);
+    assert_eq!(retry[0].raw_body, first[0].raw_body);
+    assert!(pending_writes(&machines.mac()).unwrap().is_empty());
+
+    fake.lose_next_write_reply(false, false);
+    restarted.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Uncertain before competing", window, cx)
+        });
+        w.commit_detail_body(true, window, cx);
+    });
+    settle(&mut restarted);
+    fake.take_write_commands();
+    drop(restarted);
+
+    fake.advance_clock(2_000);
+    fake.set_item_description("u-alpha", "t-01", "Competing desktop description");
+    let mut restarted2 = start(&machines, &fake.adapters_description_writable(), cx);
+    restarted2.open_task(&restarted2.task(HOME, "Concurrent desktop title"));
+    settle(&mut restarted2);
+    restarted2.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Uncertain before competing", window, cx)
+        });
+        w.commit_detail_body(true, window, cx);
+    });
+    settle(&mut restarted2);
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(&machines.mac()).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
+
+    restarted2.act(|w, window, cx| {
+        w.discard_detail_body(window, cx);
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| {
+            state.set_value("Old body from alpha before switch", window, cx)
+        });
+    });
+    let mut switch_form = todoist_form("todo", &fake, "u-beta", BETA_TOKEN);
+    switch_form.replace = true;
+    save(
+        &machines,
+        switch_form,
+        &fake.adapters_description_writable(),
+    );
+    fake.take_write_commands();
+    restarted2.act(|w, window, cx| w.commit_detail_body(true, window, cx));
+    settle(&mut restarted2);
+    assert!(
+        restarted2.toast().contains("changed its target"),
+        "{}",
+        restarted2.toast()
+    );
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.raw_item("u-beta", "t-01").unwrap()["description"], "");
+
+    let both = fake.adapters_title_and_description_writable();
+    let mut both_desk = start(&machines, &both, cx);
+    both_desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    settle(&mut both_desk);
+    both_desk.open_task(&both_desk.task(HOME, "Shared desktop task"));
+    settle(&mut both_desk);
+    assert_eq!(
+        both_desk.read(|w| w.model().detail_rights(HOME)),
+        DetailRights {
+            title: true,
+            description: true,
+            ..DetailRights::NONE
+        }
+    );
+    both_desk.type_title("Mixed title");
+    both_desk.act(|w, window, cx| {
+        w.set_detail_body_editing(true, window, cx);
+        let area = w.detail_editor().unwrap().body_textarea.clone();
+        area.update(cx, |state, cx| state.replace("Mixed body", window, cx));
+    });
+    both_desk.read(|w| {
+        let e = w.detail_editor().unwrap();
+        assert!(e.title_dirty && e.body_dirty);
+    });
+    fake.take_write_commands();
+    both_desk.act(|w, window, cx| w.keep_mine_detail_edits(window, cx));
+    settle(&mut both_desk);
+    assert!(
+        both_desk.toast().contains("does not support editing tasks"),
+        "{}",
+        both_desk.toast()
+    );
+    assert!(fake.take_write_commands().is_empty());
+    both_desk.pass(std::time::Duration::from_secs(5));
+    both_desk.act(|w, _, cx| {
+        let mixed = cadet_app::TaskChanges {
+            title: Some("Mixed title".into()),
+            body: Some("Mixed body".into()),
+            ..Default::default()
+        };
+        w.request_triage_update(both_desk_ref(w), mixed, cx);
+    });
+    settle(&mut both_desk);
+    assert!(
+        both_desk.toast().contains("does not support editing tasks"),
+        "{}",
+        both_desk.toast()
+    );
+    assert!(fake.take_write_commands().is_empty());
+    let beta_raw = fake.raw_item("u-beta", "t-01").unwrap();
+    assert_eq!(beta_raw["content"], "Shared desktop task");
+    assert_eq!(beta_raw["description"], "");
+}
+
+fn both_desk_ref(w: &cadet_desktop::window::CadetWindow) -> cadet_desktop::service::TaskRef {
+    let detail = &w.detail_editor().unwrap().detail;
+    cadet_desktop::service::TaskRef {
+        project_id: detail.project.id.clone(),
+        uid: detail.task.uid.as_str().to_string(),
+        key: detail.task.key.clone(),
+    }
 }

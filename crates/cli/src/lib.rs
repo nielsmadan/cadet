@@ -3569,17 +3569,22 @@ fn apply_assignment(
     pair: &str,
     config_path: &str,
     mode: AssignmentMode,
+    exact_body: bool,
 ) -> Result<(), String> {
     let (name, raw) = pair
         .split_once('=')
         .ok_or_else(|| format!("expected name=value, got `{pair}`"))?;
     let name = name.trim();
     if name == "body" {
-        let body = trim_blank_lines(raw);
-        changes.body = Some(if body.is_empty() {
-            String::new()
+        changes.body = Some(if exact_body {
+            raw.to_string()
         } else {
-            format!("\n{body}\n")
+            let body = trim_blank_lines(raw);
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!("\n{body}\n")
+            }
         });
         return Ok(());
     }
@@ -4698,21 +4703,29 @@ fn required_write_capabilities(command: &Cmd) -> Vec<Capability> {
             let mut caps = Vec::new();
             let mut has_state = false;
             let mut has_title = false;
+            let mut has_body = false;
             let mut has_other = false;
             for item in assignments {
                 match item.split_once('=').map(|(k, _)| k.trim()) {
                     Some("state") => has_state = true,
                     Some("title") => has_title = true,
+                    Some("body") => has_body = true,
                     _ => has_other = true,
                 }
             }
             if has_state {
                 caps.push(Capability::ChangeState);
             }
-            if has_other || (has_state && has_title) || (caps.is_empty() && !has_title) {
+            if has_other
+                || (has_title && has_body)
+                || (has_state && (has_title || has_body))
+                || (caps.is_empty() && !has_title && !has_body)
+            {
                 caps.push(Capability::Edit);
             } else if has_title {
                 caps.push(Capability::EditTitle);
+            } else if has_body {
+                caps.push(Capability::EditDescription);
             }
             caps
         }
@@ -4725,8 +4738,8 @@ fn required_write_capabilities(command: &Cmd) -> Vec<Capability> {
         Cmd::Depends { .. } => vec![Capability::ChangeDependencies],
         Cmd::Edit {
             body_file: Some(_), ..
-        }
-        | Cmd::Edit {
+        } => vec![Capability::EditDescription],
+        Cmd::Edit {
             append_body_file: Some(_),
             ..
         } => vec![Capability::Edit],
@@ -4771,7 +4784,9 @@ fn run_in_project(
         AddError(Box<dyn std::error::Error>),
         EditBody {
             key: String,
-            edit: BodyEdit,
+            raw: String,
+            expected: Option<Revision>,
+            append: bool,
         },
         Other(Cmd),
     }
@@ -4943,10 +4958,9 @@ fn run_in_project(
             }
             Prepared::EditBody {
                 key,
-                edit: BodyEdit::Replace {
-                    body: format_body_file_text(&raw),
-                    expected: if_revision.map(Revision::from_raw),
-                },
+                raw,
+                expected: if_revision.map(Revision::from_raw),
+                append: false,
             }
         }
         Prepared::Other(Cmd::Edit {
@@ -4960,7 +4974,9 @@ fn run_in_project(
             }
             Prepared::EditBody {
                 key,
-                edit: BodyEdit::Append(format_body_file_text(&raw)),
+                raw,
+                expected: None,
+                append: true,
             }
         }
         other => other,
@@ -5383,9 +5399,24 @@ fn run_in_project(
                     }));
                 }
                 Prepared::AddError(error) => return Err(error),
-                Prepared::EditBody { key, edit } => {
+                Prepared::EditBody {
+                    key,
+                    raw,
+                    expected,
+                    append,
+                } => {
                     let k = parse_key(reg, app, names, &key)?;
                     let written_key = format_write_key(names, &k, foreign_write);
+                    let edit = if append {
+                        BodyEdit::Append(format_body_file_text(&raw))
+                    } else {
+                        let body = if app.exact_body() {
+                            raw
+                        } else {
+                            format_body_file_text(&raw)
+                        };
+                        BodyEdit::Replace { body, expected }
+                    };
                     let conflict_help = match &edit {
                         BodyEdit::Replace {
                             expected: Some(_), ..
@@ -5688,6 +5719,7 @@ fn run_in_project(
                             pair,
                             &config_path,
                             AssignmentMode::ExistingTask { today: today(now)? },
+                            app.exact_body(),
                         )?;
                     }
                     let t = app.update(&k, changes)?;

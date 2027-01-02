@@ -553,3 +553,451 @@ fn cli_todoist_title_edit_preserves_rich_fields_gates_non_title_and_handles_rest
         assert!(ob.waiting_changes().unwrap().is_empty());
     }
 }
+
+#[test]
+fn cli_todoist_description_edit_preserves_exact_text_clears_guards_mixed_and_recovers() {
+    use cadet_sources::todoist::fake::with;
+    use cadet_sources::todoist::writes::{WriteField, WriteState, pending_writes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let fake = Arc::new(FakeTodoist::start(ALPHA_TOKEN, "u-alpha"));
+    fake.also_answer_for(BETA_TOKEN, "u-beta");
+    let rich = with(
+        item("t-rich", "p-A", "Rich CLI task"),
+        json!({
+            "description": "Original\nbody",
+            "priority": 4,
+            "labels": ["cli", "keep"],
+            "due": {
+                "date": "2026-03-28T07:00:00Z",
+                "timezone": "Europe/Berlin",
+                "string": "every day at 08:00",
+                "lang": "en",
+                "is_recurring": true,
+            },
+            "deadline": {"date": "2026-04-20"},
+            "duration": {"amount": 30, "unit": "minute"},
+            "parent_id": "t-01",
+            "section_id": "s-1",
+            "responsible_uid": "u-collab",
+            "comments": [{"id": "c-1", "content": "CLI comment"}],
+            "x_unknown_cli": {"keep": true},
+        }),
+    );
+    fake.set_user_full(
+        "u-alpha",
+        "c1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "sections": [{"id": "s-1", "name": "Focus", "project_id": "p-A", "is_deleted": false}],
+            "items": [item("t-01", "p-A", "Parent"), item("t-ord", "p-A", "Plain CLI task"), rich],
+        }),
+    );
+    fake.set_user_full(
+        "u-beta",
+        "b1",
+        json!({
+            "projects": [project("p-A", "Home")],
+            "items": [item("t-ord", "p-A", "Plain CLI task")],
+        }),
+    );
+
+    save_token(home, "todo", &fake, None, ALPHA_TOKEN);
+    let desc_adapters = fake.adapters_description_writable_with(60_000, None);
+    ok(
+        home,
+        &["source", "add", "todo", "--type", "todoist"],
+        &desc_adapters,
+    );
+    let tasks = list(home, "todo/p-A", &desc_adapters);
+    let ord_key = named(&tasks, "Plain CLI task").unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rich_key = named(&tasks, "Rich CLI task").unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ord_target = format!("todo/p-A/{ord_key}");
+    let rich_target = format!("todo/p-A/{rich_key}");
+
+    let body_file = dir.path().join("desc.md");
+    let exact_file_text = "\r\nLine 1  \r\n\n  indented café\nlast line\n";
+    std::fs::write(&body_file, exact_file_text).unwrap();
+    let body_file_arg = body_file.to_str().unwrap();
+
+    fake.take_asked();
+    fake.take_write_commands();
+    for adapters in [fake.adapters(), fake.adapters_writable()] {
+        for args in [
+            vec!["set", ord_target.as_str(), "body=Blocked"],
+            vec!["edit", ord_target.as_str(), "--body-file", body_file_arg],
+        ] {
+            let refused = run(home, &args, &adapters);
+            assert!(!refused.ok, "{args:?}");
+            assert!(
+                refused.stderr.contains("does not support"),
+                "{}",
+                refused.stderr
+            );
+        }
+    }
+    assert!(fake.take_asked().is_empty());
+    assert!(fake.take_write_commands().is_empty());
+
+    let rich_before = fake.raw_item("u-alpha", "t-rich").unwrap();
+    let set_text = "Line A\n  indented  \r\nLine B\n";
+    ok(
+        home,
+        &["set", &rich_target, &format!("body={set_text}")],
+        &desc_adapters,
+    );
+    let cmds = fake.take_write_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].command_type, "item_update");
+    let mut keys: Vec<&str> = cmds[0]
+        .args
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["description", "id"]);
+    assert_eq!(cmds[0].args["description"], set_text);
+    let rich_after = fake.raw_item("u-alpha", "t-rich").unwrap();
+    assert_eq!(rich_after["description"], set_text);
+    for untouched in [
+        "content",
+        "priority",
+        "labels",
+        "due",
+        "deadline",
+        "duration",
+        "parent_id",
+        "section_id",
+        "responsible_uid",
+        "comments",
+        "x_unknown_cli",
+    ] {
+        assert_eq!(rich_after[untouched], rich_before[untouched], "{untouched}");
+    }
+    let shown: Value =
+        serde_json::from_str(&ok(home, &["show", "--json", &rich_target], &desc_adapters).stdout)
+            .unwrap();
+    assert_eq!(shown["task"]["body"], set_text);
+
+    let rich_rev = shown["revision"].as_str().unwrap().to_string();
+    let stale_file = run(
+        home,
+        &[
+            "edit",
+            &rich_target,
+            "--body-file",
+            body_file_arg,
+            "--if-revision",
+            "stale-rev",
+        ],
+        &desc_adapters,
+    );
+    assert!(!stale_file.ok);
+    assert!(fake.take_write_commands().is_empty());
+
+    ok(
+        home,
+        &[
+            "edit",
+            &rich_target,
+            "--body-file",
+            body_file_arg,
+            "--if-revision",
+            &rich_rev,
+        ],
+        &desc_adapters,
+    );
+    let file_cmds = fake.take_write_commands();
+    assert_eq!(file_cmds.len(), 1);
+    assert_eq!(file_cmds[0].args["description"], exact_file_text);
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-rich").unwrap()["description"],
+        exact_file_text
+    );
+
+    let both = fake.adapters_title_and_description_writable();
+    for (adapters, args) in [
+        (
+            desc_adapters.clone(),
+            vec!["set", rich_target.as_str(), "title=Blocked"],
+        ),
+        (
+            desc_adapters.clone(),
+            vec!["set", rich_target.as_str(), "body=Blocked", "priority=p1"],
+        ),
+        (
+            desc_adapters.clone(),
+            vec!["set", rich_target.as_str(), "state=done", "body=Blocked"],
+        ),
+        (
+            desc_adapters.clone(),
+            vec![
+                "edit",
+                rich_target.as_str(),
+                "--append-body-file",
+                body_file_arg,
+            ],
+        ),
+        (
+            both,
+            vec!["set", rich_target.as_str(), "title=Mixed", "body=Mixed"],
+        ),
+    ] {
+        let refused = run(home, &args, &adapters);
+        assert!(!refused.ok, "{args:?}");
+        assert!(
+            refused.stderr.contains("does not support"),
+            "{}",
+            refused.stderr
+        );
+    }
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-rich").unwrap()["content"],
+        "Rich CLI task"
+    );
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-rich").unwrap()["description"],
+        exact_file_text
+    );
+
+    fake.advance_clock(1_000);
+    let fake_for_hook = Arc::clone(&fake);
+    let concurrent_adapters = fake.adapters_description_writable_with(
+        0,
+        Some(Arc::new(move || {
+            fake_for_hook.advance_clock(500);
+            fake_for_hook.set_item_content("u-alpha", "t-rich", "Concurrent CLI title");
+        })),
+    );
+    ok(home, &["set", &rich_target, "body="], &concurrent_adapters);
+    let clear_cmds = fake.take_write_commands();
+    assert_eq!(clear_cmds.len(), 1);
+    assert_eq!(clear_cmds[0].args["description"], "");
+    let rich_cleared = fake.raw_item("u-alpha", "t-rich").unwrap();
+    assert_eq!(rich_cleared["description"], "");
+    assert_eq!(rich_cleared["content"], "Concurrent CLI title");
+
+    fake.advance_clock(1_000);
+    fake.set_item_description("u-alpha", "t-ord", "Changed remotely before CLI set");
+    let stale = run(
+        home,
+        &["set", &ord_target, "body=Stale CLI body"],
+        &desc_adapters,
+    );
+    assert!(!stale.ok);
+    assert!(fake.take_write_commands().is_empty());
+
+    ok(
+        home,
+        &["source", "ls"],
+        &fake.adapters_description_writable(),
+    );
+    fake.lose_next_write_reply(false, false);
+    let uncertain = run(
+        home,
+        &["set", &ord_target, "body=Retry CLI\nbody"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!uncertain.ok);
+    let first = fake.take_write_commands();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        pending_writes(home).unwrap()[0].field,
+        WriteField::Description
+    );
+
+    fake.answer_as("u-beta");
+    let rebound = run(
+        home,
+        &["set", &ord_target, "body=Retry CLI\nbody"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!rebound.ok);
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(fake.raw_item("u-beta", "t-ord").unwrap()["description"], "");
+
+    fake.answer_as("u-alpha");
+    ok(
+        home,
+        &["set", &ord_target, "body=Retry CLI\nbody"],
+        &fake.adapters_description_writable(),
+    );
+    let retry = fake.take_write_commands();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].uuid, first[0].uuid);
+    assert_eq!(retry[0].raw_body, first[0].raw_body);
+    assert_eq!(fake.apply_count("u-alpha", "t-ord"), 1);
+    assert!(pending_writes(home).unwrap().is_empty());
+
+    fake.lose_next_write_reply(false, false);
+    let uncertain2 = run(
+        home,
+        &["set", &ord_target, "body=Lost before competing"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!uncertain2.ok);
+    fake.take_write_commands();
+    fake.advance_clock(2_000);
+    fake.set_item_description("u-alpha", "t-ord", "Competing CLI description");
+    let blocked = run(
+        home,
+        &["set", &ord_target, "body=Lost before competing"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!blocked.ok);
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(home).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
+
+    cadet_sources::todoist::writes::reconcile_pending_write(
+        home,
+        &pending_writes(home).unwrap()[0].binding_key,
+        &cadet_core::TaskUid::parse(&pending_writes(home).unwrap()[0].task_uid).unwrap(),
+        &pending_writes(home).unwrap()[0].uuid,
+    )
+    .unwrap();
+    ok(
+        home,
+        &["source", "ls"],
+        &fake.adapters_description_writable(),
+    );
+    fake.lose_next_write_reply(true, false);
+    let lost_applied = run(
+        home,
+        &["set", &ord_target, "body=Applied before lost reply"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!lost_applied.ok);
+    fake.take_write_commands();
+    let retry_applied = run(
+        home,
+        &["set", &ord_target, "body=Applied before lost reply"],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!retry_applied.ok, "{}", retry_applied.stdout);
+    assert!(
+        retry_applied.stderr.contains("cannot confirm authorship"),
+        "{}",
+        retry_applied.stderr
+    );
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(home).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
+
+    let row = pending_writes(home).unwrap().remove(0);
+    cadet_sources::todoist::writes::reconcile_pending_write(
+        home,
+        &row.binding_key,
+        &cadet_core::TaskUid::parse(&row.task_uid).unwrap(),
+        &row.uuid,
+    )
+    .unwrap();
+    let applied_file = dir.path().join("applied.md");
+    std::fs::write(&applied_file, "File applied\r\nbefore drop").unwrap();
+    fake.lose_next_write_reply(true, false);
+    let lost_file = run(
+        home,
+        &[
+            "edit",
+            &ord_target,
+            "--body-file",
+            applied_file.to_str().unwrap(),
+        ],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!lost_file.ok);
+    fake.take_write_commands();
+    let retry_file = run(
+        home,
+        &[
+            "edit",
+            &ord_target,
+            "--body-file",
+            applied_file.to_str().unwrap(),
+        ],
+        &fake.adapters_description_writable(),
+    );
+    assert!(!retry_file.ok, "{}", retry_file.stdout);
+    assert!(
+        retry_file.stderr.contains("cannot confirm authorship"),
+        "{}",
+        retry_file.stderr
+    );
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(home).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
+
+    let row = pending_writes(home).unwrap().remove(0);
+    cadet_sources::todoist::writes::reconcile_pending_write(
+        home,
+        &row.binding_key,
+        &cadet_core::TaskUid::parse(&row.task_uid).unwrap(),
+        &row.uuid,
+    )
+    .unwrap();
+    let cached_desc_adapters = fake.adapters_description_writable_with(10_000, None);
+    ok(home, &["set", &ord_target, "body=a"], &cached_desc_adapters);
+    let shown_a: Value = serde_json::from_str(
+        &ok(
+            home,
+            &["show", "--json", &ord_target],
+            &cached_desc_adapters,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let rev_a = shown_a["revision"].as_str().unwrap().to_string();
+    fake.take_write_commands();
+
+    fake.set_item_description("u-alpha", "t-ord", "a  ");
+    let stale_set_ws = run(home, &["set", &ord_target, "body=b"], &cached_desc_adapters);
+    assert!(!stale_set_ws.ok, "{}", stale_set_ws.stdout);
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-ord").unwrap()["description"],
+        "a  "
+    );
+
+    let crlf_file = dir.path().join("crlf.md");
+    std::fs::write(&crlf_file, "b").unwrap();
+    fake.set_item_description("u-alpha", "t-ord", "a\r\n");
+    let stale_file_crlf = run(
+        home,
+        &[
+            "edit",
+            &ord_target,
+            "--body-file",
+            crlf_file.to_str().unwrap(),
+            "--if-revision",
+            &rev_a,
+        ],
+        &cached_desc_adapters,
+    );
+    assert!(!stale_file_crlf.ok, "{}", stale_file_crlf.stdout);
+    assert!(
+        stale_file_crlf.stderr.contains("changed since it was read"),
+        "{}",
+        stale_file_crlf.stderr
+    );
+    assert!(fake.take_write_commands().is_empty());
+    assert_eq!(
+        fake.raw_item("u-alpha", "t-ord").unwrap()["description"],
+        "a\r\n"
+    );
+}

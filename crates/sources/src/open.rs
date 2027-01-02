@@ -723,6 +723,7 @@ impl Backend for ScopedCapabilitiesBackend {
                     let caps = self.capabilities();
                     if !(caps.edit
                         || caps.edit_title
+                        || caps.edit_description
                         || caps.change_state
                         || caps.change_parent
                         || caps.change_dependencies
@@ -864,6 +865,14 @@ impl Backend for ScopedCapabilitiesBackend {
 
     fn is_remote(&self) -> bool {
         self.inner.is_remote()
+    }
+
+    fn exact_body(&self) -> bool {
+        self.inner.exact_body()
+    }
+
+    fn has_pending_write(&self, uid: TaskUid) -> Result<bool, BackendError> {
+        self.inner.has_pending_write(uid)
     }
 
     fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {

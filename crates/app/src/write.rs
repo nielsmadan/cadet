@@ -103,6 +103,7 @@ impl TaskChanges {
             ("due", self.due.is_some()),
             ("priority", self.priority.is_some()),
             ("tags", self.tags.is_some()),
+            ("body", self.body.is_some()),
         ]
         .into_iter()
         .filter(|(_, named)| *named)
@@ -118,6 +119,16 @@ impl TaskChanges {
             && self.priority.is_none()
             && self.tags.is_none()
             && self.body.is_none()
+            && self.fields.is_empty()
+    }
+
+    pub fn is_description_only(&self) -> bool {
+        self.body.is_some()
+            && self.title.is_none()
+            && self.state.is_none()
+            && self.due.is_none()
+            && self.priority.is_none()
+            && self.tags.is_none()
             && self.fields.is_empty()
     }
 
@@ -1120,8 +1131,16 @@ impl App {
         self.update_checked_reporting(key, changes, None)
     }
 
+    pub fn exact_body(&self) -> bool {
+        self.backend.exact_body()
+    }
+
     pub fn edit_body(&self, key: &TaskKey, edit: BodyEdit) -> Result<bool, AppError> {
-        self.require_capability(Capability::Edit)?;
+        let required = match edit {
+            BodyEdit::Replace { .. } => Capability::EditDescription,
+            BodyEdit::Append(_) => Capability::Edit,
+        };
+        self.require_capability(required)?;
         if let BodyEdit::Replace {
             body,
             expected: None,
@@ -1160,7 +1179,9 @@ impl App {
                 body: Some(body),
                 ..Default::default()
             };
-            if changes_are_noop(&task, &changes) {
+            if changes_are_noop(&task, &changes)
+                && !self.backend.has_pending_write(task.uid.clone())?
+            {
                 return Ok(false);
             }
             match self.apply_changes_to_task(&cfg, task, current, WriteOperation::Edit, changes) {
@@ -1178,16 +1199,35 @@ impl App {
         expected_revision: &Revision,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
+        self.update_with_expected_revision_and_text(uid, expected_revision, None, None, changes)
+    }
+
+    pub fn update_with_expected_revision_and_text(
+        &self,
+        uid: &TaskUid,
+        expected_revision: &Revision,
+        expected_title: Option<&str>,
+        expected_body: Option<&str>,
+        changes: TaskChanges,
+    ) -> Result<Task, AppError> {
         if changes.state.is_some() {
             self.require_capability(Capability::ChangeState)?;
         }
         if changes.is_title_only() {
             self.require_capability(Capability::EditTitle)?;
+        } else if changes.is_description_only() {
+            self.require_capability(Capability::EditDescription)?;
         } else if changes.has_non_state_edits() {
             self.require_capability(Capability::Edit)?;
         }
         let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
         if &revision(&task) != expected_revision {
+            return Err(BackendError::RevisionMismatch.into());
+        }
+        if self.backend.exact_body()
+            && (expected_title.is_some_and(|expected| task.title != expected)
+                || expected_body.is_some_and(|expected| task.body != expected))
+        {
             return Err(BackendError::RevisionMismatch.into());
         }
         if changes.is_empty() {
@@ -1246,6 +1286,8 @@ impl App {
         };
         if !ownership && changes.is_title_only() {
             self.require_capability(Capability::EditTitle)?;
+        } else if !ownership && changes.is_description_only() {
+            self.require_capability(Capability::EditDescription)?;
         } else if needs_edit {
             self.require_capability(Capability::Edit)?;
         }
@@ -1253,7 +1295,10 @@ impl App {
         let cfg = self.backend.load_project()?;
         let canonical = self.canonicalize_key(key)?;
         let task = self.get_to_change(&canonical)?;
-        if expected.is_none() && changes_are_noop(&task, &changes) {
+        if expected.is_none()
+            && changes_are_noop(&task, &changes)
+            && !self.backend.has_pending_write(task.uid.clone())?
+        {
             return Ok((task, false));
         }
         if let Some((uid, _, _)) = expected {
@@ -1342,6 +1387,8 @@ impl App {
         });
         let normalize_due_spelling = changes.due.is_some();
         let set = changes.named();
+        let expected_title = changes.title.is_some().then(|| previous.title.clone());
+        let expected_body = changes.body.is_some().then(|| previous.body.clone());
 
         changes.apply_to(&mut task);
         task.updated = Self::now();
@@ -1375,6 +1422,8 @@ impl App {
             PutOptions {
                 normalize_due_spelling,
                 set,
+                expected_title,
+                expected_body,
                 operation,
                 allow_open_sub_tasks,
                 ..Default::default()
