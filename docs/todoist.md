@@ -50,7 +50,7 @@ What is missing or uncertain is in [limitations.md](limitations.md#todoist).
 
 ## Checking against a real account
 
-`just check` uses only synthetic data. It also exercises single-field title and description edits against a local fake server (keeping exact text including line breaks, clearing with empty text, rejecting stale or mixed edits, retrying lost replies inside the deduplication window, and refusing writes after account rebinding). Real Todoist sources stay read-only. To see whether the real service still answers as Cadet expects:
+`just check` uses only synthetic data. It also exercises single-field title, description and priority edits against a local fake server (keeping exact text including line breaks, clearing with empty text, sending `p1` to `p4` as Todoist's `4` to `1`, rejecting stale, mixed or invalid edits, retrying lost replies inside the deduplication window, and refusing writes after account rebinding). Real Todoist sources stay read-only. To see whether the real service still answers as Cadet expects:
 
 ```bash
 CADET_TODOIST_TEST_TOKEN=… just test-todoist-live

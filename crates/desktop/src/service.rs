@@ -785,6 +785,15 @@ impl TagChange {
     }
 }
 
+pub(crate) fn needed_edit(changes: &TaskChanges, tags: &TagChange) -> Option<Capability> {
+    if !tags.is_empty() {
+        return Some(Capability::Edit);
+    }
+    changes
+        .edit_capability()
+        .or_else(|| changes.state.is_none().then_some(Capability::Edit))
+}
+
 pub fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
@@ -1877,18 +1886,8 @@ impl CadetService {
         if changes.state.is_some() {
             self.require_capability(&reg, &project, Capability::ChangeState)?;
         }
-        let has_non_state = changes.title.is_some()
-            || changes.due.is_some()
-            || changes.priority.is_some()
-            || changes.tags.is_some()
-            || changes.body.is_some()
-            || !changes.fields.is_empty();
-        if changes.is_title_only() {
-            self.require_capability(&reg, &project, Capability::EditTitle)?;
-        } else if changes.is_description_only() {
-            self.require_capability(&reg, &project, Capability::EditDescription)?;
-        } else if has_non_state || changes.state.is_none() {
-            self.require_capability(&reg, &project, Capability::Edit)?;
+        if let Some(needed) = needed_edit(&changes, &TagChange::default()) {
+            self.require_capability(&reg, &project, needed)?;
         }
         let opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
@@ -1919,15 +1918,17 @@ impl CadetService {
         tags: &TagChange,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_task_with_wait(project_id, uid, changes, tags, today, &|_| {})
+        self.change_task_with_wait(project_id, uid, changes, tags, &[], today, &|_| {})
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn change_task_with_wait(
         &self,
         project_id: &str,
         uid: &str,
         changes: TaskChanges,
         tags: &TagChange,
+        seen_priorities: &[Priority],
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
@@ -1937,23 +1938,12 @@ impl CadetService {
         if changes.state.is_some() {
             self.require_capability(&reg, &project, Capability::ChangeState)?;
         }
-        let has_non_state = changes.title.is_some()
-            || changes.due.is_some()
-            || changes.priority.is_some()
-            || changes.tags.is_some()
-            || changes.body.is_some()
-            || !changes.fields.is_empty()
-            || !tags.add.is_empty()
-            || !tags.remove.is_empty();
-        if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
-            self.require_capability(&reg, &project, Capability::EditTitle)?;
-        } else if changes.is_description_only() && tags.add.is_empty() && tags.remove.is_empty() {
-            self.require_capability(&reg, &project, Capability::EditDescription)?;
-        } else if has_non_state || changes.state.is_none() {
-            self.require_capability(&reg, &project, Capability::Edit)?;
+        if let Some(needed) = needed_edit(&changes, tags) {
+            self.require_capability(&reg, &project, needed)?;
         }
         let opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
+        let single_field_edits = !opened.app().capabilities().supports(Capability::Edit);
         let mut tries = CHANGE_TRIES;
         loop {
             let before = opened
@@ -1961,6 +1951,16 @@ impl CadetService {
                 .get_by_uid(&task_uid)
                 .map_err(|err| opened.error(Step::Read, err))?
                 .ok_or(ServiceError::TaskGone)?;
+            if single_field_edits
+                && !seen_priorities.is_empty()
+                && !seen_priorities.contains(&before.priority)
+                && changes.priority.as_ref() != Some(&before.priority)
+            {
+                return Err(ServiceError::RevisionConflict {
+                    project_id: project_id.to_string(),
+                    uid: uid.to_string(),
+                });
+            }
             let before_revision = revision(&before);
             let now = tags.apply(&before.tags);
             let changes = TaskChanges {
@@ -4075,12 +4075,13 @@ pub enum WorkerCommand {
         detail_generation: Option<u64>,
         project_generation: u64,
     },
-    // Applied to the task as it is when its turn comes.
+    // Applied to the task as it is when its turn comes; only single-field sources check `seen_priorities`.
     ChangeTask {
         project_id: String,
         uid: String,
         changes: TaskChanges,
         tags: TagChange,
+        seen_priorities: Vec<Priority>,
         today: jiff::civil::Date,
         project_generation: u64,
     },
@@ -4440,6 +4441,7 @@ pub(crate) fn execute_command_with_wait(
             uid,
             changes,
             tags,
+            seen_priorities,
             today,
             project_generation,
         } => WorkerEvent::TaskUpdated {
@@ -4448,6 +4450,7 @@ pub(crate) fn execute_command_with_wait(
                 &uid,
                 changes,
                 &tags,
+                &seen_priorities,
                 today,
                 on_lock_wait,
             ),

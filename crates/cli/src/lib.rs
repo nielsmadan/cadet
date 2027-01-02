@@ -4700,34 +4700,16 @@ fn required_write_capabilities(command: &Cmd) -> Vec<Capability> {
             caps
         }
         Cmd::Set { assignments, .. } => {
-            let mut caps = Vec::new();
-            let mut has_state = false;
-            let mut has_title = false;
-            let mut has_body = false;
-            let mut has_other = false;
-            for item in assignments {
-                match item.split_once('=').map(|(k, _)| k.trim()) {
-                    Some("state") => has_state = true,
-                    Some("title") => has_title = true,
-                    Some("body") => has_body = true,
-                    _ => has_other = true,
-                }
-            }
-            if has_state {
-                caps.push(Capability::ChangeState);
-            }
-            if has_other
-                || (has_title && has_body)
-                || (has_state && (has_title || has_body))
-                || (caps.is_empty() && !has_title && !has_body)
-            {
-                caps.push(Capability::Edit);
-            } else if has_title {
-                caps.push(Capability::EditTitle);
-            } else if has_body {
-                caps.push(Capability::EditDescription);
-            }
-            caps
+            let names = assignments
+                .iter()
+                .map(|item| item.split_once('=').map_or("", |(name, _)| name.trim()));
+            let state = names
+                .clone()
+                .any(|name| name == "state")
+                .then_some(Capability::ChangeState);
+            let edit = cadet_app::edit_capability_for(names)
+                .or_else(|| state.is_none().then_some(Capability::Edit));
+            state.into_iter().chain(edit).collect()
         }
         Cmd::Done { .. } | Cmd::Mv { .. } => vec![Capability::ChangeState],
         Cmd::Rm { .. } => vec![Capability::Delete],

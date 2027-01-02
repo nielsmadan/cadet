@@ -1,3 +1,4 @@
+use super::projection::provider_priority;
 use cadet_core::{BackendError, Revision, TaskUid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -48,13 +49,17 @@ impl WriteState {
 pub enum WriteField {
     Title,
     Description,
+    Priority,
 }
 
 impl WriteField {
+    pub const ALL: [Self; 3] = [Self::Title, Self::Description, Self::Priority];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Description => "description",
+            Self::Priority => "priority",
         }
     }
 
@@ -62,13 +67,22 @@ impl WriteField {
         match self {
             Self::Title => "content",
             Self::Description => "description",
+            Self::Priority => "priority",
         }
     }
 
     pub const fn label(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub(super) fn api_value(self, value: &str) -> Result<Value, BackendError> {
         match self {
-            Self::Title => "title",
-            Self::Description => "description",
+            Self::Title | Self::Description => Ok(Value::String(value.to_string())),
+            Self::Priority => provider_priority(value).map(Value::from).ok_or_else(|| {
+                BackendError::Refused(format!(
+                    "`{value}` is not a Todoist priority; use p1, p2, p3 or p4"
+                ))
+            }),
         }
     }
 
@@ -76,6 +90,7 @@ impl WriteField {
         match raw {
             "title" => Ok(Self::Title),
             "description" => Ok(Self::Description),
+            "priority" => Ok(Self::Priority),
             other => Err(BackendError::Io(format!(
                 "unknown Todoist write journal field `{other}`"
             ))),
@@ -156,7 +171,7 @@ pub fn item_update_command_json(
 ) -> Result<String, BackendError> {
     let mut args = serde_json::Map::new();
     args.insert("id".into(), Value::String(provider_task_id.to_string()));
-    args.insert(field.api_arg().into(), Value::String(value.to_string()));
+    args.insert(field.api_arg().into(), field.api_value(value)?);
     let commands = json!([{
         "type": "item_update",
         "uuid": uuid,
@@ -189,7 +204,9 @@ pub fn verify_immutable_command(
     };
     args.len() == 2
         && args.get("id").and_then(Value::as_str) == Some(provider_task_id)
-        && args.get(field.api_arg()).and_then(Value::as_str) == Some(value)
+        && field
+            .api_value(value)
+            .is_ok_and(|expected| args.get(field.api_arg()) == Some(&expected))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -434,7 +451,7 @@ impl WriteJournal {
                     None,
                     None,
                 ),
-                WriteField::Description => (
+                WriteField::Description | WriteField::Priority => (
                     "",
                     "",
                     None,
@@ -505,7 +522,7 @@ impl WriteJournal {
              SET state = ?1,
                  reason = ?2,
                  observed_title = CASE WHEN field = 'title' THEN ?3 ELSE observed_title END,
-                 observed_value = CASE WHEN field = 'description' THEN ?3 ELSE observed_value END,
+                 observed_value = CASE WHEN field <> 'title' THEN ?3 ELSE observed_value END,
                  observed_revision = ?4,
                  last_synced_ms = MAX(last_synced_ms, COALESCE(?5, last_synced_ms))
              WHERE binding_key = ?6 AND task_uid = ?7 AND uuid = ?8",
@@ -705,19 +722,19 @@ fn decode_pending_row(row: PendingRow) -> Result<PendingWrite, BackendError> {
     let field = WriteField::parse(&field)?;
     let (base_value, target_value, observed_value) = match field {
         WriteField::Title => (base_title, target_title, observed_title),
-        WriteField::Description => (
-            base_value.ok_or_else(|| {
-                BackendError::Io(
-                    "Todoist description write journal entry is missing base_value".into(),
-                )
-            })?,
-            target_value.ok_or_else(|| {
-                BackendError::Io(
-                    "Todoist description write journal entry is missing target_value".into(),
-                )
-            })?,
-            observed_value,
-        ),
+        WriteField::Description | WriteField::Priority => {
+            let missing = |column: &str| {
+                BackendError::Io(format!(
+                    "Todoist {} write journal entry is missing {column}",
+                    field.label()
+                ))
+            };
+            (
+                base_value.ok_or_else(|| missing("base_value"))?,
+                target_value.ok_or_else(|| missing("target_value"))?,
+                observed_value,
+            )
+        }
     };
     Ok(PendingWrite {
         binding_key,
@@ -1116,6 +1133,32 @@ mod tests {
             uuid,
             "t-01",
             ""
+        ));
+    }
+
+    #[test]
+    fn a_priority_command_carries_a_number_and_verifies_only_that_number() {
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let field = WriteField::Priority;
+        for (name, number) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
+            let command = item_update_command_json(field, uuid, "t-01", name).unwrap();
+            let parsed: Value = serde_json::from_str(&command).unwrap();
+            assert_eq!(parsed[0]["args"], json!({"id": "t-01", "priority": number}));
+            assert!(verify_immutable_command(
+                field, &command, uuid, "t-01", name
+            ));
+            let as_text = command.replace(&format!(":{number}"), &format!(":\"{number}\""));
+            assert_ne!(as_text, command);
+            for (command, value) in [(&as_text, name), (&command, "p9"), (&command, "4")] {
+                assert!(
+                    !verify_immutable_command(field, command, uuid, "t-01", value),
+                    "{command} {value}"
+                );
+            }
+        }
+        assert!(matches!(
+            item_update_command_json(field, uuid, "t-01", "urgent"),
+            Err(BackendError::Refused(_))
         ));
     }
 

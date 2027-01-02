@@ -10,6 +10,7 @@ const OPEN: &str = "open";
 const DONE: &str = "done";
 const UNLISTED: &str = "unlisted";
 const LOWEST_PRIORITY: &str = "p4";
+const PRIORITIES: [(&str, u8); 4] = [("p1", 4), ("p2", 3), ("p3", 2), (LOWEST_PRIORITY, 1)];
 const TASK_URL: &str = "https://app.todoist.com/app/task/";
 
 const FIELDS: &[(&str, FieldType)] = &[
@@ -39,7 +40,7 @@ pub(crate) fn project_config(mirror: &Mirror, id: &str) -> Option<ProjectConfig>
             transitions: BTreeMap::new(),
         },
         priorities: Priorities {
-            values: ["p1", "p2", "p3", "p4"].map(String::from).to_vec(),
+            values: PRIORITIES.map(|(name, _)| name.to_string()).to_vec(),
             default: LOWEST_PRIORITY.into(),
         },
         defaults: Default::default(),
@@ -108,18 +109,27 @@ fn task_record(
         created: added.unwrap_or(known),
         updated: updated.unwrap_or(known),
         due: task.due.as_ref().map(calendar_day),
-        priority: Priority::new(match task.priority {
-            4 => "p1",
-            3 => "p2",
-            2 => "p3",
-            _ => LOWEST_PRIORITY,
-        }),
+        priority: Priority::new(priority_name(task.priority).unwrap_or(LOWEST_PRIORITY)),
         tags: task.labels.clone(),
         parent_id: task.parent.as_deref().map(ProviderTaskId::account_wide),
         depends_on: Vec::new(),
         fields: fields(mirror, id, task, me),
         body: task.description.clone(),
     })
+}
+
+pub(crate) fn priority_name(provider: u8) -> Option<&'static str> {
+    PRIORITIES
+        .iter()
+        .find(|(_, value)| *value == provider)
+        .map(|(name, _)| *name)
+}
+
+pub(crate) fn provider_priority(name: &str) -> Option<u8> {
+    PRIORITIES
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, value)| *value)
 }
 
 fn timestamp(id: &str, raw: Option<&str>) -> Result<Option<jiff::Timestamp>, BackendError> {
@@ -303,6 +313,20 @@ mod tests {
             text(&record, "url").as_deref(),
             Some("https://app.todoist.com/app/task/t-03")
         );
+    }
+
+    #[test]
+    fn priorities_map_both_ways_and_nothing_else_is_accepted() {
+        for (name, provider) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
+            assert_eq!(provider_priority(name), Some(provider));
+            assert_eq!(priority_name(provider), Some(name));
+        }
+        for name in ["P1", "p0", "p5", "4", "high", ""] {
+            assert_eq!(provider_priority(name), None, "{name}");
+        }
+        for provider in [0, 5] {
+            assert_eq!(priority_name(provider), None, "{provider}");
+        }
     }
 
     #[test]

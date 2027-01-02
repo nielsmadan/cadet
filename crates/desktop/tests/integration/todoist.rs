@@ -4,9 +4,13 @@ use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
 use cadet_desktop::service::CadetService;
 use cadet_sources::AdapterRegistry;
 use cadet_sources::fixture_adapter::mock_server::MockResponse;
-use cadet_sources::todoist::fake::{FakeTodoist, item, project};
+use cadet_sources::todoist::fake::{FakeTodoist, item, project, with};
+use cadet_sources::todoist::writes::{WriteField, WriteState, pending_writes};
 use gpui::TestAppContext;
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const ALPHA_TOKEN: &str = "synthetic-alpha-token";
 const BETA_TOKEN: &str = "synthetic-beta-token";
@@ -677,7 +681,7 @@ fn desktop_todoist_title_only_detail_shows_only_title_editing(cx: &mut TestAppCo
 
     for (action, expected) in [
         (0, "changing task state"),
-        (1, "editing tasks"),
+        (1, "editing task priorities"),
         (2, "editing tasks"),
         (3, "editing tasks"),
         (4, "changing task prerequisites"),
@@ -1219,4 +1223,331 @@ fn both_desk_ref(w: &cadet_desktop::window::CadetWindow) -> cadet_desktop::servi
         uid: detail.task.uid.as_str().to_string(),
         key: detail.task.key.clone(),
     }
+}
+
+#[derive(Clone, Default)]
+struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    fn close(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    fn hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let closed = Arc::clone(&self.0);
+        Some(Arc::new(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while closed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }))
+    }
+}
+
+struct PriorityDesk {
+    machines: Machines,
+    fake: FakeTodoist,
+    desk: Desk,
+    task: cadet_desktop::service::TaskRef,
+}
+
+impl PriorityDesk {
+    fn open(fields: &[WriteField], cx: &mut TestAppContext) -> Self {
+        let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+        let adapters = fake.adapters_with_fields(0, fields, None);
+        Self::start(fake, &adapters, cx)
+    }
+
+    fn open_with(
+        fresh_ms: i64,
+        before_send: Option<Arc<dyn Fn() + Send + Sync>>,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        let fake = FakeTodoist::start(ALPHA_TOKEN, "u-alpha");
+        let adapters = fake.adapters_with_fields(fresh_ms, &[WriteField::Priority], before_send);
+        Self::start(fake, &adapters, cx)
+    }
+
+    fn start(fake: FakeTodoist, adapters: &AdapterRegistry, cx: &mut TestAppContext) -> Self {
+        let machines = Machines::new();
+        fake.first_snapshot();
+        let form = todoist_form("todo", &fake, "u-alpha", ALPHA_TOKEN);
+        save(&machines, form, adapters);
+        let mut desk = start(&machines, adapters, cx);
+        let task = desk.task(HOME, "Pay rent");
+        desk.open_task(&task);
+        settle(&mut desk);
+        fake.take_write_commands();
+        Self {
+            machines,
+            fake,
+            desk,
+            task,
+        }
+    }
+
+    fn restart(&mut self, cx: &mut TestAppContext) {
+        let adapters = self
+            .fake
+            .adapters_with_fields(0, &[WriteField::Priority], None);
+        self.desk = start(&self.machines, &adapters, cx);
+        self.desk.open_task(&self.task);
+        settle(&mut self.desk);
+    }
+
+    // As with the keyboard: the picker opens on the current value, so go to the top first.
+    fn pick(&mut self, name: &str) {
+        self.desk.keys("p");
+        self.choose(name);
+    }
+
+    fn choose(&mut self, name: &str) {
+        let down = ["p1", "p2", "p3", "p4"]
+            .iter()
+            .position(|known| *known == name)
+            .unwrap();
+        self.desk.keys("up up up");
+        (0..down).for_each(|_| self.desk.keys("down"));
+        self.desk.keys("enter");
+    }
+
+    fn sent_priorities(&self) -> Vec<serde_json::Value> {
+        self.fake
+            .take_write_commands()
+            .iter()
+            .map(|write| write.args["priority"].clone())
+            .collect()
+    }
+
+    fn pick_and_settle(&mut self, name: &str) {
+        self.pick(name);
+        settle(&mut self.desk);
+    }
+
+    fn shown(&self) -> String {
+        self.desk.read(|w| {
+            let detail = w.detail_editor().unwrap().detail.task.priority.to_string();
+            let row = w.model().detail_row(&self.task).unwrap();
+            assert_eq!(row.summary.priority.to_string(), detail);
+            detail
+        })
+    }
+}
+
+#[gpui::test]
+fn the_priority_control_writes_each_value_and_leaves_the_rest_alone(cx: &mut TestAppContext) {
+    use crate::support::a11y;
+    use cadet_desktop::state::DetailRights;
+
+    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    assert_eq!(
+        open.desk.read(|w| w.model().detail_rights(HOME)),
+        DetailRights {
+            priority: true,
+            ..DetailRights::NONE
+        }
+    );
+    open.desk.cx.simulate_accessibility_activation();
+    let tree = a11y::wait_for_tree(&mut open.desk.cx, "the priority-only detail", |tree| {
+        a11y::find_node(tree, "detail-prop-priority").is_some()
+    });
+    for (id, actionable) in [
+        ("detail-prop-priority", true),
+        ("detail-prop-state", false),
+        ("detail-prop-due", false),
+        ("detail-edit-tags-btn", false),
+        ("detail-delete-btn", false),
+    ] {
+        let node = a11y::find_node(&tree, id).unwrap_or_else(|| panic!("no {id}"));
+        assert_eq!(a11y::node_is_actionable(node), actionable, "{id}");
+    }
+
+    let before = open.fake.raw_item("u-alpha", "t-04").unwrap();
+    for (name, number) in [("p1", 4), ("p2", 3), ("p3", 2), ("p4", 1)] {
+        open.fake.advance_clock(1_000);
+        open.pick_and_settle(name);
+        let sent = open.fake.take_write_commands();
+        assert_eq!(sent.len(), 1, "{name}: toast={}", open.desk.toast());
+        assert_eq!(sent[0].args, json!({"id": "t-04", "priority": number}));
+        assert_eq!(open.shown(), name);
+        let after = open.fake.raw_item("u-alpha", "t-04").unwrap();
+        let expected = json!({"priority": number, "updated_at": after["updated_at"]});
+        assert_eq!(after, with(before.clone(), expected), "{name}");
+    }
+    assert!(pending_writes(&open.machines.mac()).unwrap().is_empty());
+}
+
+#[gpui::test]
+fn a_priority_cannot_be_picked_where_the_source_does_not_take_it(cx: &mut TestAppContext) {
+    for fields in [
+        &[][..],
+        &[WriteField::Title],
+        &[WriteField::Title, WriteField::Description],
+    ] {
+        let mut open = PriorityDesk::open(fields, cx);
+        open.pick_and_settle("p1");
+        let toast = open.desk.toast();
+        assert!(
+            toast.contains("does not support editing task priorities")
+                || toast.contains("read-only"),
+            "{fields:?}: {toast}"
+        );
+        assert!(open.fake.take_write_commands().is_empty());
+        assert_eq!(open.shown(), "p4");
+    }
+}
+
+#[gpui::test]
+fn a_priority_somebody_else_changed_is_shown_before_it_can_be_replaced(cx: &mut TestAppContext) {
+    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    open.fake.advance_clock(1_000);
+    open.fake.set_item_priority("u-alpha", "t-04", 3);
+
+    open.pick_and_settle("p1");
+    assert_eq!(
+        open.desk.toast(),
+        "Task was modified externally; retry your edit."
+    );
+    assert!(open.fake.take_write_commands().is_empty());
+    assert_eq!(open.shown(), "p2");
+
+    open.pick_and_settle("p1");
+    let sent = open.fake.take_write_commands();
+    assert_eq!(sent.len(), 1, "toast={}", open.desk.toast());
+    assert_eq!(sent[0].args, json!({"id": "t-04", "priority": 4}));
+    assert_eq!(open.shown(), "p1");
+}
+
+#[gpui::test]
+fn a_priority_is_written_beside_a_title_somebody_else_changed(cx: &mut TestAppContext) {
+    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    open.fake.advance_clock(1_000);
+    open.fake
+        .set_item_content("u-alpha", "t-04", "Pay the rent");
+    open.pick_and_settle("p1");
+    assert_eq!(open.shown(), "p1", "toast={}", open.desk.toast());
+    let after = open.fake.raw_item("u-alpha", "t-04").unwrap();
+    assert_eq!(after["content"], "Pay the rent");
+    assert_eq!(after["priority"], 4);
+}
+
+#[gpui::test]
+fn a_second_priority_picked_before_the_first_is_answered_is_no_conflict(cx: &mut TestAppContext) {
+    let sends = Gate::default();
+    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    sends.close();
+    open.pick("p1");
+    open.pick("p2");
+    sends.open();
+    settle(&mut open.desk);
+    assert_eq!(open.shown(), "p2", "toast={}", open.desk.toast());
+    assert_eq!(open.sent_priorities(), [4, 3]);
+}
+
+#[gpui::test]
+fn a_priority_answered_while_the_picker_is_open_is_no_conflict(cx: &mut TestAppContext) {
+    let sends = Gate::default();
+    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    sends.close();
+    open.pick("p1");
+    open.desk.keys("p");
+    sends.open();
+    settle(&mut open.desk);
+    assert_eq!(open.shown(), "p1");
+    open.choose("p2");
+    settle(&mut open.desk);
+    assert_eq!(open.shown(), "p2", "toast={}", open.desk.toast());
+    assert_eq!(open.sent_priorities(), [4, 3]);
+}
+
+#[gpui::test]
+fn a_priority_picked_after_one_that_todoist_rejects_is_written(cx: &mut TestAppContext) {
+    let sends = Gate::default();
+    let mut open = PriorityDesk::open_with(0, sends.hook(), cx);
+    open.fake
+        .fail_next_write_status(json!({"error": "Forbidden", "error_code": 32, "http_code": 403}));
+    sends.close();
+    open.pick("p1");
+    open.pick("p2");
+    sends.open();
+    settle(&mut open.desk);
+    assert_eq!(open.shown(), "p2", "toast={}", open.desk.toast());
+    assert_eq!(
+        open.fake.raw_item("u-alpha", "t-04").unwrap()["priority"],
+        3
+    );
+}
+
+#[gpui::test]
+fn a_priority_changed_within_the_cached_seconds_is_still_a_conflict(cx: &mut TestAppContext) {
+    let mut open = PriorityDesk::open_with(10_000, None, cx);
+    open.fake.advance_clock(1_000);
+    open.fake.set_item_priority("u-alpha", "t-04", 3);
+    open.pick_and_settle("p1");
+    assert_eq!(
+        open.desk.toast(),
+        "Task was modified externally; retry your edit."
+    );
+    assert!(open.fake.take_write_commands().is_empty());
+    assert_eq!(open.shown(), "p2");
+}
+
+#[gpui::test]
+fn the_picker_starts_from_the_open_page_when_the_list_is_older(cx: &mut TestAppContext) {
+    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    open.desk.keys("escape");
+    open.fake.advance_clock(1_000);
+    open.fake.set_item_priority("u-alpha", "t-04", 3);
+    let task = open.task.clone();
+    open.desk.open_task(&task);
+    settle(&mut open.desk);
+    let (row, page) = open.desk.read(|w| {
+        let model = w.model();
+        (
+            model.detail_row(&task).unwrap().summary.priority,
+            model.active_detail.as_ref().unwrap().task.priority.clone(),
+        )
+    });
+    assert_eq!((row.as_str(), page.as_str()), ("p4", "p2"));
+
+    open.pick_and_settle("p1");
+    assert_eq!(open.shown(), "p1", "toast={}", open.desk.toast());
+    assert_eq!(open.sent_priorities(), [4]);
+}
+
+#[gpui::test]
+fn a_lost_priority_reply_is_repeated_after_a_restart_unless_it_changed_meanwhile(
+    cx: &mut TestAppContext,
+) {
+    let mut open = PriorityDesk::open(&[WriteField::Priority], cx);
+    open.fake.lose_next_write_reply(false, false);
+    open.pick_and_settle("p1");
+    let first = open.fake.take_write_commands();
+    assert_eq!(first.len(), 1);
+    assert_eq!(open.shown(), "p4");
+
+    open.restart(cx);
+    open.pick_and_settle("p1");
+    let second = open.fake.take_write_commands();
+    assert_eq!(second.len(), 1, "toast={}", open.desk.toast());
+    assert_eq!(second[0].raw_body, first[0].raw_body);
+    assert_eq!(open.fake.apply_count("u-alpha", "t-04"), 1);
+    assert_eq!(open.shown(), "p1");
+
+    open.fake.lose_next_write_reply(false, false);
+    open.pick_and_settle("p2");
+    open.fake.take_write_commands();
+    open.fake.advance_clock(1_000);
+    open.fake.set_item_priority("u-alpha", "t-04", 2);
+    open.restart(cx);
+    open.pick_and_settle("p2");
+    assert!(open.fake.take_write_commands().is_empty());
+    assert_eq!(
+        pending_writes(&open.machines.mac()).unwrap()[0].state,
+        WriteState::NeedsReconciliation
+    );
 }
