@@ -466,6 +466,14 @@ impl Backend for Box<dyn SourceBackend> {
         (**self).is_remote()
     }
 
+    fn exact_body(&self) -> bool {
+        (**self).exact_body()
+    }
+
+    fn has_pending_write(&self, uid: TaskUid) -> Result<bool, BackendError> {
+        (**self).has_pending_write(uid)
+    }
+
     fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
         (**self).load_project_fresh_for_transfer()
     }

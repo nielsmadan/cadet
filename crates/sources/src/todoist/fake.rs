@@ -383,18 +383,50 @@ impl Account {
                 );
                 continue;
             };
-            let Some(new_content) = args.get("content").and_then(Value::as_str) else {
+            let new_content = match args.get("content") {
+                None => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid content",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            let new_description = match args.get("description") {
+                None => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid description",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            if new_content.is_none() && new_description.is_none() {
                 sync_status.insert(
                     uuid,
                     json!({
                         "error_tag": "INVALID_ARGUMENT_VALUE",
                         "error_code": 21,
-                        "error": "Missing content",
+                        "error": "Missing content or description",
                         "http_code": 400
                     }),
                 );
                 continue;
-            };
+            }
 
             let Some(mut updated_item) = self.store_for(user).find_item(item_id).cloned() else {
                 sync_status.insert(
@@ -409,7 +441,12 @@ impl Account {
                 continue;
             };
             if let Some(obj) = updated_item.as_object_mut() {
-                obj.insert("content".into(), Value::String(new_content.to_string()));
+                if let Some(content) = new_content {
+                    obj.insert("content".into(), Value::String(content.to_string()));
+                }
+                if let Some(description) = new_description {
+                    obj.insert("description".into(), Value::String(description.to_string()));
+                }
                 obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
             }
 
@@ -546,16 +583,45 @@ impl FakeTodoist {
         fresh_ms: i64,
         before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> AdapterRegistry {
+        self.adapters_with_writes(fresh_ms, true, false, before_write_send)
+    }
+
+    pub fn adapters_description_writable(&self) -> AdapterRegistry {
+        self.adapters_with_writes(0, false, true, None)
+    }
+
+    pub fn adapters_description_writable_with(
+        &self,
+        fresh_ms: i64,
+        before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> AdapterRegistry {
+        self.adapters_with_writes(fresh_ms, false, true, before_write_send)
+    }
+
+    pub fn adapters_title_and_description_writable(&self) -> AdapterRegistry {
+        self.adapters_with_writes(0, true, true, None)
+    }
+
+    pub fn adapters_with_writes(
+        &self,
+        fresh_ms: i64,
+        allow_title_write: bool,
+        allow_description_write: bool,
+        before_write_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> AdapterRegistry {
         let clock = Arc::clone(&self.clock);
         let mut adapters = AdapterRegistry::default();
-        adapters.register(Arc::new(TodoistAdapter::for_test(TestOptions {
-            url: self.url().to_string(),
-            fresh_ms,
-            now: Arc::new(move || clock.load(Ordering::SeqCst)),
-            before_commit: None,
-            allow_title_write: true,
-            before_write_send,
-        })));
+        adapters.register(Arc::new(TodoistAdapter::for_test_with_description(
+            TestOptions {
+                url: self.url().to_string(),
+                fresh_ms,
+                now: Arc::new(move || clock.load(Ordering::SeqCst)),
+                before_commit: None,
+                allow_title_write,
+                before_write_send,
+            },
+            allow_description_write,
+        )));
         adapters
     }
 

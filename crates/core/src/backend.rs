@@ -53,6 +53,7 @@ pub enum Capability {
     Create,
     Edit,
     EditTitle,
+    EditDescription,
     Delete,
     ChangeState,
     ChangeParent,
@@ -70,6 +71,7 @@ impl Capability {
             Self::Create => "creating tasks",
             Self::Edit => "editing tasks",
             Self::EditTitle => "editing task titles",
+            Self::EditDescription => "editing task descriptions",
             Self::Delete => "deleting tasks",
             Self::ChangeState => "changing task state",
             Self::ChangeParent => "changing task parent",
@@ -87,6 +89,7 @@ impl Capability {
             Self::Create => "create",
             Self::Edit => "edit",
             Self::EditTitle => "edit_title",
+            Self::EditDescription => "edit_description",
             Self::Delete => "delete",
             Self::ChangeState => "change_state",
             Self::ChangeParent => "change_parent",
@@ -104,6 +107,7 @@ impl Capability {
             "create" => Some(Self::Create),
             "edit" => Some(Self::Edit),
             "edit_title" => Some(Self::EditTitle),
+            "edit_description" => Some(Self::EditDescription),
             "delete" => Some(Self::Delete),
             "change_state" => Some(Self::ChangeState),
             "change_parent" => Some(Self::ChangeParent),
@@ -123,6 +127,7 @@ pub struct SourceCapabilities {
     pub create: bool,
     pub edit: bool,
     pub edit_title: bool,
+    pub edit_description: bool,
     pub delete: bool,
     pub change_state: bool,
     pub change_parent: bool,
@@ -140,6 +145,7 @@ impl SourceCapabilities {
             create: false,
             edit: false,
             edit_title: false,
+            edit_description: false,
             delete: false,
             change_state: false,
             change_parent: false,
@@ -157,6 +163,7 @@ impl SourceCapabilities {
             create: true,
             edit: true,
             edit_title: false,
+            edit_description: false,
             delete: true,
             change_state: true,
             change_parent: true,
@@ -174,6 +181,7 @@ impl SourceCapabilities {
             Capability::Create => self.create,
             Capability::Edit => self.edit,
             Capability::EditTitle => self.edit || self.edit_title,
+            Capability::EditDescription => self.edit || self.edit_description,
             Capability::Delete => self.delete,
             Capability::ChangeState => self.change_state,
             Capability::ChangeParent => self.change_parent,
@@ -190,6 +198,7 @@ impl SourceCapabilities {
         self.create
             || self.edit
             || self.edit_title
+            || self.edit_description
             || self.delete
             || self.change_state
             || self.change_parent
@@ -208,10 +217,13 @@ impl SourceCapabilities {
         let edit = self.edit && other.edit;
         let edit_title =
             !edit && (self.edit || self.edit_title) && (other.edit || other.edit_title);
+        let edit_description =
+            !edit && (self.edit || self.edit_description) && (other.edit || other.edit_description);
         Self {
             create: self.create && other.create,
             edit,
             edit_title,
+            edit_description,
             delete: self.delete && other.delete,
             change_state: self.change_state && other.change_state,
             change_parent: self.change_parent && other.change_parent,
@@ -229,6 +241,7 @@ impl SourceCapabilities {
             Capability::Create,
             Capability::Edit,
             Capability::EditTitle,
+            Capability::EditDescription,
             Capability::Delete,
             Capability::ChangeState,
             Capability::ChangeParent,
@@ -243,6 +256,7 @@ impl SourceCapabilities {
             .iter()
             .filter(|cap| match **cap {
                 Capability::EditTitle => self.edit_title && !self.edit,
+                Capability::EditDescription => self.edit_description && !self.edit,
                 other => self.supports(other),
             })
             .map(Capability::token)
@@ -273,6 +287,7 @@ impl SourceCapabilities {
                 Capability::Create => caps.create = true,
                 Capability::Edit => caps.edit = true,
                 Capability::EditTitle => caps.edit_title = true,
+                Capability::EditDescription => caps.edit_description = true,
                 Capability::Delete => caps.delete = true,
                 Capability::ChangeState => caps.change_state = true,
                 Capability::ChangeParent => caps.change_parent = true,
@@ -286,6 +301,7 @@ impl SourceCapabilities {
         }
         if caps.edit {
             caps.edit_title = false;
+            caps.edit_description = false;
         }
         Some(caps)
     }
@@ -384,6 +400,8 @@ pub struct PutOptions {
     pub normalize_due_spelling: bool,
     // The keys the caller names, written even if the value on file already reads the same.
     pub set: BTreeSet<String>,
+    pub expected_title: Option<String>,
+    pub expected_body: Option<String>,
     pub operation: WriteOperation,
     pub create_new: bool,
     pub transfer_from: Option<String>,
@@ -543,6 +561,14 @@ pub trait Backend {
 
     fn is_remote(&self) -> bool {
         false
+    }
+
+    fn exact_body(&self) -> bool {
+        false
+    }
+
+    fn has_pending_write(&self, _uid: TaskUid) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
@@ -742,6 +768,7 @@ mod tests {
             Some(SourceCapabilities::full())
         );
         assert!(SourceCapabilities::full().supports(Capability::EditTitle));
+        assert!(SourceCapabilities::full().supports(Capability::EditDescription));
 
         let edit_only = SourceCapabilities {
             edit: true,
@@ -750,6 +777,7 @@ mod tests {
         assert_eq!(edit_only.encode_token(), "v1:edit");
         assert_eq!(SourceCapabilities::decode_token("v1:edit"), Some(edit_only));
         assert!(edit_only.supports(Capability::EditTitle));
+        assert!(edit_only.supports(Capability::EditDescription));
 
         let title_only = SourceCapabilities {
             edit_title: true,
@@ -761,6 +789,7 @@ mod tests {
             Some(title_only)
         );
         assert!(title_only.supports(Capability::EditTitle));
+        assert!(!title_only.supports(Capability::EditDescription));
         assert!(!title_only.supports(Capability::Edit));
         assert!(title_only.any_write());
         assert!(!title_only.is_read_only());
@@ -773,6 +802,49 @@ mod tests {
             title_only
         );
         assert_eq!(edit_only.intersect(&title_only), title_only);
+        let desc_only = SourceCapabilities {
+            edit_description: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(desc_only.encode_token(), "v1:edit_description");
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit_description"),
+            Some(desc_only)
+        );
+        assert!(desc_only.supports(Capability::EditDescription));
+        assert!(!desc_only.supports(Capability::EditTitle));
+        assert!(!desc_only.supports(Capability::Edit));
+        assert!(desc_only.any_write());
+        assert!(!desc_only.is_read_only());
+        assert_eq!(SourceCapabilities::full().intersect(&desc_only), desc_only);
+        assert_eq!(desc_only.intersect(&SourceCapabilities::full()), desc_only);
+        assert_eq!(edit_only.intersect(&desc_only), desc_only);
+        assert_eq!(
+            title_only.intersect(&desc_only),
+            SourceCapabilities::read_only()
+        );
+        let title_and_desc = SourceCapabilities {
+            edit_title: true,
+            edit_description: true,
+            ..SourceCapabilities::read_only()
+        };
+        assert_eq!(
+            title_and_desc.encode_token(),
+            "v1:edit_title,edit_description"
+        );
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit_title,edit_description"),
+            Some(title_and_desc)
+        );
+        assert!(title_and_desc.supports(Capability::EditTitle));
+        assert!(title_and_desc.supports(Capability::EditDescription));
+        assert!(!title_and_desc.supports(Capability::Edit));
+        assert_eq!(title_and_desc.intersect(&title_only), title_only);
+        assert_eq!(title_and_desc.intersect(&desc_only), desc_only);
+        assert_eq!(
+            SourceCapabilities::decode_token("v1:edit,edit_description"),
+            Some(edit_only)
+        );
         assert_eq!(
             SourceCapabilities::full().intersect(&SourceCapabilities::full()),
             SourceCapabilities::full()

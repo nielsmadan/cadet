@@ -164,6 +164,7 @@ impl SourceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetailRights {
     pub title: bool,
+    pub description: bool,
     pub edit: bool,
     pub state: bool,
     pub delete: bool,
@@ -175,6 +176,7 @@ pub struct DetailRights {
 impl DetailRights {
     pub const NONE: DetailRights = DetailRights {
         title: false,
+        description: false,
         edit: false,
         state: false,
         delete: false,
@@ -592,6 +594,7 @@ impl AppModel {
         }
         DetailRights {
             title: caps.supports(Capability::EditTitle),
+            description: caps.supports(Capability::EditDescription),
             edit: caps.supports(Capability::Edit),
             state: caps.supports(Capability::ChangeState),
             delete: caps.supports(Capability::Delete),
@@ -2783,6 +2786,15 @@ mod tests {
             edit_title: true,
             ..SourceCapabilities::read_only()
         };
+        let desc_only = SourceCapabilities {
+            edit_description: true,
+            ..SourceCapabilities::read_only()
+        };
+        let title_and_desc = SourceCapabilities {
+            edit_title: true,
+            edit_description: true,
+            ..SourceCapabilities::read_only()
+        };
         let create_only = SourceCapabilities {
             create: true,
             ..SourceCapabilities::read_only()
@@ -2795,6 +2807,8 @@ mod tests {
         let mut model = rights_model(vec![
             project_snap("own", vec![], None),
             remote_snap("title/work", title_only),
+            remote_snap("desc/work", desc_only),
+            remote_snap("both/work", title_and_desc),
             remote_snap("ro/work", SourceCapabilities::read_only()),
             remote_snap("create/work", create_only),
             remote_snap("parent/work", parent_only),
@@ -2804,6 +2818,7 @@ mod tests {
             model.detail_rights("own"),
             DetailRights {
                 title: true,
+                description: true,
                 edit: true,
                 state: true,
                 delete: true,
@@ -2816,6 +2831,21 @@ mod tests {
             model.detail_rights("title/work"),
             DetailRights {
                 title: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(
+            model.detail_rights("desc/work"),
+            DetailRights {
+                description: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(
+            model.detail_rights("both/work"),
+            DetailRights {
+                title: true,
+                description: true,
                 ..DetailRights::NONE
             }
         );

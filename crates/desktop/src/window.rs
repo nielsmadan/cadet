@@ -1592,7 +1592,7 @@ impl CadetWindow {
             let refused = self.refuse_detail_change(cx)
                 || project_id
                     .as_deref()
-                    .is_some_and(|id| self.refuse_capability(id, Capability::Edit, cx));
+                    .is_some_and(|id| self.refuse_capability(id, Capability::EditDescription, cx));
             if refused {
                 return;
             }
@@ -1675,23 +1675,20 @@ impl CadetWindow {
         if self.refuse_detail_change(cx) {
             return;
         }
-        let Some(editor) = self.detail_editor.as_ref() else {
+        let Some(editor) = self.detail_editor.as_mut() else {
             return;
         };
         let raw = editor.body_textarea.read(cx).value().to_string();
         if raw == editor.detail.task.body {
-            if let Some(editor) = self.detail_editor.as_mut() {
-                editor.body_dirty = false;
-                if exit_edit {
-                    editor.exit_body_edit();
-                }
-            }
+            editor.body_dirty = false;
             if exit_edit {
+                editor.exit_body_edit();
                 self.restore_keyboard_focus(window, cx);
             }
             cx.notify();
             return;
         }
+        editor.body_dirty = true;
         let expected_revision = editor.base_revision.clone();
         let changes = TaskChanges {
             body: Some(raw.clone()),
@@ -2483,7 +2480,27 @@ impl CadetWindow {
             self.reload_detail_from_disk(window, cx);
             return;
         }
-        self.send_detail_update(changes, pending, expected_revision, cx);
+        let (expected_title, expected_body) = {
+            let base = editor
+                .conflict
+                .as_ref()
+                .and_then(|conflict| conflict.latest_detail.as_ref())
+                .filter(|detail| detail.revision == expected_revision)
+                .map(|detail| &detail.task)
+                .unwrap_or(&editor.detail.task);
+            (
+                changes.title.is_some().then(|| base.title.clone()),
+                changes.body.is_some().then(|| base.body.clone()),
+            )
+        };
+        self.send_detail_update_with_text(
+            changes,
+            pending,
+            expected_revision,
+            expected_title,
+            expected_body,
+            cx,
+        );
         if !window.has_active_dialog(cx) {
             self.focus_handle.focus(window, cx);
             self.remember_root_focus();
@@ -2493,8 +2510,46 @@ impl CadetWindow {
     fn send_detail_update(
         &mut self,
         changes: TaskChanges,
+        pending: PendingDetailSave,
+        expected_revision: cadet_core::Revision,
+        cx: &mut Context<Self>,
+    ) {
+        let base_task = match &self.model.route {
+            Route::Detail(task_ref) => self
+                .detail_editor
+                .as_ref()
+                .filter(|editor| editor.matches(&task_ref.project_id, &task_ref.uid))
+                .filter(|editor| editor.base_revision == expected_revision)
+                .map(|editor| &editor.detail.task),
+            _ => None,
+        };
+        let expected_title = changes
+            .title
+            .is_some()
+            .then(|| base_task.map(|task| task.title.clone()))
+            .flatten();
+        let expected_body = changes
+            .body
+            .is_some()
+            .then(|| base_task.map(|task| task.body.clone()))
+            .flatten();
+        self.send_detail_update_with_text(
+            changes,
+            pending,
+            expected_revision,
+            expected_title,
+            expected_body,
+            cx,
+        );
+    }
+
+    fn send_detail_update_with_text(
+        &mut self,
+        changes: TaskChanges,
         mut pending: PendingDetailSave,
         expected_revision: cadet_core::Revision,
+        expected_title: Option<String>,
+        expected_body: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Route::Detail(task_ref) = self.model.route.clone() else {
@@ -2513,6 +2568,10 @@ impl CadetWindow {
             || !changes.fields.is_empty();
         if changes.is_title_only() {
             if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
+                return;
+            }
+        } else if changes.is_description_only() {
+            if self.refuse_capability(&task_ref.project_id, Capability::EditDescription, cx) {
                 return;
             }
         } else if (has_non_state || changes.state.is_none())
@@ -2555,6 +2614,8 @@ impl CadetWindow {
                 project_id: task_ref.project_id,
                 uid: task_ref.uid,
                 expected_revision,
+                expected_title,
+                expected_body,
                 changes,
                 today: self.today(),
                 detail_generation: Some(detail_generation),
@@ -3876,11 +3937,11 @@ impl CadetWindow {
         let Some(editor) = self.detail_editor.as_mut().filter(|e| e.is_dirty()) else {
             return Ok(());
         };
-        let required = if editor.title_dirty
-            && !editor.body_dirty
-            && editor.custom_fields.values().all(|f| !f.is_dirty())
-        {
+        let no_fields_dirty = editor.custom_fields.values().all(|f| !f.is_dirty());
+        let required = if editor.title_dirty && !editor.body_dirty && no_fields_dirty {
             Capability::EditTitle
+        } else if editor.body_dirty && !editor.title_dirty && no_fields_dirty {
+            Capability::EditDescription
         } else {
             Capability::Edit
         };
@@ -4034,6 +4095,10 @@ impl CadetWindow {
             || !tags.remove.is_empty();
         if changes.is_title_only() && tags.add.is_empty() && tags.remove.is_empty() {
             if self.refuse_capability(&task_ref.project_id, Capability::EditTitle, cx) {
+                return;
+            }
+        } else if changes.is_description_only() && tags.add.is_empty() && tags.remove.is_empty() {
+            if self.refuse_capability(&task_ref.project_id, Capability::EditDescription, cx) {
                 return;
             }
         } else if (has_non_state || changes.state.is_none())

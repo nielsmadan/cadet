@@ -70,7 +70,7 @@ pub(crate) fn project_tasks(
         .collect()
 }
 
-// Ignores trailing whitespace and the order of tags, as `revision` does.
+// Includes exact title and body so whitespace-only changes still refresh the cache.
 pub(crate) fn fingerprint(config_toml: &str, tasks: &[cadet_core::Task]) -> Cursor {
     let mut parts = vec![config_toml.to_string()];
     for task in tasks {
@@ -78,6 +78,10 @@ pub(crate) fn fingerprint(config_toml: &str, tasks: &[cadet_core::Task]) -> Curs
         parts.push(task.key.to_string());
         parts.push(task.updated.to_string());
         parts.push(revision(task).as_str().to_string());
+        parts.push(task.title.len().to_string());
+        parts.push(task.title.clone());
+        parts.push(task.body.len().to_string());
+        parts.push(task.body.clone());
     }
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     Cursor(TaskUid::derived(&parts).as_str().as_bytes().to_vec())
