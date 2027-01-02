@@ -339,7 +339,14 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
 }
 
 pub struct TaskWriteLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for TaskWriteLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file description.
+        let _ = self.file.unlock();
+    }
 }
 
 pub struct WriteJournal {
@@ -390,7 +397,7 @@ impl WriteJournal {
             .map_err(|err| BackendError::Io(format!("could not open Todoist write lock: {err}")))?;
         set_private_file(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(TaskWriteLock { _file: file }),
+            Ok(()) => Ok(TaskWriteLock { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(BackendError::ProjectBusy),
             Err(std::fs::TryLockError::Error(err)) => Err(BackendError::Io(format!(
                 "could not lock Todoist task write: {err}"
@@ -1007,6 +1014,20 @@ mod tests {
             ),
             RetryDecision::NeedsReconciliation { .. }
         ));
+    }
+
+    #[test]
+    fn a_dropped_task_lock_is_free_while_its_descriptor_is_still_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = WriteJournal::open(dir.path()).unwrap();
+        let pending = sample_pending();
+        let uid = TaskUid::parse(&pending.task_uid).unwrap();
+
+        let lock = journal.try_lock_task(&pending.binding_key, &uid).unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+
+        journal.try_lock_task(&pending.binding_key, &uid).unwrap();
     }
 
     #[test]
