@@ -4,7 +4,7 @@ use crate::service::{
     ProjectSnapshot, SourceLoad, TaskDetailData, TaskRef, TaskRow, WorkspaceSnapshot,
     project_display_name,
 };
-use crate::task_changes::PendingChanges;
+use crate::task_changes::{PendingChanges, detail_task};
 use crate::task_sync::SyncStatus;
 use cadet_app::render_field_value;
 use cadet_core::{
@@ -165,6 +165,7 @@ impl SourceState {
 pub struct DetailRights {
     pub title: bool,
     pub description: bool,
+    pub priority: bool,
     pub edit: bool,
     pub state: bool,
     pub delete: bool,
@@ -177,6 +178,7 @@ impl DetailRights {
     pub const NONE: DetailRights = DetailRights {
         title: false,
         description: false,
+        priority: false,
         edit: false,
         state: false,
         delete: false,
@@ -190,6 +192,8 @@ impl DetailRights {
 pub struct AppModel {
     pub snapshot: WorkspaceSnapshot,
     pub(crate) pending_changes: PendingChanges,
+    // By project and uid: the priorities sent and not all answered, which the lists may not show yet.
+    pub(crate) sent_priorities: HashMap<(String, String), Vec<Priority>>,
     pub(crate) sync_status: SyncStatus,
     pub sources: Vec<SourceState>,
     // Holds unsaved text, so it stays on screen even when it is no longer configured.
@@ -261,6 +265,7 @@ impl AppModel {
                 ..Default::default()
             },
             pending_changes: PendingChanges::default(),
+            sent_priorities: HashMap::new(),
             sync_status: SyncStatus::default(),
             sources: Vec::new(),
             pinned_project: None,
@@ -595,6 +600,7 @@ impl AppModel {
         DetailRights {
             title: caps.supports(Capability::EditTitle),
             description: caps.supports(Capability::EditDescription),
+            priority: caps.supports(Capability::EditPriority),
             edit: caps.supports(Capability::Edit),
             state: caps.supports(Capability::ChangeState),
             delete: caps.supports(Capability::Delete),
@@ -1383,6 +1389,29 @@ impl AppModel {
             }),
             Route::List => self.selected_row(),
         }
+    }
+
+    // An open page can be newer than the list behind it.
+    pub(crate) fn shown_priority(&self, row: &TaskRow) -> Priority {
+        match (&self.route, &self.active_detail) {
+            (Route::Detail(_), Some(detail))
+                if detail.project.id == row.project_id
+                    && detail.task.uid.as_str() == row.summary.uid =>
+            {
+                detail_task(self, detail).priority.clone()
+            }
+            _ => row.summary.priority.clone(),
+        }
+    }
+
+    pub(crate) fn seen_priorities(&self, task: &TaskRef, shown: &Priority) -> Vec<Priority> {
+        let sent = self
+            .sent_priorities
+            .get(&(task.project_id.clone(), task.uid.clone()));
+        std::iter::once(shown)
+            .chain(sent.into_iter().flatten())
+            .cloned()
+            .collect()
     }
 
     pub fn active_project_id(&self) -> Option<&str> {
@@ -2795,6 +2824,10 @@ mod tests {
             edit_description: true,
             ..SourceCapabilities::read_only()
         };
+        let priority_only = SourceCapabilities {
+            edit_priority: true,
+            ..SourceCapabilities::read_only()
+        };
         let create_only = SourceCapabilities {
             create: true,
             ..SourceCapabilities::read_only()
@@ -2809,6 +2842,7 @@ mod tests {
             remote_snap("title/work", title_only),
             remote_snap("desc/work", desc_only),
             remote_snap("both/work", title_and_desc),
+            remote_snap("priority/work", priority_only),
             remote_snap("ro/work", SourceCapabilities::read_only()),
             remote_snap("create/work", create_only),
             remote_snap("parent/work", parent_only),
@@ -2819,6 +2853,7 @@ mod tests {
             DetailRights {
                 title: true,
                 description: true,
+                priority: true,
                 edit: true,
                 state: true,
                 delete: true,
@@ -2846,6 +2881,13 @@ mod tests {
             DetailRights {
                 title: true,
                 description: true,
+                ..DetailRights::NONE
+            }
+        );
+        assert_eq!(
+            model.detail_rights("priority/work"),
+            DetailRights {
+                priority: true,
                 ..DetailRights::NONE
             }
         );
