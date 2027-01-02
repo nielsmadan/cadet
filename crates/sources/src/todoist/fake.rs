@@ -473,254 +473,304 @@ impl Account {
                 })
             );
 
-            match cmd_type.as_str() {
-                "item_update" => {
-                    let Some(item_id) = args.get("id").and_then(Value::as_str) else {
-                        sync_status.insert(
-                            uuid,
-                            cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing item id"),
-                        );
-                        continue;
-                    };
-                    let new_content = match args.get("content") {
-                        None => None,
-                        Some(Value::String(value)) => Some(value.as_str()),
-                        Some(_) => {
-                            sync_status.insert(
-                                uuid,
-                                cmd_err("INVALID_ARGUMENT_VALUE", 21, "Invalid content"),
-                            );
-                            continue;
-                        }
-                    };
-                    let new_description = match args.get("description") {
-                        None => None,
-                        Some(Value::String(value)) => Some(value.as_str()),
-                        Some(_) => {
-                            sync_status.insert(
-                                uuid,
-                                cmd_err("INVALID_ARGUMENT_VALUE", 21, "Invalid description"),
-                            );
-                            continue;
-                        }
-                    };
-                    let new_priority = match args.get("priority") {
-                        None => None,
-                        Some(value) if value.as_u64().is_some_and(|n| (1..=4).contains(&n)) => {
-                            Some(value)
-                        }
-                        Some(_) => {
-                            sync_status.insert(
-                                uuid,
-                                cmd_err("INVALID_ARGUMENT_VALUE", 21, "Invalid priority"),
-                            );
-                            continue;
-                        }
-                    };
-                    if new_content.is_none() && new_description.is_none() && new_priority.is_none()
-                    {
-                        sync_status.insert(
-                            uuid,
-                            cmd_err(
-                                "INVALID_ARGUMENT_VALUE",
-                                21,
-                                "Missing content, description or priority",
-                            ),
-                        );
-                        continue;
-                    }
-                    let Some(mut updated_item) = self.store_for(user).find_item(item_id).cloned()
-                    else {
-                        sync_status.insert(uuid, cmd_err("ITEM_NOT_FOUND", 22, "Item not found"));
-                        continue;
-                    };
-                    if let Some(obj) = updated_item.as_object_mut() {
-                        if let Some(content) = new_content {
-                            obj.insert("content".into(), Value::String(content.to_string()));
-                        }
-                        if let Some(description) = new_description {
-                            obj.insert(
-                                "description".into(),
-                                Value::String(description.to_string()),
-                            );
-                        }
-                        if let Some(priority) = new_priority {
-                            obj.insert("priority".into(), priority.clone());
-                        }
-                        obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
-                    }
-                    if hide_from_next_pull {
-                        self.store_for_mut(user)
-                            .deferred_ops
-                            .push(DeferredOp::Upsert(updated_item));
-                    } else {
-                        let mut seq = self.write_seq;
-                        self.store_for_mut(user)
-                            .apply_updated_item(updated_item, &mut seq);
-                        self.write_seq = seq;
-                    }
-                    self.applied_uuids.insert(dedup_key, now_ms);
-                    *self
-                        .apply_counts
-                        .entry((user.to_string(), item_id.to_string()))
-                        .or_insert(0) += 1;
-                    sync_status.insert(uuid, Value::String("ok".into()));
-                }
-                "item_add" => {
-                    let Some(temp_id) = temp_id.filter(|id| !id.trim().is_empty()) else {
-                        sync_status
-                            .insert(uuid, cmd_err("INVALID_TEMP_ID", 15, "Invalid temporary id"));
-                        continue;
-                    };
-                    let Some(content) = args.get("content").and_then(Value::as_str) else {
-                        sync_status.insert(
-                            uuid,
-                            cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing content"),
-                        );
-                        continue;
-                    };
-                    let project_id = args
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| self.inbox_project_id.clone())
-                        .or_else(|| {
-                            self.store_for(user)
-                                .full
-                                .get("projects")
-                                .and_then(Value::as_array)
-                                .and_then(|projects| projects.first())
-                                .and_then(|p| p.get("id"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        });
-                    let Some(project_id) = project_id else {
-                        sync_status.insert(
-                            uuid,
-                            cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing project_id"),
-                        );
-                        continue;
-                    };
-                    let valid_project =
-                        self.store_for(user)
-                            .find_project(&project_id)
-                            .is_some_and(|proj| {
-                                !proj
-                                    .get("is_deleted")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false)
-                            });
-                    if !valid_project {
-                        sync_status
-                            .insert(uuid, cmd_err("PROJECT_NOT_FOUND", 22, "Project not found"));
-                        continue;
-                    }
-                    self.add_seq += 1;
-                    let real_id = format!("synth-{}", self.add_seq);
-                    let ts = format_timestamp(now_ms);
-                    let due = args.get("due").cloned().map(|mut due_val| {
-                        if let Some(obj) = due_val.as_object_mut() {
-                            obj.entry("timezone".to_string()).or_insert(Value::Null);
-                            obj.entry("is_recurring".to_string())
-                                .or_insert(Value::Bool(false));
-                            obj.entry("lang".to_string())
-                                .or_insert(Value::String("en".into()));
-                        }
-                        due_val
-                    });
-                    let new_item = json!({
-                        "id": real_id,
-                        "project_id": project_id,
-                        "content": content,
-                        "description": args.get("description").and_then(Value::as_str).unwrap_or(""),
-                        "priority": args.get("priority").and_then(Value::as_u64).unwrap_or(1),
-                        "labels": args.get("labels").cloned().unwrap_or_else(|| json!([])),
-                        "due": due.unwrap_or(Value::Null),
-                        "deadline": args.get("deadline").cloned().unwrap_or(Value::Null),
-                        "duration": args.get("duration").cloned().unwrap_or(Value::Null),
-                        "parent_id": args.get("parent_id").cloned().unwrap_or(Value::Null),
-                        "section_id": args.get("section_id").cloned().unwrap_or(Value::Null),
-                        "responsible_uid": args.get("responsible_uid").cloned().unwrap_or(Value::Null),
-                        "checked": false,
-                        "is_deleted": false,
-                        "added_at": ts,
-                        "updated_at": ts,
-                        "completed_at": null,
-                    });
-                    if hide_from_next_pull {
-                        self.store_for_mut(user)
-                            .deferred_ops
-                            .push(DeferredOp::Upsert(new_item));
-                    } else {
-                        let mut seq = self.write_seq;
-                        self.store_for_mut(user)
-                            .apply_added_item(new_item, &mut seq);
-                        self.write_seq = seq;
-                    }
-                    self.applied_uuids.insert(dedup_key.clone(), now_ms);
-                    self.temp_id_mappings
-                        .insert(dedup_key, (temp_id.clone(), real_id.clone()));
-                    *self
-                        .apply_counts
-                        .entry((user.to_string(), real_id.clone()))
-                        .or_insert(0) += 1;
-                    match &action {
-                        Some(WriteAction::OmitTempIdMapping) => {}
-                        Some(WriteAction::BlankTempIdMapping) => {
-                            temp_id_mapping.insert(temp_id, Value::String(String::new()));
-                        }
-                        _ => {
-                            temp_id_mapping.insert(temp_id, Value::String(real_id));
-                        }
-                    }
-                    sync_status.insert(uuid, Value::String("ok".into()));
-                }
-                "item_delete" => {
-                    let Some(item_id) = args.get("id").and_then(Value::as_str) else {
-                        sync_status.insert(
-                            uuid,
-                            cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing item id"),
-                        );
-                        continue;
-                    };
-                    if self.store_for(user).find_item(item_id).is_none() {
-                        sync_status.insert(uuid, cmd_err("ITEM_NOT_FOUND", 22, "Item not found"));
-                        continue;
-                    }
-                    let doomed = self.store_for(user).descendant_ids(item_id);
-                    if hide_from_next_pull {
-                        let store = self.store_for_mut(user);
-                        for id in &doomed {
-                            store.deferred_ops.push(DeferredOp::Delete(id.clone()));
-                        }
-                    } else {
-                        let mut seq = self.write_seq;
-                        let store = self.store_for_mut(user);
-                        for id in &doomed {
-                            store.apply_deleted_item(id, &mut seq);
-                        }
-                        self.write_seq = seq;
-                    }
-                    self.applied_uuids.insert(dedup_key, now_ms);
-                    for id in doomed {
-                        *self
-                            .delete_counts
-                            .entry((user.to_string(), id))
-                            .or_insert(0) += 1;
-                    }
-                    sync_status.insert(uuid, Value::String("ok".into()));
-                }
-                _ => {
+            if cmd_type == "item_add" {
+                let Some(temp_id) = temp_id.filter(|id| !id.trim().is_empty()) else {
+                    sync_status
+                        .insert(uuid, cmd_err("INVALID_TEMP_ID", 15, "Invalid temporary id"));
+                    continue;
+                };
+                let Some(content) = args.get("content").and_then(Value::as_str) else {
                     sync_status.insert(
                         uuid,
-                        cmd_err(
-                            "INVALID_COMMAND",
-                            20,
-                            &format!("Unsupported command `{cmd_type}`"),
-                        ),
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing content"),
                     );
+                    continue;
+                };
+                let project_id = args
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.inbox_project_id.clone())
+                    .or_else(|| {
+                        self.store_for(user)
+                            .full
+                            .get("projects")
+                            .and_then(Value::as_array)
+                            .and_then(|projects| projects.first())
+                            .and_then(|p| p.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                let Some(project_id) = project_id else {
+                    sync_status.insert(
+                        uuid,
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing project_id"),
+                    );
+                    continue;
+                };
+                let valid_project =
+                    self.store_for(user)
+                        .find_project(&project_id)
+                        .is_some_and(|proj| {
+                            !proj
+                                .get("is_deleted")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        });
+                if !valid_project {
+                    sync_status.insert(uuid, cmd_err("PROJECT_NOT_FOUND", 22, "Project not found"));
+                    continue;
                 }
+                self.add_seq += 1;
+                let real_id = format!("synth-{}", self.add_seq);
+                let ts = format_timestamp(now_ms);
+                let due = args.get("due").cloned().map(|mut due_val| {
+                    if let Some(obj) = due_val.as_object_mut() {
+                        obj.entry("timezone".to_string()).or_insert(Value::Null);
+                        obj.entry("is_recurring".to_string())
+                            .or_insert(Value::Bool(false));
+                        obj.entry("lang".to_string())
+                            .or_insert(Value::String("en".into()));
+                    }
+                    due_val
+                });
+                let new_item = json!({
+                    "id": real_id,
+                    "project_id": project_id,
+                    "content": content,
+                    "description": args.get("description").and_then(Value::as_str).unwrap_or(""),
+                    "priority": args.get("priority").and_then(Value::as_u64).unwrap_or(1),
+                    "labels": args.get("labels").cloned().unwrap_or_else(|| json!([])),
+                    "due": due.unwrap_or(Value::Null),
+                    "deadline": args.get("deadline").cloned().unwrap_or(Value::Null),
+                    "duration": args.get("duration").cloned().unwrap_or(Value::Null),
+                    "parent_id": args.get("parent_id").cloned().unwrap_or(Value::Null),
+                    "section_id": args.get("section_id").cloned().unwrap_or(Value::Null),
+                    "responsible_uid": args.get("responsible_uid").cloned().unwrap_or(Value::Null),
+                    "checked": false,
+                    "is_deleted": false,
+                    "added_at": ts,
+                    "updated_at": ts,
+                    "completed_at": null,
+                });
+                if hide_from_next_pull {
+                    self.store_for_mut(user)
+                        .deferred_ops
+                        .push(DeferredOp::Upsert(new_item));
+                } else {
+                    let mut seq = self.write_seq;
+                    self.store_for_mut(user)
+                        .apply_added_item(new_item, &mut seq);
+                    self.write_seq = seq;
+                }
+                self.applied_uuids.insert(dedup_key.clone(), now_ms);
+                self.temp_id_mappings
+                    .insert(dedup_key, (temp_id.clone(), real_id.clone()));
+                *self
+                    .apply_counts
+                    .entry((user.to_string(), real_id.clone()))
+                    .or_insert(0) += 1;
+                match &action {
+                    Some(WriteAction::OmitTempIdMapping) => {}
+                    Some(WriteAction::BlankTempIdMapping) => {
+                        temp_id_mapping.insert(temp_id, Value::String(String::new()));
+                    }
+                    _ => {
+                        temp_id_mapping.insert(temp_id, Value::String(real_id));
+                    }
+                }
+                sync_status.insert(uuid, Value::String("ok".into()));
+                continue;
             }
+            if cmd_type == "item_delete" {
+                let Some(item_id) = args.get("id").and_then(Value::as_str) else {
+                    sync_status.insert(
+                        uuid,
+                        cmd_err("INVALID_ARGUMENT_VALUE", 21, "Missing item id"),
+                    );
+                    continue;
+                };
+                if self.store_for(user).find_item(item_id).is_none() {
+                    sync_status.insert(uuid, cmd_err("ITEM_NOT_FOUND", 22, "Item not found"));
+                    continue;
+                }
+                let doomed = self.store_for(user).descendant_ids(item_id);
+                if hide_from_next_pull {
+                    let store = self.store_for_mut(user);
+                    for id in &doomed {
+                        store.deferred_ops.push(DeferredOp::Delete(id.clone()));
+                    }
+                } else {
+                    let mut seq = self.write_seq;
+                    let store = self.store_for_mut(user);
+                    for id in &doomed {
+                        store.apply_deleted_item(id, &mut seq);
+                    }
+                    self.write_seq = seq;
+                }
+                self.applied_uuids.insert(dedup_key, now_ms);
+                for id in doomed {
+                    *self
+                        .delete_counts
+                        .entry((user.to_string(), id))
+                        .or_insert(0) += 1;
+                }
+                sync_status.insert(uuid, Value::String("ok".into()));
+                continue;
+            }
+
+            if cmd_type != "item_update" {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_COMMAND",
+                        "error_code": 20,
+                        "error": format!("Unsupported command `{cmd_type}`"),
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            }
+
+            let Some(item_id) = args.get("id").and_then(Value::as_str) else {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_ARGUMENT_VALUE",
+                        "error_code": 21,
+                        "error": "Missing item id",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            };
+            let new_content = match args.get("content") {
+                None => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid content",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            let new_description = match args.get("description") {
+                None => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid description",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            let new_priority = match args.get("priority") {
+                None => None,
+                Some(value) if value.as_u64().is_some_and(|n| (1..=4).contains(&n)) => Some(value),
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid priority",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            let new_labels = match args.get("labels") {
+                None => None,
+                Some(value) if serde_json::from_value::<Vec<String>>(value.clone()).is_ok() => {
+                    Some(value)
+                }
+                Some(_) => {
+                    sync_status.insert(
+                        uuid,
+                        json!({
+                            "error_tag": "INVALID_ARGUMENT_VALUE",
+                            "error_code": 21,
+                            "error": "Invalid labels",
+                            "http_code": 400
+                        }),
+                    );
+                    continue;
+                }
+            };
+            if new_content.is_none()
+                && new_description.is_none()
+                && new_priority.is_none()
+                && new_labels.is_none()
+            {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "INVALID_ARGUMENT_VALUE",
+                        "error_code": 21,
+                        "error": "Missing content, description, priority or labels",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            }
+
+            let Some(mut updated_item) = self.store_for(user).find_item(item_id).cloned() else {
+                sync_status.insert(
+                    uuid,
+                    json!({
+                        "error_tag": "ITEM_NOT_FOUND",
+                        "error_code": 22,
+                        "error": "Item not found",
+                        "http_code": 400
+                    }),
+                );
+                continue;
+            };
+            if let Some(obj) = updated_item.as_object_mut() {
+                if let Some(content) = new_content {
+                    obj.insert("content".into(), Value::String(content.to_string()));
+                }
+                if let Some(description) = new_description {
+                    obj.insert("description".into(), Value::String(description.to_string()));
+                }
+                if let Some(priority) = new_priority {
+                    obj.insert("priority".into(), priority.clone());
+                }
+                if let Some(labels) = new_labels {
+                    obj.insert("labels".into(), labels.clone());
+                }
+                obj.insert("updated_at".into(), Value::String(format_timestamp(now_ms)));
+            }
+
+            if hide_from_next_pull {
+                self.store_for_mut(user)
+                    .deferred_ops
+                    .push(DeferredOp::Upsert(updated_item));
+            } else {
+                let mut seq = self.write_seq;
+                self.store_for_mut(user)
+                    .apply_updated_item(updated_item, &mut seq);
+                self.write_seq = seq;
+            }
+            self.applied_uuids.insert(dedup_key, now_ms);
+            *self
+                .apply_counts
+                .entry((user.to_string(), item_id.to_string()))
+                .or_insert(0) += 1;
+            sync_status.insert(uuid, Value::String("ok".into()));
         }
 
         if matches!(action, Some(WriteAction::LoseReply { .. })) {
@@ -962,6 +1012,10 @@ impl FakeTodoist {
 
     pub fn set_item_priority(&self, user: &str, item_id: &str, priority: u8) {
         self.set_item_field(user, item_id, "priority", Value::from(priority));
+    }
+
+    pub fn set_item_labels(&self, user: &str, item_id: &str, labels: &[&str]) {
+        self.set_item_field(user, item_id, "labels", json!(labels));
     }
 
     fn set_item_field(&self, user: &str, item_id: &str, field: &str, value: Value) {

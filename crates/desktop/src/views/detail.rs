@@ -3722,7 +3722,7 @@ fn render_properties_sidebar(
                                                     h_flex().id("detail-edit-tags-btn"),
                                                     focus,
                                                     "Edit tags",
-                                                    rights.edit,
+                                                    rights.tags,
                                                     &palette,
                                                     move |window, cx| {
                                                         let _ = weak_tags.update(cx, |this, cx| {
@@ -3738,10 +3738,10 @@ fn render_properties_sidebar(
                                                 .px(px(5.))
                                                 .py(px(2.))
                                                 .rounded(px(4.))
-                                                .when(rights.edit, |el| {
+                                                .when(rights.tags, |el| {
                                                     el.hover(move |s| s.bg(palette.surface_hover))
                                                 })
-                                                .when(!rights.edit, |el| el.opacity(0.45))
+                                                .when(!rights.tags, |el| el.opacity(0.45))
                                                 .child(
                                                     div()
                                                         .text_size(px(11.))
@@ -3796,7 +3796,7 @@ fn render_properties_sidebar(
                                                             ),
                                                             focus,
                                                             rm_label,
-                                                            rights.edit,
+                                                            rights.tags,
                                                             &palette,
                                                             move |_, cx| {
                                                                 let _ = weak_rm.update(
@@ -3815,12 +3815,12 @@ fn render_properties_sidebar(
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .when(rights.edit, |el| {
+                                                        .when(rights.tags, |el| {
                                                             el.hover(move |s| {
                                                                 s.bg(palette.surface_hover)
                                                             })
                                                         })
-                                                        .when(!rights.edit, |el| el.opacity(0.45))
+                                                        .when(!rights.tags, |el| el.opacity(0.45))
                                                         .child(svg_icon(
                                                             "icons/x.svg",
                                                             9.,

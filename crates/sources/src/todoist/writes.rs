@@ -50,16 +50,18 @@ pub enum WriteField {
     Title,
     Description,
     Priority,
+    Labels,
 }
 
 impl WriteField {
-    pub const ALL: [Self; 3] = [Self::Title, Self::Description, Self::Priority];
+    pub const ALL: [Self; 4] = [Self::Title, Self::Description, Self::Priority, Self::Labels];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Description => "description",
             Self::Priority => "priority",
+            Self::Labels => "labels",
         }
     }
 
@@ -68,6 +70,7 @@ impl WriteField {
             Self::Title => "content",
             Self::Description => "description",
             Self::Priority => "priority",
+            Self::Labels => "labels",
         }
     }
 
@@ -83,7 +86,16 @@ impl WriteField {
                     "`{value}` is not a Todoist priority; use p1, p2, p3 or p4"
                 ))
             }),
+            Self::Labels => decode_labels(value).map(Value::from).ok_or_else(|| {
+                BackendError::Io(format!("`{value}` is not a list of Todoist label names"))
+            }),
         }
+    }
+
+    // Todoist's labels are a set: their order and repeated names mean nothing.
+    pub(super) fn is_same(self, a: &str, b: &str) -> bool {
+        let names = |value| decode_labels(value).map(BTreeSet::from_iter);
+        a == b || (self == Self::Labels && names(a).is_some() && names(a) == names(b))
     }
 
     fn parse(raw: &str) -> Result<Self, BackendError> {
@@ -91,11 +103,30 @@ impl WriteField {
             "title" => Ok(Self::Title),
             "description" => Ok(Self::Description),
             "priority" => Ok(Self::Priority),
+            "labels" => Ok(Self::Labels),
             other => Err(BackendError::Io(format!(
                 "unknown Todoist write journal field `{other}`"
             ))),
         }
     }
+}
+
+pub(super) fn encode_labels(names: &[String]) -> String {
+    Value::from(names.to_vec()).to_string()
+}
+
+fn decode_labels(value: &str) -> Option<Vec<String>> {
+    serde_json::from_str(value).ok()
+}
+
+// Kept labels stay in Todoist's order and new ones follow, each name once.
+pub(super) fn labels_to_send(live: &[String], wanted: &[String]) -> Vec<String> {
+    let kept = live.iter().filter(|name| wanted.contains(name));
+    let mut seen = BTreeSet::new();
+    kept.chain(wanted)
+        .filter(|name| seen.insert(*name))
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +325,10 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
         };
     }
 
-    if check.desired_value != pending.target_value {
+    if !pending
+        .field
+        .is_same(check.desired_value, &pending.target_value)
+    {
         return blocked(format!(
             "previous Todoist {label} edit outcome is uncertain for a different {label}; never reusing its UUID — reconcile first"
         ));
@@ -322,13 +356,18 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
         return blocked(reason.into());
     }
 
-    if check.live_value == pending.target_value {
+    if pending
+        .field
+        .is_same(check.live_value, &pending.target_value)
+    {
         return blocked(format!(
             "Todoist already shows the requested {label} after an uncertain write; Cadet cannot confirm authorship and will not replay — reconcile to continue"
         ));
     }
 
-    if check.live_value != pending.base_value || live_rev != pending.base_revision {
+    if !pending.field.is_same(check.live_value, &pending.base_value)
+        || live_rev != pending.base_revision
+    {
         return blocked(
             "Todoist task changed after an uncertain write; automatic retry refused even inside the deduplication window — reconcile and decide again"
                 .into(),
@@ -339,7 +378,14 @@ pub fn evaluate_pending_retry(pending: &PendingWrite, check: &RetryCheck<'_>) ->
 }
 
 pub struct TaskWriteLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for TaskWriteLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file description.
+        let _ = self.file.unlock();
+    }
 }
 
 pub struct WriteJournal {
@@ -354,11 +400,9 @@ impl WriteJournal {
         let db_path = dir.join(DB_NAME);
         let mut conn = Connection::open(&db_path).map_err(sqlite_err)?;
         set_private_file(&db_path)?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(sqlite_err)?;
+        cadet_store_sqlite::enable_wal(&conn, Duration::from_secs(5)).map_err(sqlite_err)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+            "PRAGMA synchronous = FULL;
              PRAGMA secure_delete = ON;",
         )
         .map_err(sqlite_err)?;
@@ -392,7 +436,7 @@ impl WriteJournal {
             .map_err(|err| BackendError::Io(format!("could not open Todoist write lock: {err}")))?;
         set_private_file(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(TaskWriteLock { _file: file }),
+            Ok(()) => Ok(TaskWriteLock { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(BackendError::ProjectBusy),
             Err(std::fs::TryLockError::Error(err)) => Err(BackendError::Io(format!(
                 "could not lock Todoist task write: {err}"
@@ -451,7 +495,7 @@ impl WriteJournal {
                     None,
                     None,
                 ),
-                WriteField::Description | WriteField::Priority => (
+                WriteField::Description | WriteField::Priority | WriteField::Labels => (
                     "",
                     "",
                     None,
@@ -722,7 +766,7 @@ fn decode_pending_row(row: PendingRow) -> Result<PendingWrite, BackendError> {
     let field = WriteField::parse(&field)?;
     let (base_value, target_value, observed_value) = match field {
         WriteField::Title => (base_title, target_title, observed_title),
-        WriteField::Description | WriteField::Priority => {
+        WriteField::Description | WriteField::Priority | WriteField::Labels => {
             let missing = |column: &str| {
                 BackendError::Io(format!(
                     "Todoist {} write journal entry is missing {column}",
@@ -1012,6 +1056,20 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_task_lock_is_free_while_its_descriptor_is_still_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = WriteJournal::open(dir.path()).unwrap();
+        let pending = sample_pending();
+        let uid = TaskUid::parse(&pending.task_uid).unwrap();
+
+        let lock = journal.try_lock_task(&pending.binding_key, &uid).unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+
+        journal.try_lock_task(&pending.binding_key, &uid).unwrap();
+    }
+
+    #[test]
     fn journal_persists_locks_and_scrubs_title_text_on_resolution() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = WriteJournal::open(dir.path()).unwrap();
@@ -1162,12 +1220,93 @@ mod tests {
         ));
     }
 
+    fn labels(names: &[&str]) -> String {
+        encode_labels(
+            &names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+
     #[test]
-    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let todoist_dir = dir.path().join("todoist");
-        std::fs::create_dir_all(&todoist_dir).unwrap();
-        let db_path = todoist_dir.join(DB_NAME);
+    fn a_labels_command_carries_every_exact_name_and_verifies_only_that_list() {
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        let field = WriteField::Labels;
+        let names = [
+            "a, b",
+            "a",
+            " padded ",
+            "say \"hi\"",
+            "café ☕",
+            "Home",
+            "home",
+        ];
+        let command = item_update_command_json(field, uuid, "t-01", &labels(&names)).unwrap();
+        let parsed: Value = serde_json::from_str(&command).unwrap();
+        assert_eq!(parsed[0]["args"], json!({"id": "t-01", "labels": names}));
+        assert!(verify_immutable_command(
+            field,
+            &command,
+            uuid,
+            "t-01",
+            &labels(&names)
+        ));
+        for other in [
+            labels(&[
+                "a",
+                "b",
+                "a",
+                " padded ",
+                "say \"hi\"",
+                "café ☕",
+                "Home",
+                "home",
+            ]),
+            labels(&names[1..]),
+            "a, b".into(),
+        ] {
+            assert!(
+                !verify_immutable_command(field, &command, uuid, "t-01", &other),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn labels_are_the_same_whatever_their_order_and_repeats_but_not_their_spelling() {
+        let field = WriteField::Labels;
+        for (a, b, same) in [
+            (labels(&["a", "b"]), labels(&["b", "a", "b"]), true),
+            (labels(&[]), labels(&[]), true),
+            (labels(&["a", "b"]), labels(&["a"]), false),
+            (labels(&["a,b"]), labels(&["a", "b"]), false),
+            (labels(&["home"]), labels(&["home "]), false),
+            (labels(&["home"]), labels(&["Home"]), false),
+            (labels(&[]), "not json".into(), false),
+        ] {
+            assert_eq!(field.is_same(&a, &b), same, "{a} {b}");
+        }
+        assert!(!WriteField::Title.is_same(r#"["a","b"]"#, r#"["b","a"]"#));
+    }
+
+    #[test]
+    fn labels_to_send_keep_todoists_order_and_append_each_new_name_once() {
+        for (live, wanted, sent) in [
+            (&["b", "a"][..], &["a", "c", "b"][..], &["b", "a", "c"][..]),
+            (&["b", "a"], &["a"], &["a"]),
+            (&["b", "a"], &[], &[]),
+            (&[], &["z", "y", "z"], &["z", "y"]),
+            (&["a", "a"], &["a", "b"], &["a", "b"]),
+        ] {
+            let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            assert_eq!(labels_to_send(&owned(live), &owned(wanted)), sent);
+        }
+    }
+
+    fn write_legacy_journal(home: &Path) -> (&'static str, String) {
+        let db_path = WriteJournal::db_path(home);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let uuid = "11111111-2222-4333-8444-555555555555";
         let cmd_json =
             item_update_command_json(WriteField::Title, uuid, "t-01", "Legacy new").unwrap();
@@ -1202,7 +1341,83 @@ mod tests {
             params![binding, uid.as_str(), uuid, cmd_json],
         )
         .unwrap();
-        drop(conn);
+        (binding, cmd_json)
+    }
+
+    fn open_concurrently(home: &Path) -> Vec<Vec<PendingWrite>> {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let journal = WriteJournal::open(home).unwrap();
+                        let pragma = |name: &str| -> String {
+                            journal
+                                .conn
+                                .query_row(
+                                    &format!("SELECT CAST({name} AS TEXT) FROM pragma_{name}"),
+                                    [],
+                                    |row| row.get(0),
+                                )
+                                .unwrap()
+                        };
+                        assert_eq!(pragma("journal_mode"), "wal");
+                        assert_eq!(pragma("synchronous"), "2");
+                        assert_eq!(pragma("secure_delete"), "1");
+                        journal.list_all().unwrap()
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_missing_journal_succeed() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(open_concurrently(dir.path()), vec![Vec::new(); 8]);
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_legacy_journal_read_the_same_intact_row() {
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            let (binding, command_json) = write_legacy_journal(dir.path());
+            let legacy = PendingWrite {
+                binding_key: binding.into(),
+                task_uid: TaskUid::derived(&["test", "t-01"]).as_str().into(),
+                account_id: "u-alpha".into(),
+                source: "todo".into(),
+                project_id: "p-A".into(),
+                provider_task_id: "t-01".into(),
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                field: WriteField::Title,
+                base_value: "Legacy old".into(),
+                base_revision: "rev-1".into(),
+                target_value: "Legacy new".into(),
+                command_json,
+                earliest_send_ms: 1000,
+                last_synced_ms: 2000,
+                state: WriteState::Uncertain,
+                reason: Some("lost".into()),
+                observed_value: None,
+                observed_revision: None,
+            };
+            assert_eq!(open_concurrently(dir.path()), vec![vec![legacy]; 8]);
+        }
+    }
+
+    #[test]
+    fn legacy_title_journal_migrates_concurrently_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binding, cmd_json) = write_legacy_journal(dir.path());
+        let db_path = WriteJournal::db_path(dir.path());
 
         {
             let mut conn = Connection::open(&db_path).unwrap();

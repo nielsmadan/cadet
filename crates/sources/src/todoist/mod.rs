@@ -18,9 +18,8 @@ use crate::identity::{ProviderTaskId, derive_task_uid, map_provider_tasks};
 use crate::{SourceError, credentials};
 use api::{ApiError, Client, CommandError, CommandStatus, SyncAnswer};
 use cadet_core::{
-    Backend, BackendError, Capability, ChangeSet, Cursor, Observed, Priority, ProjectConfig,
-    PutOptions, Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, WriteOperation,
-    revision,
+    Backend, BackendError, Capability, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
+    Revision, Snapshot, SourceCapabilities, Task, TaskKey, TaskUid, WriteOperation, revision,
 };
 use cadet_registry::{Registry, SourceConfig};
 use cadet_store_sqlite::{
@@ -29,11 +28,13 @@ use cadet_store_sqlite::{
     StreamRecord,
 };
 use mirror::{Access, Mirror, Status};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use writes::{
     PendingWrite, RetryCheck, RetryDecision, StateUpdate, WriteField, WriteJournal, WriteState,
-    evaluate_pending_retry, generate_uuid_v4, item_update_command_json, retry_clock_rejection,
+    encode_labels, evaluate_pending_retry, generate_uuid_v4, item_update_command_json,
+    labels_to_send, retry_clock_rejection,
 };
 
 pub const TODOIST_SOURCE: &str = "todoist";
@@ -117,6 +118,7 @@ impl TodoistAdapter {
                 edit_title: options.allow_title_write || fields.contains(&WriteField::Title),
                 edit_description: fields.contains(&WriteField::Description),
                 edit_priority: fields.contains(&WriteField::Priority),
+                edit_tags: fields.contains(&WriteField::Labels),
                 ..SourceCapabilities::read_only()
             },
             options.before_write_send,
@@ -852,14 +854,23 @@ fn field_capability(field: WriteField) -> Capability {
         WriteField::Title => Capability::EditTitle,
         WriteField::Description => Capability::EditDescription,
         WriteField::Priority => Capability::EditPriority,
+        WriteField::Labels => Capability::EditTags,
     }
 }
 
-fn task_field_value(task: &Task, field: WriteField) -> &str {
+fn task_field_value(task: &Task, field: WriteField) -> Cow<'_, str> {
     match field {
-        WriteField::Title => &task.title,
-        WriteField::Description => &task.body,
-        WriteField::Priority => task.priority.as_str(),
+        WriteField::Title => task.title.as_str().into(),
+        WriteField::Description => task.body.as_str().into(),
+        WriteField::Priority => task.priority.as_str().into(),
+        WriteField::Labels => encode_labels(&task.tags).into(),
+    }
+}
+
+fn value_to_send<'a>(live: &Task, edited: &'a Task, field: WriteField) -> Cow<'a, str> {
+    match field {
+        WriteField::Labels => encode_labels(&labels_to_send(&live.tags, &edited.tags)).into(),
+        _ => task_field_value(edited, field),
     }
 }
 
@@ -884,6 +895,7 @@ fn requested_field(set: &BTreeSet<String>) -> Result<Option<WriteField>, Backend
         Some("title") => Ok(Some(WriteField::Title)),
         Some("body") => Ok(Some(WriteField::Description)),
         Some("priority") => Ok(Some(WriteField::Priority)),
+        Some("tags") => Ok(Some(WriteField::Labels)),
         _ => Err(TodoistProject::unsupported(Capability::Edit.label())),
     }
 }
@@ -892,18 +904,29 @@ fn other_fields_unchanged(before: &Task, after: &Task) -> bool {
     before.uid == after.uid
         && before.state == after.state
         && before.due == after.due
-        && before.tags == after.tags
         && before.parent == after.parent
         && before.depends_on == after.depends_on
         && before.fields == after.fields
 }
 
-fn expected_field_value(options: &PutOptions, field: WriteField) -> Option<&str> {
+fn expected_field_value(options: &PutOptions, field: WriteField) -> Option<Cow<'_, str>> {
     match field {
-        WriteField::Title => options.expected_title.as_deref(),
-        WriteField::Description => options.expected_body.as_deref(),
-        WriteField::Priority => options.expected_priority.as_ref().map(Priority::as_str),
+        WriteField::Title => options.expected_title.as_deref().map(Cow::from),
+        WriteField::Description => options.expected_body.as_deref().map(Cow::from),
+        WriteField::Priority => options
+            .expected_priority
+            .as_ref()
+            .map(|priority| priority.as_str().into()),
+        WriteField::Labels => options
+            .expected_tags
+            .as_deref()
+            .map(|tags| encode_labels(tags).into()),
     }
+}
+
+// A revision ignores spaces at the end of a line, so these need the exact value too.
+fn is_missing_exact_value(field: WriteField, expected: Option<&str>) -> bool {
+    matches!(field, WriteField::Description | WriteField::Labels) && expected.is_none()
 }
 
 fn only_requested_field_may_differ(live: &Task, edited: &Task, req: WriteField) -> bool {
@@ -912,14 +935,18 @@ fn only_requested_field_may_differ(live: &Task, edited: &Task, req: WriteField) 
         WriteField::Title => untouched.title.clone_from(&live.title),
         WriteField::Description => untouched.body.clone_from(&live.body),
         WriteField::Priority => untouched.priority.clone_from(&live.priority),
+        WriteField::Labels => untouched.tags.clone_from(&live.tags),
     }
     revision(&untouched) == revision(live)
 }
 
 fn inferred_field(before: &Task, after: &Task) -> Result<Option<WriteField>, BackendError> {
-    let mut changed = WriteField::ALL
-        .into_iter()
-        .filter(|field| task_field_value(before, *field) != task_field_value(after, *field));
+    let mut changed = WriteField::ALL.into_iter().filter(|field| {
+        !field.is_same(
+            &task_field_value(before, *field),
+            &task_field_value(after, *field),
+        )
+    });
     match (changed.next(), changed.next()) {
         (field, None) if other_fields_unchanged(before, after) => Ok(field),
         _ => Err(TodoistProject::unsupported(Capability::Edit.label())),
@@ -1091,7 +1118,7 @@ impl Backend for TodoistProject {
                         StateUpdate {
                             state: WriteState::NeedsReconciliation,
                             reason: Some(reason),
-                            observed_value: Some(task_field_value(&live_task, pending.field)),
+                            observed_value: Some(&task_field_value(&live_task, pending.field)),
                             observed_revision: Some(live_rev.as_str()),
                             observed_time_ms: observed_check,
                         },
@@ -1115,7 +1142,7 @@ impl Backend for TodoistProject {
                 }
                 check_known_priority(field, &mirror_task)?;
                 let desired_value = task_field_value(&task, field);
-                field.api_value(desired_value)?;
+                field.api_value(&desired_value)?;
                 let live_value = task_field_value(&live_task, pending.field);
                 match evaluate_pending_retry(
                     &pending,
@@ -1126,8 +1153,8 @@ impl Backend for TodoistProject {
                         project_id: &self.project_id,
                         provider_task_id: &provider_id,
                         desired_field: field,
-                        desired_value,
-                        live_value,
+                        desired_value: &desired_value,
+                        live_value: &live_value,
                         live_revision: &live_rev,
                         now_ms: check_now,
                         live_synced_ms,
@@ -1136,13 +1163,15 @@ impl Backend for TodoistProject {
                     RetryDecision::Replay => {
                         let expected_value = expected_field_value(&options, field);
                         if live_rev != expected_rev
-                            || expected_value.is_some_and(|expected| expected != live_value)
+                            || expected_value
+                                .as_deref()
+                                .is_some_and(|expected| !field.is_same(expected, &live_value))
                         {
                             return Err(BackendError::RevisionMismatch);
                         }
-                        if field == WriteField::Description && expected_value.is_none() {
+                        if is_missing_exact_value(field, expected_value.as_deref()) {
                             return Err(Self::unsupported(
-                                "Todoist description edits without the expected current text",
+                                "Todoist edits without the expected current value",
                             ));
                         }
                         let allowed = match requested {
@@ -1251,16 +1280,19 @@ impl Backend for TodoistProject {
                 check_known_priority(field, &mirror_task)?;
                 let live_value = task_field_value(&live_task, field);
                 let expected_value = expected_field_value(&options, field);
-                if field == WriteField::Description && expected_value.is_none() {
+                if is_missing_exact_value(field, expected_value.as_deref()) {
                     return Err(Self::unsupported(
-                        "Todoist description edits without the expected current text",
+                        "Todoist edits without the expected current value",
                     ));
                 }
-                if expected_value.is_some_and(|expected| expected != live_value) {
+                if expected_value
+                    .as_deref()
+                    .is_some_and(|expected| !field.is_same(expected, &live_value))
+                {
                     return Err(BackendError::RevisionMismatch);
                 }
-                let desired_value = task_field_value(&task, field);
-                if desired_value == live_value {
+                let desired_value = value_to_send(&live_task, &task, field);
+                if field.is_same(&desired_value, &live_value) {
                     return Ok(live_rev);
                 }
                 self.conn.check_rate_limit(&self.account)?;
@@ -1273,7 +1305,7 @@ impl Backend for TodoistProject {
                 let observed_ms = live_synced_ms.max(now);
                 let uuid = generate_uuid_v4();
                 let command_json =
-                    item_update_command_json(field, &uuid, &provider_id, desired_value)?;
+                    item_update_command_json(field, &uuid, &provider_id, &desired_value)?;
                 let pending = PendingWrite {
                     binding_key: self.key.clone(),
                     task_uid: task.uid.as_str().to_string(),
@@ -1590,6 +1622,10 @@ impl Backend for TodoistProject {
     }
 
     fn exact_body(&self) -> bool {
+        true
+    }
+
+    fn exact_tags(&self) -> bool {
         true
     }
 
